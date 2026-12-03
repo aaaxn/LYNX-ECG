@@ -1,10 +1,3 @@
-"""Shared primitives for hash-attested, atomically published artifact files.
-
-The checkpoint and HDF5 provenance tools publish a new file next to its final
-path and never mutate their source. This collision-free top-level package is the
-single home for that idiom so publication semantics cannot drift between tools.
-"""
-
 from __future__ import annotations
 
 import contextlib

@@ -1,22 +1,3 @@
-"""Training-epoch samplers for ECG training.
-
-Natural sampling is the default: every epoch visits every train exam once, at
-the natural class prevalence of the train split. ``BlockShuffleSampler`` is a
-locality-preserving shuffle for HDF5 files larger than the page cache. It
-shuffles block order and order within blocks instead of fully randomizing, so
-disk reads stay inside a sliding window the OS can cache.
-
-Dynamic sampling is the option (``sampling.mode = "dynamic_pos_neg"``):
-``DynamicPosNegSampler`` builds each epoch from every positive train exam and
-a fresh sample of ``n_neg`` negatives (exams with no positive class), drawn
-without replacement. This is the protocol of *An Empirical Comparison of ECG
-Foundation Models Across Modalities* (§3.3). Both modes tune thresholds on the
-same validation split.
-
-Both samplers are DDP-correct: all ranks derive an identical epoch index list
-from ``(seed, epoch)``, then slice ``[rank::num_replicas]``.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -28,13 +9,6 @@ from torch.utils.data import Sampler
 def _block_local_shuffle(
     indices: np.ndarray, block_size: int, rng: np.random.Generator
 ) -> np.ndarray:
-    """Shuffle a list of dataset positions while keeping read locality.
-
-    Positions are grouped by ``position // block_size``. The group order and
-    the order inside each group are shuffled. Split indices are sorted, so a
-    group of positions is a window of the HDF5 file that the page cache can
-    serve. Returns exactly the input positions in a new order.
-    """
     if block_size <= 0:
         raise ValueError(f"block_size must be > 0, got {block_size}")
     idx = np.sort(indices, kind="stable")
@@ -53,7 +27,6 @@ def _block_local_shuffle(
 
 
 def _pad_and_shard(epoch_indices: np.ndarray, num_replicas: int, rank: int) -> np.ndarray:
-    """Pad ``epoch_indices`` to a multiple of ``num_replicas`` and return this rank's slice."""
     per_rank = int(np.ceil(epoch_indices.size / num_replicas))
     padded_size = per_rank * num_replicas
     padding_size = padded_size - epoch_indices.size
@@ -70,26 +43,12 @@ def _pad_and_shard(epoch_indices: np.ndarray, num_replicas: int, rank: int) -> n
 class BlockShuffleSampler(Sampler[int]):
     """Locality-preserving shuffle over dataset positions ``[0, num_samples)``.
 
-    A fully random shuffle over a dataset whose HDF5 backing file exceeds the
-    OS page cache turns every item fetch into a random disk read (IOPS-bound).
-    This sampler trades a controlled amount of shuffle randomness for read
-    locality: positions are split into consecutive blocks of ``block_size``;
-    each epoch shuffles the block order *and* the positions within each block.
-    Reads then stay inside a sliding ~``block_size``-exam window that the page
-    cache and NVMe read-ahead serve efficiently, while SGD still sees a random
-    order within each window (exams are i.i.d. across file order, so the
-    reduced mixing does not bias gradients at typical batch sizes).
+    Positions are split into consecutive blocks of ``block_size``; each epoch
+    shuffles the block order *and* the positions within each block. With
+    ``num_samples <= block_size`` this degenerates to a full shuffle.
 
-    Dataset positions map to file order because the split indices a Dataset is
-    built from are sorted ascending (see :mod:`training.splits`); position
-    locality therefore is file locality. With ``num_samples <= block_size``
-    this degenerates to a full shuffle.
-
-    DDP-aware via the same "generate-then-shard" pattern as the siblings:
-    identical ``(seed, epoch)`` ⇒ identical permutation on every rank, then
-    each rank takes the ``[rank::num_replicas]`` slice. The stride keeps all
-    ranks inside the same block window at any moment, so they share the page
-    cache instead of competing for it.
+    Identical ``(seed, epoch)`` ⇒ identical permutation on every rank, then
+    each rank takes the ``[rank::num_replicas]`` slice.
 
     Args:
         num_samples: Dataset length; positions ``[0, num_samples)`` are yielded

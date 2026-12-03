@@ -8,13 +8,7 @@ so the row index is the exam id.
 
 The release stores the leads as DI, DII, DIII, AVL, AVF, AVR, V1..V6 (its
 README). The pack writes them in the order DI, DII, DIII, AVR, AVL, AVF,
-V1..V6 that the loaders read, and checks the limb-lead
-identities on the result.
-
-Usage:
-    uv run python scripts/dataset/pack_codetest.py \\
-        --release-dir /path/to/codetest/data \\
-        --output "$ECG_DATASETS_ROOT/code15/codetest_raw.hdf5"
+V1..V6 that the loaders read, and checks the limb-lead identities on the result.
 """
 
 from __future__ import annotations

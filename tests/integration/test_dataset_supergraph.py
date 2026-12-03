@@ -62,9 +62,6 @@ def test_dataset_rejects_nonbinary_stored_labels_before_cast(tmp_path):
 
 
 def test_dataset_rejects_num_leads_mismatch(tmp_path):
-    """Lead ids >= num_leads must fail loudly at the data
-    boundary, not surface as an opaque embedding-lookup failure (or silent
-    clamp) inside the model forward. The file stores leads {0, 1}."""
     h5_path = _build_tiny_h5(tmp_path)
     with pytest.raises(ValueError, match="num_leads mismatch"):
         ExamGraphDataset(h5_path, exam_indices=[0], num_leads=1)
@@ -154,8 +151,6 @@ def test_dataset_getitem_shapes(tmp_path):
     assert item.subgraph_lead.numel() == 6
     assert item.subgraph_exam.numel() == 6
     assert item.subgraph_lead.tolist() == [0, 0, 0, 1, 1, 1]
-    # Subgraphs 0-2 are lead 0 beats 0-2 and 3-5 are lead 1 beats 0-2: each lead
-    # gets its own bidirectional beat chain, +1 forward in time and -1 backward.
     edges = dict(
         zip(
             zip(item.super_edge_index[0].tolist(), item.super_edge_index[1].tolist(), strict=True),
@@ -179,7 +174,6 @@ def test_dataset_getitem_shapes(tmp_path):
 
 
 def test_pyg_batch_offsets_super_edge_index(tmp_path):
-    """PyG Batch.from_data_list must offset super_edge_index by num_subgraphs per Data."""
     h5_path = _build_tiny_h5(tmp_path)
     ds = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2)
     batch = Batch.from_data_list([ds[0], ds[1]])
@@ -190,8 +184,6 @@ def test_pyg_batch_offsets_super_edge_index(tmp_path):
 
 
 def test_symmetrize_edges_doubles_edges_and_negates_attrs(tmp_path):
-    """flag ON must append the reverse of every stored edge, with delta_t /
-    delta_y negated (both are antisymmetric under src/dst swap)."""
     h5_path = _build_tiny_h5(tmp_path)
     ds_off = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2)
     ds_on = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2, symmetrize_edges=True)

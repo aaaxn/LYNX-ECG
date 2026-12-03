@@ -5,12 +5,6 @@ not bound ZIP expansion, container fan-out, tensor metadata, or storage size.
 This module validates the PyTorch ZIP directory without extracting members,
 then loads from the same open regular-file handle and validates the resulting
 object graph and tensor resources.
-
-This module is also the single owner of the checkpoint payload tree shape
-(tensors and primitive ``dict``/``list``/``tuple`` containers with scalar
-leaves): :func:`validate_tensor_payload` enforces it fail-closed, and
-:func:`map_tensor_leaves` / :func:`iter_tensor_leaves` are the canonical
-walkers over it.
 """
 
 from __future__ import annotations
@@ -325,8 +319,7 @@ def load_bounded_legacy_numpy_threshold_stream(
     pickle globals used to reconstruct a numeric ndarray, immediately converts
     the root ``thresholds`` field to a dense CPU tensor, and then applies the
     same primitive-container and tensor-resource validation as the canonical
-    loader. It is intentionally separate from :func:`load_bounded_weights_stream`
-    so ordinary callers never gain an implicit compatibility fallback.
+    loader.
     """
 
     before = _snapshot(handle.fileno())

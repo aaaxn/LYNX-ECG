@@ -141,11 +141,6 @@ def _check_graphs(h5_path: Path, lo: int, hi: int, sampling_rate: int) -> None:
 
 
 def _require(ok: np.ndarray, lo: int, ptr: np.ndarray | None, message: str) -> None:
-    """Raise for the graph that owns the first false entry of ``ok``.
-
-    ``ok`` holds one entry per graph when ``ptr`` is None, else one entry per
-    node or edge that ``ptr`` maps to graphs.
-    """
     bad = np.flatnonzero(~ok)
     if bad.size == 0:
         return

@@ -5,7 +5,7 @@ every storage constraint are declared here once:
 
 - :data:`DATASET_SPECS` drives dataset creation in
   :class:`dataset.hdf5_writer.DatasetWriter` and contract validation in
-  :mod:`dataset.qa`, so the writer and validators cannot drift apart.
+  :mod:`dataset.qa`.
 - :data:`REQUIRED_ROOT_ATTRS` is the metadata contract: the writer
   self-checks it at finalize and readers validate files against it.
 - :func:`require_dataset_contract` performs the fail-closed structural and
@@ -14,10 +14,6 @@ every storage constraint are declared here once:
   lookup + node/edge slicing + edge-attr derivation) for consumers that
   inspect individual graphs (visualization, analysis scripts).
 
-There is intentionally no version dispatcher. Generated datasets must satisfy
-the one current contract; incompatible artifacts are rebuilt rather than kept
-alive through runtime migration branches.
-
 Axis kinds (mirroring the layout docstring in :mod:`dataset.hdf5_writer`):
 
 - ``"exam"``:      one row per exam            ``[E]`` / ``[E, C]``
@@ -25,9 +21,6 @@ Axis kinds (mirroring the layout docstring in :mod:`dataset.hdf5_writer`):
 - ``"graph_ptr"``: CSR pointer arrays          ``[G + 1]``
 - ``"node"``:      one row per node            ``[N]`` / ``[N, F]``
 - ``"edge"``:      one column per edge         ``[2, M]``
-
-This module is deliberately free of build-only dependencies (``ts2vg``,
-``scipy``) so training-side consumers can import it cheaply.
 """
 
 from __future__ import annotations
@@ -53,9 +46,7 @@ def decode_vlen_str(value: Any) -> str:
 
     h5py yields ``bytes`` for variable-length UTF-8 datasets under plain
     indexing but ``str`` under an ``asstr()`` view, and NumPy scalar wrappers
-    appear in either case. Readers of ``exam_id``/``exam_patient_id`` must not
-    each re-derive that rule, so the module declaring the write dtype also
-    declares the read-back normalization.
+    appear in either case.
     """
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
@@ -74,8 +65,7 @@ class DatasetSpec:
     ``width_key`` names the build-time width of a 2-D dataset (resolved by
     the writer from the dataset config); ``None`` means 1-D. ``graph_field``
     names the :class:`dataset.records.GraphRecord` attribute a per-graph
-    scalar column is read from; the writer appends those columns
-    generically, so adding one is an edit here plus the record field.
+    scalar column is read from.
     """
 
     name: str
@@ -150,8 +140,7 @@ def require_dataset_contract(h5: h5py.File, h5_path: Path) -> DatasetConfig:
 
     It validates the root label definition and every stored label value in
     bounded row chunks. Full graph-array invariants remain the responsibility of
-    :mod:`dataset.qa`; this seam catches malformed labels before any consumer
-    casts or uses them.
+    :mod:`dataset.qa`.
     """
     missing_datasets = [name for name in DATASET_NAMES if name not in h5]
     if missing_datasets:
@@ -291,13 +280,6 @@ def require_dataset_contract(h5: h5py.File, h5_path: Path) -> DatasetConfig:
 def _check_exam_source_sampling_rate(
     h5: h5py.File, h5_path: Path, config: DatasetConfig, n_exams: int
 ) -> None:
-    """Bind the per-exam native rates to the config's source rate.
-
-    A mixed-rate source (``config.sampling_rate is None``) has no file-level
-    source rate, so the per-exam rates are the only record of which exams the
-    build resampled, and they must be present. A single-rate file may predate
-    the dataset; when present, every exam must carry the config's rate.
-    """
     if "exam_source_sampling_rate" not in h5:
         if config.sampling_rate is None:
             raise ValueError(
@@ -350,7 +332,6 @@ class GraphSlice:
 
     @classmethod
     def from_hdf5(cls, h5: h5py.File, graph_idx: int) -> GraphSlice:
-        """Read one graph: CSR pointer lookup, node/edge slices, derived attrs."""
         n_lo, n_hi = (int(v) for v in h5["graph_node_ptr"][graph_idx : graph_idx + 2])
         e_lo, e_hi = (int(v) for v in h5["graph_edge_ptr"][graph_idx : graph_idx + 2])
 
@@ -394,8 +375,7 @@ def graph_exam_boundaries(
     """Validate graph ownership and return each exam's ``[start, end)`` graph range.
 
     Ownership is valid when ``graph_exam_index`` is a non-decreasing int64 vector
-    in ``[0, num_exams)`` that names every exam. The loader and dataset QA share
-    this one pass.
+    in ``[0, num_exams)`` that names every exam.
     """
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")

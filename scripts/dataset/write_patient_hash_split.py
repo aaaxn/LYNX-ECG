@@ -1,15 +1,9 @@
 """Write the patient-hash train/val split of a graph HDF5 as a split file.
 
-This is the split that LYNX-ECG computed at load time before split files
-existed: a patient goes to val when
+A patient goes to val when
 ``sha256(f"{patient_id}:{seed}") % 10000 < val_fraction * 10000``. The paper's
 CODE100 runs used ``--val-fraction 0.02 --seed 42``. The output is the CSV of
 ``split_paper``: put it in ``split_paths.split_paper`` of a train config.
-
-Usage:
-    uv run python scripts/dataset/write_patient_hash_split.py \\
-        --dataset graph_datasets/code100/<file>.h5 \\
-        --val-fraction 0.02 --seed 42 --output splits/code100.csv
 """
 
 from __future__ import annotations

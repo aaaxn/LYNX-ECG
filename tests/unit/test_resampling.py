@@ -9,9 +9,6 @@ pytestmark = pytest.mark.unit
 
 
 def test_resample_changes_length_and_preserves_low_frequency():
-    """Resampling 400 -> 300 Hz scales the sample count by the rate ratio and
-    keeps a low-frequency component intact (proper anti-aliased resampling, not
-    naive decimation)."""
     orig_hz, target_hz = 400, 300
     t = np.arange(int(orig_hz * 2.0)) / orig_hz
     f0 = 5.0

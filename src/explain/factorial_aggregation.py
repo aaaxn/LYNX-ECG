@@ -1,10 +1,3 @@
-"""Exact-factorial result models and deterministic seed aggregation.
-
-The Prominence factorial workflow adapts its seed runs to the small immutable
-aggregation input. This module averages checkpoint effects within each exam and
-runs the exam-level bootstrap.
-"""
-
 from __future__ import annotations
 
 import hashlib

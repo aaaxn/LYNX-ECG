@@ -1,11 +1,3 @@
-"""Validated QC contracts for model-output-blind ECG delineation.
-
-This module turns per-lead NeuroKit Prominence results into lead-beat records,
-QC summaries, and deterministic review samples. Duration bounds are flags only:
-they expose technically suspicious units without rejecting long PR or QRS
-durations that may be pathological.
-"""
-
 from __future__ import annotations
 
 from collections import Counter, defaultdict

@@ -281,8 +281,6 @@ def test_pydantic_heads_divide_hidden():
 
 
 def test_build_loaders_shards_eval_splits_without_duplicates(monkeypatch):
-    """DDP val/test loaders give each exam to exactly one rank, with no padding
-    duplicates, so all-gathered eval predictions score every exam once."""
 
     class DummyDataset:
         def __init__(self, path, indices, num_leads, **_kwargs):
@@ -324,11 +322,6 @@ def test_build_loaders_shards_eval_splits_without_duplicates(monkeypatch):
 
 
 def test_build_loaders_train_epoch_visits_every_train_exam_once(monkeypatch):
-    """Natural sampling: one train epoch is a permutation of every train exam.
-
-    Positives and negatives keep their natural prevalence because no exam is
-    dropped or repeated; val/test loaders keep their unshuffled order.
-    """
     created_loaders: list[dict] = []
 
     class DummyDataset:
@@ -384,11 +377,6 @@ def test_build_loaders_train_epoch_visits_every_train_exam_once(monkeypatch):
 
 
 def test_build_loaders_dynamic_epoch_holds_every_positive_and_fresh_negatives(monkeypatch):
-    """Dynamic sampling: each rank's epoch shard comes from all positives + n_neg negatives.
-
-    The two DDP ranks together cover the epoch, and a new epoch draws a new
-    negative sample.
-    """
     labels = np.zeros((40, 2), dtype=np.uint8)
     labels[:6, 0] = 1
     labels[4:9, 1] = 1

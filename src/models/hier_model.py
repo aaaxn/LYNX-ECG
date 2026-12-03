@@ -1,11 +1,3 @@
-"""Full hierarchical GNN model: subgraph → supergraph → attention pool → head.
-
-Forward inputs are passed as plain tensors (no batched ``Data`` object) so the
-model is decoupled from the dataset-collation layer.
-
-Output: :class:`ModelOutput` containing logits and auxiliary outputs.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -26,12 +18,6 @@ from models.supergraph_encoder import SupergraphEncoder
 @dataclass
 class AttentionMaps:
     """Faithful, class-agnostic attention surfaced from one forward pass.
-
-    These are the attention/gate weights the model *actually used* to pool its
-    hierarchy for the given batch, not a post-hoc attribution. Per-class node
-    importance (which turning points drive a *specific* diagnosis) is a separate
-    concern handled by gradient attribution, because the GIN subgraph encoder
-    has no attention and the pooling weights below do not depend on the class.
 
     Fields (``B`` exams, ``L`` leads, ``N`` subgraphs = beats across leads):
 
@@ -75,10 +61,7 @@ def _gate_mlp(hidden_channels: int) -> nn.Sequential:
 class HierGNNModel(nn.Module):
     """End-to-end hierarchical model for multi-label ECG classification.
 
-    The constructor arguments are captured verbatim in ``self.hparams`` so
-    checkpoints are self-describing. ``training.checkpoint`` persists the
-    dict and rebuilds the exact architecture without callers re-deriving it
-    from tensor shapes.
+    The constructor arguments are captured verbatim in ``self.hparams``.
     """
 
     def __init__(
@@ -148,22 +131,10 @@ class HierGNNModel(nn.Module):
         subgraph_lead: torch.Tensor,
         batch_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pool subgraph embeddings into one vector per ``(exam, lead)``.
-
-        Returns ``(lead_emb, lead_present, gate)`` where ``lead_emb`` is
-        ``[batch_size, num_leads, hidden]``, ``lead_present`` is
-        ``[batch_size, num_leads]`` (bool mask of which lead-slots received any
-        subgraph; the others are zero rows that the inter-lead pool must mask
-        out), and ``gate`` is the ``[N]`` per-subgraph attentional-pool weight.
-
-        ``gate`` is re-derived with the *same* formula
+        """``gate`` is re-derived with the *same* formula
         :class:`AttentionalAggregation` uses internally (``softmax(gate_nn(x))``
         grouped by ``(exam, lead)``). It is not exposed by the PyG module, so we
-        recompute it here rather than reaching into the module's internals;
-        ``test_intra_lead_gate_matches_attentional_aggregation`` locks this
-        re-derivation against the module so it cannot drift. (The duplicate
-        ``gate_nn`` evaluation is not worth manual dedup: measured A/B showed
-        no win, because ``torch.compile`` CSE already merges the two calls.)
+        recompute it here rather than reaching into the module's internals.
         """
         flat_index = subgraph_exam * self.num_leads + subgraph_lead
         dim_size = batch_size * self.num_leads
@@ -184,12 +155,6 @@ class HierGNNModel(nn.Module):
         lead_emb: torch.Tensor,
         lead_present: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Attention pool over leads, masking out absent leads.
-
-        Returns ``(pooled, attn_weights)``: the pooled ``[B, hidden]`` exam
-        embedding, and the ``[B, L]`` per-lead softmax weights (0 on absent
-        leads), naming *which leads* each exam embedding is built from.
-        """
         attn_logits = self.inter_lead_attn(lead_emb)
         mask = lead_present.unsqueeze(-1)
         attn_logits = attn_logits.masked_fill(~mask, float("-inf"))
@@ -217,8 +182,7 @@ class HierGNNModel(nn.Module):
         ``return_attention`` is an opt-in explanation path: when set, the output
         carries an :class:`AttentionMaps` with the inter-lead, intra-lead, and
         supergraph attention the model used. It does not change the logits (in
-        eval mode), and the flag is False on the training/eval hot path so it
-        costs nothing there. Intended for inference-time explanation.
+        eval mode).
         """
         subgraph_emb = self.subgraph_encoder(
             x, edge_index, edge_attr, subgraph_node_batch, num_subgraphs=subgraph_lead.size(0)

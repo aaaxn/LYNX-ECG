@@ -1,19 +1,17 @@
-"""Checkpoint payload format, the single owner of write and read.
+"""Checkpoint payload format.
 
 A checkpoint written by :func:`save_checkpoint` contains:
 
 - ``model_state``: the unwrapped (non-DDP) ``state_dict``;
 - ``model_hparams``: the model's constructor arguments (``None`` when the
-  model does not expose ``hparams``, e.g. test stubs), making the file
-  self-describing for :func:`reconstruct_model_from_ckpt`;
+  model does not expose ``hparams``);
 - ``optimizer_state`` / ``scheduler_state`` / ``epoch``;
 - ``metrics``: the val metrics at save time;
 - ``thresholds`` / ``class_names``: per-class decision thresholds tuned on
   val, aligned to the class order they were tuned for;
 - ``dataset_fingerprint``: the training-dataset semantic identity (sampling
   rate, feature columns, amplitude normalization, class/lead space, stored
-  graph type/x-axis, and node-reducer signature) persisted as a plain ``dict``
-  so evaluation can fail closed before scoring a semantically different HDF5.
+  graph type/x-axis, and node-reducer signature) persisted as a plain ``dict``.
 - ``symmetrize_edges``: whether the training run's ``ExamGraphDataset``
   symmetrized subgraph edges at load time (see
   :class:`training.dataset.ExamGraphDataset`). Consumers that rebuild graphs
@@ -22,19 +20,10 @@ A checkpoint written by :func:`save_checkpoint` contains:
   :func:`training.hdf5_meta.require_compatible_dataset`.
 - ``subgraph_representation``: the complete load-time beat-graph topology and
   edge-attribute policy. Consumers must resolve this field through
-  :func:`resolve_subgraph_representation`; a missing field alone denotes the
-  historical stored-visibility + derived-attribute behavior.
+  :func:`resolve_subgraph_representation`.
 - ``split``: the split of the run, as a :class:`training.splits.SplitRecord`
   (``name``, ``exam_ids_sha256``, and a uint8 ``part`` code per exam of the
   training HDF5). Consumers resolve it through :func:`resolve_split_record`.
-  :func:`training.splits.scorable_exams` uses it to refuse to score an exam that
-  the training of the checkpoint saw. A checkpoint written before split records
-  has no ``split`` key; it scores a whole file with no check.
-
-Analysis scripts must rebuild models via
-:func:`reconstruct_model_from_ckpt` rather than pattern-matching weight-key
-shapes. Key-shape inference cannot recover dropout, GATv2 geometry, or the
-encoder configuration, and silently breaks on any layer rename.
 """
 
 from __future__ import annotations
@@ -66,15 +55,7 @@ if TYPE_CHECKING:
 
 
 def unwrap_model(model: nn.Module) -> nn.Module:
-    """Peel runtime wrappers (``torch.compile``, DDP) off ``model``.
-
-    Checkpoints must always store the plain module's ``state_dict``. An
-    ``OptimizedModule`` prefixes every key with ``_orig_mod.`` and DDP with
-    ``module.``, either of which would make the file unloadable by
-    :func:`reconstruct_model_from_ckpt`. Wrappers can nest (the training CLI
-    compiles the DDP-wrapped model), so unwrap iteratively until the bare
-    module is reached.
-    """
+    """Peel runtime wrappers (``torch.compile``, DDP) off ``model``."""
     while True:
         orig_mod = getattr(model, "_orig_mod", None)
         if orig_mod is not None:
@@ -87,7 +68,6 @@ def unwrap_model(model: nn.Module) -> nn.Module:
 
 
 def _canonicalize_tensors_to_cpu(value: Any) -> Any:
-    """Return a primitive-container copy whose tensors are detached on CPU."""
     return map_tensor_leaves(value, lambda tensor: tensor.detach().cpu())
 
 
@@ -173,8 +153,6 @@ def resolve_subgraph_representation(
 ) -> SubgraphRepresentationConfig:
     """Validate the checkpointed mode, with one explicit legacy default.
 
-    Checkpoints written before this seam have no ``subgraph_representation``
-    key and necessarily used stored visibility edges with derived attributes.
     A present but malformed payload is corruption and fails closed.
     """
     if "subgraph_representation" not in ckpt_state:
@@ -206,8 +184,7 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 def resolve_split_record(ckpt_state: dict[str, Any]) -> SplitRecord | None:
     """Return the split record of a checkpoint, or ``None`` when it has none.
 
-    A checkpoint written before split records has no ``split`` key. A present
-    but malformed payload is corruption and raises ``ValueError``.
+    A present but malformed payload is corruption and raises ``ValueError``.
     """
     if "split" not in ckpt_state:
         return None
@@ -245,12 +222,7 @@ class LoadedCheckpoint:
 
 
 def require_checkpoint_thresholds(ckpt_state: dict[str, Any], *, num_classes: int) -> np.ndarray:
-    """Return deployable per-class thresholds or reject the checkpoint.
-
-    Consumers that require validation-tuned operating points must not silently
-    substitute a fixed threshold.  This validates the complete policy at that
-    boundary, including its alignment with the consumer's class space.
-    """
+    """Return deployable per-class thresholds or reject the checkpoint."""
     thresholds = ckpt_state.get("thresholds")
     if thresholds is None:
         raise ValueError("checkpoint has no per-class thresholds")
@@ -281,11 +253,8 @@ def load_checkpoint_with_sha256(
 ) -> LoadedCheckpoint:
     """Stream-hash and bounded-load one stable open-file snapshot.
 
-    Payload safety (primitive containers, dense CPU tensors, resource bounds)
-    is already enforced by the bounded loader via ``validate_tensor_payload``;
-    the checks below validate the checkpoint *format* on top of that. Historical
-    NumPy thresholds are accepted only through the explicit compatibility flag;
-    both paths retain ``weights_only=True``.
+    Historical NumPy thresholds are accepted only through the explicit
+    compatibility flag; both paths retain ``weights_only=True``.
     """
     if allow_legacy_numpy_thresholds:
         state, digest = load_bounded_legacy_numpy_threshold_checkpoint_with_sha256(ckpt_path)
@@ -355,13 +324,7 @@ _LEGACY_HEADS = 4
 
 
 def resolve_model_hparams(hparams: object) -> dict[str, Any]:
-    """Return canonical model hparams, rejecting ambiguous mixed payloads.
-
-    Unlike training presets, which are text files that were rewritten into the
-    single current schema, checkpoints are binary artifacts of finished runs that
-    cannot be edited in place. This rename is what keeps a model trained before
-    the encoder became configurable loadable at all.
-    """
+    """Return canonical model hparams, rejecting ambiguous mixed payloads."""
     if not isinstance(hparams, dict):
         raise ValueError("checkpoint 'model_hparams' payload must be a dictionary")
     if not all(isinstance(key, str) for key in hparams):
@@ -446,10 +409,7 @@ def reconstruct_model_from_ckpt(
 
     Returns ``(model, state)`` so callers also get ``thresholds``,
     ``class_names``, and ``epoch`` without re-loading the file. Raises
-    ``ValueError`` for checkpoints without ``model_hparams`` (written before
-    checkpoints became self-describing, or from a non-``HierGNNModel``
-    training run); those cannot be reconstructed reliably and must be loaded
-    manually with an explicitly constructed model.
+    ``ValueError`` for checkpoints without ``model_hparams``.
     """
     model, state, _sha256 = reconstruct_model_from_ckpt_with_sha256(
         Path(ckpt_path),

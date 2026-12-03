@@ -151,8 +151,6 @@ def test_process_exam_amplitude_norm_zero_scale_skip(synthetic_ecg_flat):
 
 
 def test_process_exam_normalization_is_gain_invariant(synthetic_ecg_clean):
-    """The same exam at two gains, with normalization on, yields identical node
-    amplitudes (column 0), the whole point of the feature."""
     cfg = DatasetConfig.model_validate(
         {
             "dataset_source": "code15",
@@ -214,7 +212,6 @@ def test_process_exam_lead_index_out_of_range(synthetic_ecg_clean):
 def test_process_exam_inverted_signal_uses_polarity_aware(
     synthetic_ecg_clean, synthetic_ecg_inverted
 ):
-    """polarity_mode='auto' builds an inverted exam and flips every beat's polarity."""
     cfg = DatasetConfig.model_validate(
         {
             "dataset_source": "code15",
@@ -301,7 +298,6 @@ def test_skip_events_have_exam_lead_beat(synthetic_ecg_flat):
     res = process_exam(exam, cfg)
     assert not res.success
     lead_skips = [s for s in res.all_skips() if s.level == "lead"]
-    # skipped.jsonl attributes each lead-level skip to its exam and lead.
     assert {(s.exam_id, s.lead) for s in lead_skips} == {("evflat", 0), ("evflat", 1)}
 
 
@@ -358,13 +354,6 @@ def _tp_exam(n_samples: int, *, exam_id: str) -> ExamSample:
 
 
 def test_process_exam_turning_points_short_lead_skips_cleanly():
-    """A lead shorter than sosfiltfilt's padlen must skip, not crash.
-
-    For a 4th-order Butterworth, scipy pads by edge=15 and needs len>15, so
-    length 15 is too short and length 16 is the first valid length.
-    process_exam must produce a clean lead-level
-    'signal_too_short_for_filter' skip and never trip the defensive catch-all.
-    """
     cfg = DatasetConfig.model_validate(
         {
             "dataset_source": "code15",
@@ -387,14 +376,6 @@ def test_process_exam_turning_points_short_lead_skips_cleanly():
 
 
 def test_process_exam_x_axis_time_changes_topology_only(synthetic_ecg_noisy):
-    """graph.x_axis='time' must flow through to the VG and change only edge_index.
-
-    Turning-point nodes are non-uniformly spaced, so the time-axis visibility
-    geometry differs from the index-axis one for at least one beat, while node
-    arrays (features, times, sample mapping) are byte-identical between the
-    two builds. The noisy fixture is required: the noise-free synthetic beat
-    is smooth enough that both axes happen to yield identical topologies.
-    """
 
     def _build(x_axis: str) -> ExamResult:
         cfg = DatasetConfig.model_validate(

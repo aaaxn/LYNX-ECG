@@ -93,7 +93,6 @@ def test_beat_signal_valid_passes():
 
 
 def test_beat_signal_duration_skipped_for_boundary_when_enabled():
-    """Boundary beats (first/last/only) bypass the RR range check when flagged."""
     y = np.linspace(0.0, 1.0, 100, dtype=np.float32)
     for bt in (1, 2, 3):
         assert (

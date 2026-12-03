@@ -1,8 +1,7 @@
 """Streaming loaders for raw ECG datasets.
 
 The builder consumes ``ExamSample`` instances. Each loader is an iterable
-that yields ``ExamSample`` for one exam at a time, opening file handles
-inside the iterator (so multi-process workers can each open their own).
+that yields ``ExamSample`` for one exam at a time.
 
 The factory :func:`get_loader` resolves ``(dataset_source, source_variant)``
 through the registry in ``dataset.sources`` and instantiates the
@@ -63,17 +62,11 @@ def prepare_exam_sample(
     """Apply the config-driven source transforms to one exam.
 
     Order is fixed: the optional zero-phase band-pass runs first, at the
-    sample's **native** rate, exactly as the offline step that produced the
-    filtered HDF5 packs ran on the raw source. Then the optional anti-aliased
+    sample's **native** rate. Then the optional anti-aliased
     resample re-stamps ``sampling_rate``, and finally the optional per-exam
     amplitude normalization rescales the (already filtered, resampled) signal
     into a gain-invariant canonical scale. Labels, ids, and taxonomy pass
     through unchanged. Resampling to the sample's own rate is a no-op.
-
-    This is a pure per-sample function (SOS design is memoized per parameter
-    set) so the build can run it inside the parallel workers instead of the
-    single loader process. At high job counts the serial loader is the
-    build's wall-clock cap.
 
     Raises:
         DegenerateAmplitudeError: ``amplitude_normalization`` is set and the
@@ -119,11 +112,6 @@ def get_loader(
     ptbxl_label_mapping: str = "superclass5",
 ) -> Iterable[ExamSample]:
     """Resolve and instantiate the loader for the given source/variant.
-
-    Loaders yield **native-rate, untransformed** samples; the config-driven
-    band-pass / resample transforms are applied per sample by
-    :func:`prepare_exam_sample` (the build runs it inside the parallel
-    workers).
 
     ``ptbxl_label_mapping`` selects the PTB-XL label space; it is
     ignored by the CODE loaders, which carry the 6-class labels natively.

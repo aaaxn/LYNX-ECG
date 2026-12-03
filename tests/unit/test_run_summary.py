@@ -295,7 +295,6 @@ def test_snapshot_seed_is_read_from_a_snapshot_of_another_schema(tmp_path):
     [(SamplingConfig(), None), (SamplingConfig(mode="dynamic_pos_neg", n_neg=1), 1)],
 )
 def test_build_run_summary_records_epoch_composition(sampling, n_neg_per_epoch):
-    """Natural epochs hold the whole train split; dynamic epochs hold every positive + n_neg."""
     fx = _toy_dataset()
     s = build_run_summary(
         preset=_preset().model_copy(update={"sampling": sampling}),

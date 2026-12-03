@@ -1,25 +1,3 @@
-"""Training loop with DDP support and checkpoint selection.
-
-Public entry: :func:`train` runs the full schedule given a resolved config and
-already-built data loaders. CLI orchestration (path resolution, launcher
-dispatch) lives in ``src/cli/train.py``; this module is
-launcher-agnostic so it can be unit-tested in isolation.
-
-Checkpointing rule:
-- ``best_f1_val.pt``: saved whenever ``f1/macro`` on val improves.
-- ``best_pr_auc_val.pt``: saved whenever ``pr_auc/macro`` on val improves.
-- Final test evaluation (in :mod:`training.evaluate`) loads ``best_f1_val.pt``.
-
-Thresholds: every val evaluation tunes one F1-optimal threshold per class on
-the val predictions. Val F1 is reported at those thresholds, and each
-checkpoint stores the thresholds of its epoch. Test evaluation applies the
-stored thresholds, so test labels never choose a threshold.
-
-Early stop is triggered when ``f1/macro`` on val has not improved for
-``early_stop_patience`` consecutive eval rounds. The LR scheduler is
-``ReduceLROnPlateau`` driven by the same metric.
-"""
-
 from __future__ import annotations
 
 import itertools
@@ -60,8 +38,7 @@ class TrainResult:
 @dataclass
 class MicroBatchStats:
     """Detached per-micro-batch scalars the epoch loop folds into its running
-    training statistics. Kept detached and scalar so a whole window's
-    worth never pins autograd graphs (or logits) in memory.
+    training statistics.
     """
 
     loss: torch.Tensor
@@ -70,9 +47,9 @@ class MicroBatchStats:
 
 @dataclass
 class EpochTotals:
-    """Rank-local running sums returned by :func:`run_train_epoch`, ready for the
-    single cross-rank all-reduce the epoch summary performs. ``example_count``
-    weights the loss means.
+    """Rank-local running sums returned by :func:`run_train_epoch`.
+
+    ``example_count`` weights the loss means.
     """
 
     loss_weighted_sum: torch.Tensor
@@ -82,10 +59,7 @@ class EpochTotals:
 def configure_matmul_precision() -> None:
     """Enable TF32 tensor cores for float32 matmuls.
 
-    Covers the fp32 matmuls that run outside the bf16 autocast regions;
-    optimizer state math stays fp32 either way. Process-global and
-    idempotent. Called by :func:`train` and by the training benchmark so
-    measured step times match real runs.
+    Process-global and idempotent.
     """
     torch.set_float32_matmul_precision("high")
 
@@ -95,14 +69,7 @@ def build_optimizer(
 ) -> torch.optim.AdamW:
     """Construct the training AdamW exactly as the training loop uses it.
 
-    On CUDA the fused implementation is used: it applies the whole update in
-    one multi-tensor kernel instead of dozens of small launches, which matters
-    for this model (many small parameter tensors, launch-overhead-bound steps).
-    The fused kernel requires all parameters on a CUDA device, so CPU runs fall
-    back to the default (foreach) implementation.
-
-    Single source of truth: ``scripts/training/benchmark_training.py`` imports this so
-    benchmark step timings always measure the real optimizer.
+    On CUDA the fused implementation is used.
     """
     return torch.optim.AdamW(
         model.parameters(),
@@ -118,11 +85,6 @@ def _evaluate(
     device: torch.device,
     class_names: Sequence[str],
 ) -> tuple[dict[str, float], float, np.ndarray]:
-    """Evaluate on the val ``loader`` via the canonical :func:`evaluate_loader` path.
-
-    Returns ``(metrics_dict, avg_loss, thresholds)`` where ``thresholds`` is the
-    ``[C]`` array of per-class F1-optimal cutoffs tuned on this loader's data.
-    """
     report = evaluate_loader(model, loader, device, class_names=class_names, thresholds="tune_f1")
     return report.metrics, report.avg_loss, report.thresholds
 
@@ -135,17 +97,10 @@ def run_training_step(
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     grad_clip_norm: float | None,
 ) -> tuple[ModelOutput, torch.Tensor]:
-    """Run one optimizer step on ``batch``: the single source of truth for the
-    training loop's per-batch body, shared with ``scripts/training/benchmark_training.py``
-    so measured step times exercise the exact same op sequence as a real run.
-
-    Order (bit-identical to what a caller must not reorder): zero the
-    gradients -> forward the batch under :func:`bf16_autocast` -> compute
-    ``loss_fn(logits, target)`` (still inside the autocast
-    scope) -> backward -> optional grad-norm clipping -> optimizer step.
+    """Run one optimizer step on ``batch``.
 
     Returns ``(out, loss)``, the raw model output and the scalar training
-    loss, so the caller can accumulate the example-weighted loss.
+    loss.
     """
     optimizer.zero_grad(set_to_none=True)
     with bf16_autocast(device):
@@ -161,13 +116,6 @@ def run_training_step(
 
 
 def _iter_windows[T](iterable: Iterable[T], window_size: int) -> Iterator[list[T]]:
-    """Yield consecutive windows of up to ``window_size`` items from ``iterable``.
-
-    The final window is short when the item count is not a multiple of
-    ``window_size``, the leftover partial window that still earns its own
-    optimizer step. Items are pulled lazily (only one window is held at a time),
-    so wrapping a streaming ``DataLoader`` never materializes a whole epoch.
-    """
     iterator = iter(iterable)
     while True:
         window = list(itertools.islice(iterator, window_size))
@@ -177,9 +125,6 @@ def _iter_windows[T](iterable: Iterable[T], window_size: int) -> Iterator[list[T
 
 
 def _normalize_gradients_(model: nn.Module, denom: int) -> None:
-    """In place, divide every accumulated gradient by ``denom`` so a window's
-    summed-loss gradients become the gradient of the mean loss over its examples.
-    """
     for param in model.parameters():
         if param.grad is not None:
             param.grad.div_(denom)
@@ -206,17 +151,11 @@ def run_accumulated_training_step(
     ``loss_fn``. Gradients are zeroed once at the window start, clipped once, and
     the optimizer steps once.
 
-    A single-micro-batch window (the default ``gradient_accumulation_steps == 1``
-    case, and any leftover window of one) delegates to :func:`run_training_step`
-    so that path stays bit-for-bit identical to non-accumulated training, with no
-    ``*n_i`` / ``÷N`` round-trip on the gradients.
-
     Under DDP the all-reduce is suppressed on every micro-batch except the last
     via :func:`ddp.no_sync_context`; the final micro-batch's backward reduces the
     whole accumulated gradient, which DDP averages across ranks, so with equal
     per-rank example counts the result matches the mean over the global effective
-    batch. Returns one :class:`MicroBatchStats` per micro-batch for the caller's
-    running epoch statistics.
+    batch. Returns one :class:`MicroBatchStats` per micro-batch.
     """
     if len(window) == 1:
         out, loss = run_training_step(model, optimizer, window[0], device, loss_fn, grad_clip_norm)
@@ -450,8 +389,6 @@ def train(
                 }
             )
             history.append(log_payload)
-            # One machine-readable line per evaluated epoch, so a process that runs
-            # this CLI (a hyperparameter search) can follow the val curve live.
             tqdm.write(f"[epoch-metrics] {json.dumps(log_payload)}")
 
         scheduler.step(f1_macro if np.isfinite(f1_macro) else 0.0)

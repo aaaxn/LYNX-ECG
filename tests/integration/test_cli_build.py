@@ -1,9 +1,3 @@
-"""End-to-end integration tests for the ``dataset`` CLI.
-
-Generates a tiny synthetic CODE-15-shaped HDF5 source under a tmp
-``ECG_DATASETS_ROOT`` and exercises the build CLI against it.
-"""
-
 from __future__ import annotations
 
 import json
@@ -96,12 +90,6 @@ class _FakeWriterBase:
 
 
 def _qrs_pattern(n_samples: int, sampling_rate: int = 400, heart_rate: int = 70) -> np.ndarray:
-    """Hand-crafted ECG-like signal with periodic QRS spikes.
-
-    Deterministic, fast, and detectable by NeuroKit2 ecg_peaks. Avoids the
-    nk.ecg_simulate path that has shown intermittent hangs under pytest on
-    Python 3.14 + NumPy 2.x.
-    """
     period_samples = int(sampling_rate * 60 / heart_rate)
     sig = 0.05 * np.sin(2 * np.pi * np.arange(n_samples) / sampling_rate * 1.0)
     spike_offset = period_samples // 2
@@ -124,11 +112,6 @@ def _make_synthetic_code15(
     n_samples: int = 4096,
     lead_order: list[int] | None = None,
 ) -> None:
-    """Write a tiny CODE-15-shaped HDF5 with synthetic ECG signals.
-
-    DIII, AVR, AVL and AVF follow DI and DII, as in a real recording.
-    ``lead_order`` permutes the stored leads to imitate a wrong pack.
-    """
     rng = np.random.default_rng(42)
     sigs = np.zeros((n_exams, n_samples, 12), dtype=np.float32)
     for k in range(n_exams):
@@ -193,10 +176,6 @@ def _staging_paths(output_path: Path) -> list[Path]:
 
 
 def test_dataset_cli_resampled_limited_build_records_rate_and_limit(tmp_path, monkeypatch):
-    """A build with ``resample_to_hz`` set produces graphs at the resampled rate:
-    the HDF5 records the effective rate (and the source rate for provenance), and
-    the output filename carries the resample token. ``--limit-exams 3`` on a
-    5-exam source writes exactly 3 exams and adds the limit token."""
     datasets_root = tmp_path / "ecg_datasets"
     monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
     _make_synthetic_code15(datasets_root / "code15" / "code15_filtered.hdf5", n_exams=5)
@@ -459,7 +438,6 @@ def test_dataset_cli_later_label_contract_failure_is_not_a_skip(
 
 
 def _make_unfittable_code15(path: Path, n_exams: int = 3, n_samples: int = 4096) -> None:
-    """Synthetic source that produces zero valid graphs (flat signal, no detectable R-peaks)."""
     sigs = np.full((n_exams, n_samples, 12), 0.0, dtype=np.float32)
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as f:
@@ -475,7 +453,6 @@ def _make_unfittable_code15(path: Path, n_exams: int = 3, n_samples: int = 4096)
 
 
 def test_dataset_cli_no_valid_graphs_is_hard_error(tmp_path, monkeypatch):
-    """Empty output is never a successful build; partial file must not be promoted."""
     datasets_root = tmp_path / "ecg_datasets"
     monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
     _make_unfittable_code15(datasets_root / "code15" / "code15_filtered.hdf5", n_exams=3)
@@ -493,7 +470,6 @@ def test_dataset_cli_no_valid_graphs_is_hard_error(tmp_path, monkeypatch):
 
 
 def test_dataset_cli_rejects_misordered_limb_leads_without_hdf5(tmp_path, monkeypatch):
-    """A source that stores AVL, AVF, AVR in the AVR, AVL, AVF slots must not build graphs."""
     datasets_root = tmp_path / "ecg_datasets"
     monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
     source_path = datasets_root / "code15" / "code15_filtered.hdf5"
@@ -532,7 +508,6 @@ def test_dataset_cli_with_jobs_2_matches_jobs_1(tmp_path, monkeypatch):
     sequential_attrs, sequential_datasets = _h5_observables(outputs["1"])
     parallel_attrs, parallel_datasets = _h5_observables(outputs["2"])
     assert parallel_datasets == sequential_datasets
-    # created_at and the config snapshot (build.jobs) legitimately differ between the runs.
     run_specific = {"created_at", "config_json"}
     assert {k: v for k, v in parallel_attrs.items() if k not in run_specific} == {
         k: v for k, v in sequential_attrs.items() if k not in run_specific
@@ -540,7 +515,6 @@ def test_dataset_cli_with_jobs_2_matches_jobs_1(tmp_path, monkeypatch):
 
 
 def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypatch):
-    """Default build path must not accumulate all processed graph results before writing."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     config_path = repo_root / "config.json"
@@ -603,5 +577,4 @@ def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypat
     code = build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
 
     assert code == 0
-    # chunk_size=2: the first chunk is written after 2 of the 3 exams are processed.
     assert write_processed_counts == [2, 2, total_samples]

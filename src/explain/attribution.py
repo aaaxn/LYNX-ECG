@@ -1,24 +1,3 @@
-"""Integrated Gradients node attribution for the HierGNN ECG model.
-
-The attention surfaced in :class:`models.hier_model.AttentionMaps` is intrinsic
-and *class-agnostic*: it reflects how the model pools its hierarchy, not which
-nodes drive a *specific* diagnosis. The GIN subgraph encoder, where per-node
-(turning-point) information enters, has no attention at all. This module fills
-that gap with a *class-specific* post-hoc attribution.
-
-We use Integrated Gradients (Sundararajan, Taly & Yan, 2017) over the node
-feature tensor ``x`` (``[amplitude, t_norm_beat]`` per node), holding the graph
-structure fixed. IG is chosen over GNNExplainer/Captum because it needs no extra
-dependency, yields signed per-node importance, and satisfies the *completeness*
-axiom: the attributions sum to the prediction gap ``f(x) - f(baseline)``, which
-gives a built-in correctness check (see ``NodeAttribution.completeness_gap``).
-
-The attribution is computed for one ``(target_exam, target_class)`` at a time.
-Because the model pools per exam, gradients of one exam's logit w.r.t. another
-exam's nodes are structurally zero, so completeness is exact (up to Riemann error)
-for a single-exam input and node importances for other exams are ~0.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -76,13 +55,8 @@ def integrated_gradients(
     so the result is deterministic (no dropout) and does not change the model.
 
     Uses the midpoint Riemann rule with ``steps`` samples along the straight
-    path from ``baseline`` to ``x``. The ``steps`` interpolants are scored in
-    chunks of up to ``micro_batch`` via :func:`explain.replicate.replicate_inputs`
-    by replicating the (structurally identical) graph ``chunk_n`` times and
-    varying only ``x`` per copy, instead of one sequential forward per step;
-    this changes only wall-clock, not the returned values (see the parity test
-    in ``tests/unit/test_explain_attribution.py``). Lower ``micro_batch`` to
-    trade speed for peak memory.
+    path from ``baseline`` to ``x``. Lower ``micro_batch`` to trade speed for peak
+    memory.
     """
     validate_input_keys(inputs)
     if steps < 1:

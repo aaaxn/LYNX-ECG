@@ -93,13 +93,6 @@ def _try_polarity(
 
 
 def _score(info: dict[str, Any]) -> tuple[int, float, float]:
-    """Score for picking between two valid polarities (higher tuple wins).
-
-    Order:
-    1. peak count (more is better);
-    2. HR plausibility, penalised by absolute distance from 70 bpm;
-    3. median absolute amplitude at the anchors (taller QRS preferred).
-    """
     peaks = int(info.get("num_peaks_raw") or 0)
     hr = info.get("hr_median_bpm")
     hr_score = -abs(float(hr) - 70.0) if hr is not None else -1e9

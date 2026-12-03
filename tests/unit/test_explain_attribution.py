@@ -19,7 +19,6 @@ pytestmark = pytest.mark.unit
 
 
 def _two_exam_inputs() -> dict:
-    """Exam 0: subgraphs 0..3 (16 nodes). Exam 1: subgraph 4 (4 nodes)."""
     base = _ring_subgraphs(5)
     base.update(
         super_edge_index=torch.tensor([[0, 1, 2, 3], [1, 0, 3, 2]], dtype=torch.long),
@@ -33,14 +32,6 @@ def _two_exam_inputs() -> dict:
 
 
 def test_ig_satisfies_completeness():
-    """sum(IG) == f(x) - f(baseline) on a case with a NON-TRIVIAL gap.
-
-    Completeness is trivially satisfied when the prediction gap is ~0 (flat path
-    => zero gradients => both sides collapse to 0). To make the test
-    self-certifying, we first find a model that yields a healthy gap (scaled
-    inputs push the prediction away from the zero baseline), then assert the gap
-    is reproduced to integration precision. It cannot pass by collapsing to zero.
-    """
     torch.manual_seed(12345)
     inputs = _single_exam_inputs()
     inputs["x"] = inputs["x"] * 3.0
@@ -118,14 +109,6 @@ def _ig_reference(
     target_exam: int,
     steps: int,
 ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
-    """Sequential, one-forward-per-step reference.
-
-    Returns ``(node_importance, feature_importance, prediction_gap,
-    completeness_gap)``. Forces eval mode (and restores it after), matching what
-    ``integrated_gradients`` itself does internally. Otherwise this reference
-    would run with dropout active while the batched implementation does not,
-    an apples-to-oranges comparison rather than a parity check.
-    """
     was_training = model.training
     model.eval()
     try:
@@ -154,11 +137,6 @@ def _ig_reference(
 
 
 def test_ig_batched_matches_sequential_reference():
-    """Parity: the replicate-batched IG must match the sequential reference loop.
-
-    Uses steps=8, micro_batch=3 to force uneven chunking (3, 3, 2) and a
-    two-exam input so the target_exam offset arithmetic is exercised too.
-    """
     torch.manual_seed(7)
     model = _model()
     inputs = _two_exam_inputs()

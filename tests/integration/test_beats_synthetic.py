@@ -11,7 +11,6 @@ pytestmark = pytest.mark.integration
 
 
 def test_segment_basic_boundaries():
-    """Midpoint rule partitions the signal into contiguous, R-peak-anchored spans."""
     spans = segment_beats(signal_length=4000, peaks=np.array([500, 1500, 2500, 3500]))
 
     assert [s.boundary_type for s in spans] == [

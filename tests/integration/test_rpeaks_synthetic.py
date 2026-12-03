@@ -1,21 +1,3 @@
-"""Integration tests for polarity-aware R-peak detection on synthetic ECG.
-
-Note on synthetic-data polarity:
-
-``nk.ecg_simulate`` produces ECG-like waveforms whose absolute amplitude is
-sometimes larger at the S-wave trough than at the R-peak. The scoring
-function in :func:`dataset.rpeaks.detect_rpeaks` uses anchor amplitude
-as a tie-breaker, so on these synthetic signals ``polarity_mode='auto'``
-may legitimately pick ``-1`` even though the morphology is "clean".
-
-The tests below therefore avoid pinning the auto-selected polarity to a
-specific sign on synthetic data. Instead, they verify the contract:
-
-1. Both polarities are always tested.
-2. The peaks returned for ``y`` and ``-y`` are the same (symmetry).
-3. The auto-selected polarity for ``y`` and ``-y`` are opposite signs.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -53,7 +35,6 @@ def test_noisy_signal_still_detected(synthetic_ecg_noisy):
 
 
 def test_500hz_signal(synthetic_ecg_500hz):
-    """10 s simulated at 70 bpm: every beat is found once and the rate reads 70 bpm."""
     res = detect_rpeaks(synthetic_ecg_500hz, sampling_rate=500)
     assert isinstance(res, RPeakResult)
     assert 11 <= res.peaks.size <= 12

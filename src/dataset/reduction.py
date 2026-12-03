@@ -3,10 +3,8 @@
 Each reduction *method* is a :class:`BeatReducer` that owns everything
 method-specific: any lead-level pre-pass (e.g. the turning_points lowpass),
 the per-beat selection, the output QC contract, the node-amplitude source, and
-the filename token. The builder drives a single reducer uniformly, so a new
-method is added by writing one class and registering it in :func:`build_reducer`,
-not by threading ``if method == ...`` branches through the build pipeline, QC,
-and filename derivation.
+the filename token. A new method is one class registered in
+:func:`build_reducer`.
 
 The selection algorithms themselves live in :mod:`dataset.reducers`; the
 strategies here only wire them to config, the lead pre-pass, and QC.

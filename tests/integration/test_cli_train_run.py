@@ -282,7 +282,6 @@ def test_cli_train_seed_flag_writes_one_run_directory_per_seed(tmp_path: Path, m
 
 
 def test_split_normal_checkpoint_scores_only_its_test_part(tmp_path: Path) -> None:
-    """A split_normal checkpoint scores its held-out exams and refuses the training file."""
     from cli.evaluate import main as evaluate_main
     from cli.train import main as train_main
 

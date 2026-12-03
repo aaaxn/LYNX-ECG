@@ -1,5 +1,3 @@
-"""The packed batch of a loader against PyG collation of the dataset items."""
-
 from __future__ import annotations
 
 import dataclasses

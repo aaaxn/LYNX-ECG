@@ -1,25 +1,8 @@
 """Filter design and application for the dataset build pipeline.
 
-The band-pass mirrors the offline zero-phase Butterworth band-pass that
-produced ``code15_filtered.hdf5`` from ``code15_raw.hdf5`` (highpass 0.5 Hz,
-lowpass 40 Hz, order 4). Applying the *same* filter in-pipeline lets a raw
-source, such as the code100 WFDB tree, be built into graphs whose node
-amplitudes live in the same filtered domain as code15/codetest, instead of
-carrying baseline wander and high-frequency content the filtered datasets
-never see. It runs at the source's native rate, before any resampling, exactly
-as the offline step did. The scipy calls (``butter`` + ``sosfiltfilt`` with
-default padding, float64 compute) match the original byte-for-byte so a
-rebuild reproduces the existing filtered datasets.
-
-The low-pass is the per-lead smoothing filter used by the turning_points
-node reducer.
-
-Filter design is pure in its parameters, so the ``cached_*_sos`` variants
-memoize the SOS per distinct parameter set (``scipy.signal.butter`` is
-expensive enough to dominate when called once per lead per exam). The cached
-master arrays are kept read-only internally; callers receive a fresh writable
-copy (a few dozen floats, since ``sosfiltfilt``'s Cython kernel requires writable
-buffers), so no caller can corrupt the cache.
+The ``cached_*_sos`` variants memoize the SOS per distinct parameter set. The
+cached master arrays are kept read-only internally; callers receive a fresh
+writable copy, since ``sosfiltfilt``'s Cython kernel requires writable buffers.
 """
 
 from __future__ import annotations
@@ -65,8 +48,7 @@ def build_bandpass_sos(
 def build_lowpass_sos(*, sampling_rate: int, cutoff_hz: float, order: int = 4) -> np.ndarray:
     """Design a zero-phase Butterworth low-pass as second-order sections.
 
-    Used by the turning_points reducer to smooth each lead before extrema
-    detection. ``cutoff_hz`` must satisfy ``0 < cutoff_hz < fs/2``.
+    ``cutoff_hz`` must satisfy ``0 < cutoff_hz < fs/2``.
     """
     fs = float(sampling_rate)
     if fs <= 0:
@@ -122,11 +104,8 @@ def apply_bandpass(signal: np.ndarray, *, sos: np.ndarray) -> np.ndarray:
     """Zero-phase band-pass a ``[n_leads, n_samples]`` signal along the sample axis.
 
     Each lead is filtered independently (``sosfiltfilt``, forward-backward, so no
-    phase shift). The input is brought to float32 first, the ``ExamSample.signal``
-    contract dtype, and the storage dtype of the raw packs the offline filter
-    consumed, so every source enters the filter in the same numeric domain. The
-    compute then happens in float64 and the result is cast back to float32,
-    matching the offline filter that produced the filtered HDF5 packs.
+    phase shift). The input is cast to float32 first, the compute happens in
+    float64, and the result is cast back to float32.
     """
     sig = np.asarray(signal, dtype=np.float32)
     if sig.ndim != 2:

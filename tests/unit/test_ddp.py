@@ -65,8 +65,6 @@ def _capture_ddp_kwargs(monkeypatch) -> dict:
     ],
 )
 def test_wrap_model_reducer_flags(monkeypatch, kwargs, find_unused, static_graph):
-    """find_unused=False implies a static graph unless the caller (torch.compile)
-    forces it off; a per-batch-varying graph must never be static."""
     captured = _capture_ddp_kwargs(monkeypatch)
 
     ddp.wrap_model(torch.nn.Linear(2, 2), **kwargs)

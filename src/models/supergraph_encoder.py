@@ -62,15 +62,6 @@ class SupergraphEncoder(nn.Module):
         return 2 * k + 3 if self.edge_step_mode == "signed" else k + 2
 
     def _bucketize(self, edge_step: torch.Tensor) -> torch.Tensor:
-        """Map signed/unsigned step values to embedding bucket ids.
-
-        Bucket layout (signed): ``0=underflow``, ``1..(2K+1)`` for ``[-K..K]``,
-        ``2K+2=overflow``. Unsigned: ``0..K`` for ``[0..K]``, ``K+1=overflow``.
-
-        The mapping is one clamp. Boolean-mask indexing has a data-dependent
-        shape: it splits the compiled graph and makes the CPU wait for the GPU
-        in the middle of every forward pass.
-        """
         step = edge_step.to(dtype=torch.long)
         k = self.max_edge_step
         if self.edge_step_mode == "signed":
@@ -92,9 +83,6 @@ class SupergraphEncoder(nn.Module):
 
         Returns ``(h, attentions)`` where ``attentions`` is the per-layer
         attention ``[(edge_index, alpha), ...]`` (``alpha`` is ``[E, heads]``).
-        The attention is GATv2Conv's own per-edge softmax, computed unconditionally
-        as part of the normal forward pass, so surfacing it costs nothing extra and
-        callers that don't need it (the training/eval hot path) simply discard it.
         """
         if x.size(0) == 0:
             return x, []

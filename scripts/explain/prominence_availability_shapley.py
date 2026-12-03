@@ -3,14 +3,6 @@
 The report covers every CODE-Test exam under both availability rules
 (``beat_complete`` and ``per_region``) and stores per-class raw states and
 exact Shapley allocations. One invocation analyzes one checkpoint.
-
-Usage:
-    uv run python scripts/explain/prominence_availability_shapley.py \
-        --run 55=results/code100_tp_split_paper_s55/best_f1_val.pt \
-        --dataset graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5 \
-        --delineation-qc reports/region_delineation_qc/codetest_all_exam_region_delineation_qc.json \
-        --device cuda \
-        --output reports/prominence_availability_shapley/s55.json
 """
 
 from __future__ import annotations

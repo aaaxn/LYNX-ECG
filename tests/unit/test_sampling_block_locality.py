@@ -1,12 +1,3 @@
-"""Unit tests for the locality-preserving visit order in the pos/neg samplers.
-
-``_block_local_shuffle`` reorders an epoch index list so reads stay inside a
-sliding window of ``block_size`` dataset positions (page-cache friendly on
-HDF5 files larger than RAM) without changing the epoch *composition*. The
-dynamic sampler exposes it via ``block_size``; ``None`` keeps a fully random
-order.
-"""
-
 from __future__ import annotations
 
 import numpy as np

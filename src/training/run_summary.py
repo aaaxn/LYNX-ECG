@@ -1,14 +1,3 @@
-"""Run-start summary: print a banner and persist ``run_summary.json`` + ``preset.json``.
-
-Pure functions so they can be unit-tested without touching HDF5 / DDP:
-
-- :func:`build_run_summary` takes pre-loaded arrays + the resolved preset and
-  returns a plain ``dict``.
-- :func:`format_run_summary` renders the dict as a human-readable banner.
-- :func:`write_run_summary` and :func:`write_preset_snapshot` are the IO sinks
-  (rank 0 only, the caller's responsibility).
-"""
-
 from __future__ import annotations
 
 import json
@@ -28,12 +17,7 @@ SECTION_LABEL_WIDTH = 10
 
 @dataclass(frozen=True)
 class RepresentationProvenance:
-    """Stored-graph lineage of the training HDF5, mirrored into the summary.
-
-    Declared here (not imported from the HDF5 layer) so this module stays a
-    pure function of already-loaded values; the caller maps its metadata
-    source into this shape.
-    """
+    """Stored-graph lineage of the training HDF5, mirrored into the summary."""
 
     graph_type: str
     graph_x_axis: str
@@ -343,7 +327,6 @@ def format_run_summary(summary: dict[str, Any]) -> str:
 
 
 def _json_safe(obj: Any) -> Any:
-    """Recursively replace non-finite floats with None so JSON stays strict."""
     if isinstance(obj, dict):
         return {k: _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -366,10 +349,6 @@ def write_preset_snapshot(preset: TrainPreset, path: Path) -> None:
 
 
 def read_preset_snapshot_seed(path: Path) -> int:
-    """Return ``optim.seed`` of a preset snapshot.
-
-    It reads this one value, so the other fields of the snapshot can have the
-    schema of the commit that trained the run.
-    """
+    """Return ``optim.seed`` of a preset snapshot."""
     with path.open() as f:
         return json.load(f)["optim"]["seed"]

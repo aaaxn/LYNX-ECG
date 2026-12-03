@@ -1,5 +1,3 @@
-"""Strict, provenance-carrying prediction cohorts for paired model comparisons."""
-
 from __future__ import annotations
 
 import json
@@ -31,8 +29,7 @@ class PairedPredictionCohort:
     """Predictions from multiple models and seeds on one exact exam cohort.
 
     ``y_prob`` is shaped ``[models, seeds, exams, classes]``. Every model must
-    provide every listed seed; this rectangular contract keeps the estimand
-    explicit and prevents silent seed or exam dropping during comparison.
+    provide every listed seed.
 
     ``thresholds`` is shaped ``[models, seeds, classes]``: the per-class
     decision thresholds that each trained model tuned on the validation split.
@@ -89,10 +86,7 @@ def _require_string_keys(value: object, *, name: str) -> None:
 
     ``json.dumps`` silently coerces non-string keys (``{1: x}`` becomes
     ``{"1": x}``), so a payload carrying one would not survive a write/reload
-    round-trip unchanged. The persisted cohort would quietly disagree with the
-    object handed in. Nested containers are walked because provenance blobs are
-    embedded whole into the metadata JSON, so a bad key two levels down coerces
-    exactly like a top-level one.
+    round-trip unchanged.
     """
     if isinstance(value, dict):
         for key, item in value.items():

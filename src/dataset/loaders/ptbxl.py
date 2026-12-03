@@ -94,18 +94,6 @@ class PTBXLLoader:
 
     @functools.cached_property
     def _metadata_df(self):
-        """Fully prepared metadata + per-exam labels, built once per instance.
-
-        A pure function of the immutable constructor inputs (``_release_dir``,
-        ``limit_exams``, ``label_mapping``): parsed on first access and cached
-        in the instance ``__dict__``, so ``__len__`` and ``__iter__`` share one
-        parse instead of re-reading the CSVs on every call. Treat the returned
-        frame and its nested arrays as READ-ONLY. ``__len__`` only reads it;
-        ``__iter__`` reads rows and copies each cached label array at the
-        ``ExamSample`` yield boundary so caller mutation cannot corrupt the
-        cache. Different mappings/limits live on different instances, so the
-        cache never crosses them.
-        """
         import pandas as pd
 
         db_path = self._release_dir / "ptbxl_database.csv"
@@ -142,7 +130,6 @@ class PTBXLLoader:
         return df
 
     def _compute_labels(self, df, scp_path: Path):
-        """Per-exam multi-hot label vectors, ordered by ``self._label_names``."""
         if self.label_mapping == "superclass5":
             import pandas as pd
 

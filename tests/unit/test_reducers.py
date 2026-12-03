@@ -63,7 +63,6 @@ def test_uniform_n_greater_than_k_returns_k():
 
 
 def test_uniform_round_not_floor():
-    """linspace(0, 9, 4) = [0, 3, 6, 9]; round() preserves these exactly."""
     y = np.zeros(10, dtype=np.float32)
     out = reduce_uniform(y, target_nodes=4)
     assert np.array_equal(out, np.array([0, 3, 6, 9], dtype=np.int64))
@@ -105,7 +104,6 @@ def test_median_pool_n_less_than_k_returns_all():
 
 
 def test_median_pool_close_to_amplitude_median():
-    """Middle bin should pick the sample whose amplitude is closest to the bin median."""
     y = np.arange(30, dtype=np.float32)
     out = reduce_median_pool(y, target_nodes=10)
     assert 4 in out
@@ -127,7 +125,6 @@ def test_pip_anchored_n_less_than_k_returns_all():
 
 
 def test_pip_anchored_r_peak_at_start_collapses():
-    """r_peak coinciding with start does not double-count anchors."""
     y = _qrs_like(50, r_idx=0, amplitude=0.0)
     out = reduce_pip_anchored(y, target_nodes=10, r_peak_local_idx=0)
     assert out.size == 10
@@ -151,7 +148,6 @@ def test_pip_anchored_target_le_anchors_returns_anchors():
 
 
 def test_pip_anchored_flat_signal_no_crash():
-    """y_max == y_min must not produce NaN / divide-by-zero."""
     y = np.zeros(60, dtype=np.float32)
     out = reduce_pip_anchored(y, target_nodes=15, r_peak_local_idx=30)
     _output_invariants(out, len(y))
@@ -176,15 +172,6 @@ def test_pip_anchored_picks_high_curvature_first():
 
 
 def test_pip_anchored_normalize_axes_changes_priority():
-    """Axis normalization changes which chord's deviation wins.
-
-    Anchors 0, 10 (R) and 20. The left chord rises 10 units over 10 samples;
-    the right chord is flat at 10. Sample 5 sits 2 below the left chord and
-    sample 15 sits 1.2 below the right chord; every other sample is on a chord.
-    Raw axes: distances 2/sqrt(2) = 1.41 vs 1.2, so sample 5 wins.
-    Normalized axes (x / 20, y / 10): the left chord gets slope 2, so the
-    distances are 0.2/sqrt(5) = 0.089 vs 0.12, and sample 15 wins.
-    """
     y = np.full(21, 10.0, dtype=np.float32)
     y[:11] = np.arange(11)
     y[5] = 3.0
@@ -306,8 +293,6 @@ def test_tp_minimum_two_nodes():
 
 
 def test_tp_max_gap_forces_endpoints_and_fills():
-    """On a flat signal where turning_points produces only {R-peak, argmin},
-    max_gap_samples must force endpoints and fill large gaps."""
     n = 200
     y = np.zeros(n, dtype=np.float32)
     y[100] = 1.0

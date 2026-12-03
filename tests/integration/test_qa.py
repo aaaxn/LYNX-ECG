@@ -12,8 +12,6 @@ from tests.fixtures.synthetic_graph_hdf5 import build_tiny_hdf5
 
 pytestmark = pytest.mark.integration
 
-# The fixture holds 18 graphs of 8 nodes and 8 edges each, so graph G owns
-# node and edge rows 8 * G to 8 * G + 7.
 G = 7
 FIRST = 8 * G
 

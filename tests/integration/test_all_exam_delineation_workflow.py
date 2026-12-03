@@ -1,5 +1,3 @@
-"""Model-output-blind delineation QC over every label-defined control exam."""
-
 from __future__ import annotations
 
 import h5py

@@ -35,17 +35,9 @@ enforces this per graph and fails loudly otherwise.
 attributes loaders must derive from ``node_t`` / ``node_x`` (see
 :mod:`dataset.edge_attrs`).
 
-The current contract does not emit ``edge_type``: temporal edges are out of scope and
-the corresponding config keys (``graph.temporal_edges``,
-``graph.include_edge_type``) are forbidden by ``GraphConfig``.
-
 Pointer arrays are CSR-style: graph ``g`` owns nodes
 ``[graph_node_ptr[g], graph_node_ptr[g+1])`` and edges
 ``[graph_edge_ptr[g], graph_edge_ptr[g+1])``.
-
-Dataset names, dtypes, and required root attrs are declared once in
-:mod:`dataset.schema`; this writer creates datasets from that table and
-self-checks the attr contract at finalize.
 
 Workflow::
 
@@ -191,13 +183,7 @@ class DatasetWriter:
         self.add_exam_batch([(metadata, graphs)])
 
     def add_exam_batch(self, exam_graphs) -> None:
-        """Append ``(metadata, list[GraphRecord])`` pairs.
-
-        Convenience wrapper over :meth:`add_packed_exam_batch`: each exam's
-        graphs are packed here (validation included; see
-        :func:`dataset.records.pack_graphs`). The build pipeline packs inside
-        its workers and calls the packed method directly.
-        """
+        """Append ``(metadata, list[GraphRecord])`` pairs."""
         items: list[tuple[ExamMetadata, PackedGraphBatch]] = []
         for metadata, graphs in exam_graphs:
             graphs = list(graphs)
@@ -211,8 +197,7 @@ class DatasetWriter:
     ) -> None:
         """Append multiple exams with one resize/write batch per dataset.
 
-        Each exam's graphs arrive pre-packed (and pre-validated) in write
-        order; the writer only concatenates across exams and appends.
+        Each exam's graphs arrive pre-packed (and pre-validated) in write order.
         """
         items = list(exam_batches)
         if not items:

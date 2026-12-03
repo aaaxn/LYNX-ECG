@@ -1,11 +1,3 @@
-"""CODE-100 mixed-rate build: native 500/600 Hz records resampled to 300 Hz.
-
-The canonical CODE-100 configs read every ``_N1`` record at its own header rate
-and resample it to 300 Hz. These tests pin the two facts a merged or rebuilt
-file depends on: a 300 Hz exam gives the same graphs as the 300 Hz-only build,
-and each exam records the native rate it came from.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

@@ -3,9 +3,6 @@
 All render functions are pure: they take an open ``h5py.File`` and return a
 ``matplotlib.figure.Figure``. The backend is forced to ``Agg`` at import time
 so headless servers / pytest captured stdout don't crash on missing display.
-
-Per-graph reads go through :class:`dataset.schema.GraphSlice` (the shared
-CSR read pattern); this module only draws.
 """
 
 from __future__ import annotations

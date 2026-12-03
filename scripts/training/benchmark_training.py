@@ -19,11 +19,6 @@ Results go to ``--out`` as JSON (env + git metadata included) and a summary
 table is printed. Sections run in a fixed order with fixed sampler epochs so
 two invocations of the same script version are directly comparable.
 
-Usage:
-    uv run python scripts/training/benchmark_training.py \
-        --config configs/train/code100_tp.json \
-        --batch-sizes 128 --out reports/bench_baseline.json
-
 Page-cache caveat: the ``loader`` section depends on how much of the HDF5 is
 already resident in the OS page cache. The script records ``Cached:`` from
 ``/proc/meminfo`` before and after so before/after comparisons can be judged
@@ -152,9 +147,6 @@ def _train_step(
     grad_clip_norm: float | None,
     device: torch.device,
 ) -> None:
-    """One training step. Delegates to :func:`training.train.run_training_step`,
-    the single source of truth for the real training loop's per-batch body, so
-    benchmark step timings always measure exactly what a real run does."""
     run_training_step(model, optimizer, batch, device, loss_fn, grad_clip_norm)
 
 
@@ -187,8 +179,6 @@ def _peak_mem_gb(device: torch.device) -> dict[str, float]:
 
 
 class _LoaderFactory:
-    """Rebuild train/val loaders over shared datasets for a given batch size."""
-
     def __init__(
         self,
         preset: TrainPreset,
@@ -476,8 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     def cuda_oom_guard(fn, *fn_args) -> dict[str, Any]:
         """Run one measurement; on CUDA OOM record the error instead of dying.
 
-        Larger batch sizes are *expected* to eventually OOM during sweeps; the
-        earlier measurements must survive. Anything other than OOM re-raises.
+        Anything other than OOM re-raises.
         """
         try:
             return fn(*fn_args)

@@ -1,8 +1,4 @@
-"""Shared literal vocabularies used by config and runtime modules.
-
-This module intentionally depends only on :mod:`typing` so model, dataset, and
-training code can import these aliases without pulling in Pydantic or PyTorch.
-"""
+"""Shared literal vocabularies used by config and runtime modules."""
 
 from typing import Literal
 

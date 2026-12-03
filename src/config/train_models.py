@@ -1,11 +1,4 @@
-"""Pydantic v2 model for the training-stack JSON config (``extra='forbid'``).
-
-Mirrors ``configs/dataset/<preset>.json`` ergonomics: one JSON file under
-``configs/train/`` is the source of truth for a run; CLI flags only override
-discrete fields. Cross-field rules go in ``model_validator(mode='after')``
-so typos and conflicting combinations fail at load time, not deep inside the
-training loop.
-"""
+"""Pydantic v2 model for the training-stack JSON config (``extra='forbid'``)."""
 
 from __future__ import annotations
 
@@ -39,15 +32,8 @@ class Gatv2BeatEncoderConfig(BaseModel):
 class BeatEncoderConfig(BaseModel):
     """Beat-encoder selection plus exactly the knobs the selection reads.
 
-    Follows the ``node_reduction`` convention:
-    a ``method`` discriminator with per-method sub-configs, so a knob that the
-    chosen encoder cannot read is a load-time error instead of a silently dead
-    field. ``gcn`` deliberately has no sub-config, since it has no knobs beyond the
-    shared ``layers``.
-
-    Omitting the matching sub-config means "use the model's own defaults"; the
-    numbers themselves live on :class:`models.hier_model.HierGNNModel`, never
-    duplicated here.
+    Omitting the matching sub-config means "use the model's own defaults" of
+    :class:`models.hier_model.HierGNNModel`.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -115,21 +101,8 @@ class ModelConfig(BaseModel):
     def build(self, *, num_classes: int, num_leads: int) -> HierGNNModel:
         """Instantiate the :class:`HierGNNModel` this config describes.
 
-        Flat fields pass through by name. Those field names ARE the
-        constructor parameter names (enforced by a unit test), so adding a
-        plain hyperparameter is one config field plus one constructor
-        parameter with no third re-typing in between.
-
-        The nested ``beat_encoder`` field presents a
-        method-plus-sub-config surface to the JSON preset, while the model
-        keeps a flat signature (and therefore a flat, stable ``hparams`` /
-        checkpoint payload). Knobs the selected encoder cannot read are simply
-        not passed, so the model's own defaults land in ``hparams`` and no
-        default value is duplicated into the config layer.
-
         Device placement and DDP wrapping stay with the caller
-        (``.to(device)`` / :func:`training.ddp.wrap_model`): the config
-        describes an architecture, not a runtime.
+        (``.to(device)`` / :func:`training.ddp.wrap_model`).
         """
         from models.hier_model import HierGNNModel
 
@@ -235,8 +208,7 @@ class SubgraphRepresentationConfig(BaseModel):
 
     The defaults name the canonical loader behavior explicitly: use the
     stored visibility edges and derive ``delta_t``/``delta_y`` from
-    their endpoints. Keeping the two factors together prevents a caller from
-    changing one split or checkpoint consumer without the other.
+    their endpoints.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -317,12 +289,7 @@ class TrainPreset(BaseModel):
 
 
 def load_train_preset(path: Path | str) -> TrainPreset:
-    """Load and validate a JSON training preset.
-
-    There is one schema, and every preset on disk is written in it. A file in
-    any older shape fails ``extra='forbid'`` by name. No version tag or
-    migration path stands between the file and what it means.
-    """
+    """Load and validate a JSON training preset."""
     p = Path(path)
     with p.open("r") as f:
         data = json.load(f)

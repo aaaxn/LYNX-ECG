@@ -67,12 +67,6 @@ def test_prepare_exam_sample_filters_at_native_rate_before_resample():
 
 
 def test_code15_remaps_label_columns_to_canonical_order_by_name(tmp_path):
-    """The raw CODE-15/CODE-test HDF5 stores its label columns in the
-    physical order ``[1dAVb, RBBB, LBBB, SB, ST, AF]`` (ST *before* AF) and records
-    that true order in its ``label_names`` attr. The loader must remap columns to
-    the canonical ``(..., AF, ST)`` order *by name*, not pass them through
-    positionally, otherwise AF and ST are silently swapped in every build.
-    """
     path = tmp_path / "codetest_like.h5"
     n, t, leads = 3, 5, 12
     physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
@@ -96,8 +90,6 @@ def test_code15_remaps_label_columns_to_canonical_order_by_name(tmp_path):
 
 @pytest.mark.parametrize("dataset_source", ["code15", "codetest"])
 def test_code15_raises_when_labels_dataset_missing(tmp_path, dataset_source):
-    """A file that omits the ``labels`` dataset must be rejected; the loader must
-    not silently emit all-zero labels for a missing supervised signal."""
     path = tmp_path / "no_labels.h5"
     physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
     with h5py.File(path, "w") as f:
@@ -110,8 +102,6 @@ def test_code15_raises_when_labels_dataset_missing(tmp_path, dataset_source):
 
 
 def test_code15_raises_when_labels_wrong_column_count(tmp_path):
-    """A file whose ``labels`` dataset has the wrong number of columns must be
-    rejected with a clear message that includes the observed shape."""
     path = tmp_path / "wrong_cols.h5"
     physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
     with h5py.File(path, "w") as f:
@@ -152,8 +142,6 @@ def test_code15_raises_when_labels_have_surplus_rows(tmp_path):
 
 
 def test_code15_raises_when_label_names_attr_missing(tmp_path):
-    """A file without the ``label_names`` attr has unknown column semantics.
-    The loader must refuse loudly rather than guess a positional order."""
     path = tmp_path / "no_attr.h5"
     with h5py.File(path, "w") as f:
         f.create_dataset("tracings", data=np.zeros((1, 5, 12), dtype=np.float32))
@@ -246,8 +234,6 @@ def test_code15_iter_batches_matches_iter(tmp_path):
 
 
 def test_code15_transposes_regardless_of_lead_count(tmp_path):
-    """Tracings are [N, T, L]; the loader must transpose to [L, T]
-    unconditionally."""
     path = tmp_path / "code15_oddleads.h5"
     n, t, leads = 2, 5, 3
     signals = np.arange(n * t * leads, dtype=np.float32).reshape(n, t, leads)
@@ -402,8 +388,6 @@ def test_ptbxl_metadata_isolated_across_limit(tmp_path):
     release = tmp_path / "release"
     _write_ptbxl_release(release, rows=3)
 
-    # Both construction orders: a cached metadata table must not carry one
-    # instance's limit into another.
     for limits in ((1, 2), (2, 1)):
         loaders = [
             PTBXLLoader(release_dir=release, sampling_rate=500, limit_exams=limit)

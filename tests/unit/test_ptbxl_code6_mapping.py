@@ -1,10 +1,3 @@
-"""Tests for the PTB-XL CODE-6 label mapping.
-
-Covers the pure mapping functions (presence semantics, the AFIB-only /
-1AVB-only / complete-BBB-only rules, canonical class order), the loader's label-space
-selection, and the config validator that scopes the mapping to PTB-XL.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -97,7 +90,6 @@ def test_no_mapped_code_is_all_zero_undiagnosed():
     ],
 )
 def test_loader_label_space(tmp_path, mapping, names, taxonomy, positive):
-    """A complete RBBB exam is CD in the superclass space and RBBB in CODE-6."""
     import wfdb
 
     (tmp_path / "records500").mkdir()

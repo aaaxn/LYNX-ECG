@@ -1,5 +1,3 @@
-"""QC/report contracts for model-output-blind morphology delineation."""
-
 from __future__ import annotations
 
 import pytest

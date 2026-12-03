@@ -1,20 +1,3 @@
-"""Synthetic beat-graph + HDF5 builders shared by dataset/model integration tests.
-
-``make_beat_graph`` and ``tiny_dataset_config`` are the low-level pieces: a
-single deterministic (hash-seeded) beat ``GraphRecord`` and the 8-node
-pip_anchored natural-graph ``DatasetConfig`` used by every synthetic-HDF5
-integration test on this branch. ``make_exam_metadata`` builds a
-single-positive-class ``ExamMetadata`` for an arbitrary label space.
-
-``build_tiny_hdf5`` composes all three into the minimal fixture shared by
-tests/integration/test_dataset_supergraph.py and
-tests/integration/test_explain_ecg_timing.py: 3 exams (train/val/test fold) x
-2 leads x 3 beats, 5-class ptbxl-shaped labels. tests/integration/
-test_train_synthetic.py needs a differently-shaped fixture (8 exams, 2-class,
-alternating labels, for a real train/val split) and builds it directly from
-the low-level pieces rather than from ``build_tiny_hdf5``.
-"""
-
 from __future__ import annotations
 
 import zlib
@@ -174,12 +157,6 @@ def write_current_hdf5(
 
 
 def build_tiny_hdf5(tmp_path: Path) -> str:
-    """Build a tiny HDF5: 3 exams across 3 folds, 2 leads, 3 beats each per exam.
-
-    Shared by test_dataset_supergraph.py and test_explain_ecg_timing.py, which
-    both only need a bare, schema-valid HDF5 (for a model forward pass /
-    timing-bridge check) rather than a real train/val split.
-    """
     out = tmp_path / "tiny.h5"
     cfg = tiny_dataset_config(graph_leads=(0, 1))
     writer = DatasetWriter(

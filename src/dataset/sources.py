@@ -3,9 +3,6 @@
 Resolves ``(dataset_source, source_variant)`` to a path under
 ``$ECG_DATASETS_ROOT`` and validates ``sampling_rate`` consistency. The
 registry is closed: any combination not listed here is a config error.
-
-Loaders live in module-specific files; this module is the single source of
-truth for what variants exist and where their files are expected on disk.
 """
 
 from __future__ import annotations
@@ -84,9 +81,7 @@ _REGISTRY: tuple[SourceVariant, ...] = (
 def get_datasets_root() -> Path:
     """Return ``$ECG_DATASETS_ROOT``.
 
-    The variable is required: there is no machine-local default. A hardcoded
-    absolute path would silently resolve to the wrong (or a non-existent)
-    location on any other machine or in CI, so its absence is a loud error.
+    The variable is required: there is no machine-local default.
     """
     root = os.environ.get("ECG_DATASETS_ROOT")
     if not root:

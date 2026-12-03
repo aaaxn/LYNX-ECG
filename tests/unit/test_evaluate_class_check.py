@@ -1,9 +1,3 @@
-"""Unit tests for the class-name guard in ``evaluate_test``.
-
-The guard prevents a checkpoint's per-class thresholds from being silently
-applied to a different class ordering at test time.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

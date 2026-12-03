@@ -6,30 +6,6 @@ Exit codes:
 - Any other failure (missing file, unreadable checkpoint, dataset-checkpoint
   incompatibility, missing per-class thresholds) raises with its traceback.
 
-Usage examples::
-
-    # Per-class thresholds tuned on the val split and stored in the checkpoint
-    # (default mode, the paper protocol):
-    uv run evaluate --ckpt results/my_run/best_f1_val.pt --dataset path/to/data.h5
-
-    # One fixed threshold for every class:
-    uv run evaluate --ckpt ... --dataset ... --threshold-mode fixed --threshold 0.5
-
-    # The test part of the split of the checkpoint (the test rows of its split
-    # file, or the 10% test draw of split_normal), on the training HDF5 of the
-    # checkpoint:
-    uv run evaluate --ckpt ... --dataset path/to/train.h5 --test-part
-
-    # Only the exams listed in a file (one exam_id per line), e.g. a subset of
-    # the held-out exams of the training HDF5:
-    uv run evaluate --ckpt ... --dataset ... --exam-ids test_ids.txt
-
-    # Write metrics to JSON:
-    uv run evaluate --ckpt ... --dataset ... --output metrics.json
-
-    # Checkpoint that stores its thresholds as a NumPy array:
-    uv run evaluate --ckpt ... --dataset ... --allow-legacy-numpy-thresholds
-
 A checkpoint does not score a train or val exam of its own split. On its
 training HDF5, use --test-part or an exam ID list of held-out exams.
 """
@@ -151,14 +127,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entry point for the ``evaluate`` CLI.
-
-    Loads the checkpoint and the dataset with
-    :func:`training.inference.load_checkpoint_and_dataset`, then scores the
-    selected exams in a single-process forward pass, with no DDP init required.
-
-    Returns 0 on success.
-    """
     args = _parse_args(argv)
     console = Console()
 

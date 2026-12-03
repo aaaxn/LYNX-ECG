@@ -21,8 +21,7 @@ class DatasetFingerprint:
     Captures everything that must match for a model trained on one dataset to
     be validly evaluated on another: label/lead space, sampling rate, feature
     columns, amplitude normalization, stored graph type/x-axis, and the
-    canonical active node-reducer signature. Excludes per-exam arrays so it is
-    cheap to persist in a checkpoint via ``dataclasses.asdict``.
+    canonical active node-reducer signature.
     """
 
     num_classes: int
@@ -84,8 +83,7 @@ def assert_fingerprints_compatible(
 
     ``reference`` is the trusted baseline (the training dataset);
     ``candidate`` is the dataset being checked against it. The labels appear
-    in the error prose so the same comparator serves both the train-vs-test
-    split check and the checkpoint-vs-evaluation-dataset check.
+    in the error prose.
     """
     if candidate.num_classes != reference.num_classes:
         raise ValueError(
@@ -144,25 +142,7 @@ def assert_fingerprints_compatible(
 
 
 def assert_test_meta_compatible(train_meta: HDF5Meta, test_meta: HDF5Meta) -> None:
-    """Raise ``ValueError`` if a separate test dataset is incompatible with train.
-
-    Training may load an optional second HDF5 for the test split. It must be structurally compatible with the training
-    dataset, or evaluation silently scores against wrong data:
-
-    * ``num_classes`` / ``num_leads`` mismatches are unusable;
-    * a differing ``class_names`` order evaluates predictions against the wrong
-      ground-truth columns;
-    * a differing ``sampling_rate`` changes time-derived node features baked into
-      the graphs at build time (``dt_consecutive`` and the ``delta_t`` edge
-      attribute scale with 1/sampling_rate), so the model would see an
-      out-of-distribution test set;
-    * a differing ``amplitude_normalization`` changes the node-amplitude feature
-      scale. Raw and normalized builds live on different scales, so threshold
-      calibration from a normalized training set would not transfer to a raw test
-      set.
-
-    The invariant lives here so the two call sites cannot drift apart.
-    """
+    """Raise ``ValueError`` if a separate test dataset is incompatible with train."""
     assert_fingerprints_compatible(
         train_meta.fingerprint,
         test_meta.fingerprint,
@@ -175,10 +155,6 @@ def assert_model_meta_compatible(model_config: ModelConfig, meta: HDF5Meta) -> N
     """Raise ``ValueError`` when the model's input claims don't match the dataset.
 
     ``ModelConfig.in_channels`` / ``edge_dim`` declare what the HDF5 provides.
-    Unchecked, a mismatch only surfaces as an opaque shape error inside the
-    first GINEConv forward, after loaders and model are already up.
-    Both CLI entry points call this right after reading the metadata so the
-    failure is immediate and names both sides.
     """
     if model_config.in_channels != len(meta.node_feature_names):
         raise ValueError(
@@ -279,7 +255,7 @@ def require_compatible_dataset(
     ``class_names`` must match the dataset's class order (the per-class
     thresholds are keyed to that field, not to the fingerprint).
     Raises ``ValueError`` with an actionable message on any failure; returns
-    the parsed :class:`HDF5Meta` on success so callers read the file once.
+    the parsed :class:`HDF5Meta` on success.
     """
     meta = read_hdf5_meta(h5_path)
 

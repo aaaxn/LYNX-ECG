@@ -47,12 +47,6 @@ def test_gather_predictions_empty_loader(monkeypatch):
 
 
 def test_gather_predictions_loss_matches_bce(monkeypatch):
-    """avg_loss is unweighted BCEWithLogitsLoss reduced PER ELEMENT.
-
-    Per-element (sum / numel) keeps it on the same scale as the training loop's
-    mean-reduced train/loss_epoch; dividing by num samples would inflate it by a
-    factor of num_classes.
-    """
     import numpy as np
 
     from training.inference import gather_predictions
@@ -281,11 +275,6 @@ def _patch_predict_collaborators(
 
 
 def test_predict_on_dataset_wires_arguments_through(monkeypatch):
-    """predict_on_dataset must: validate the dataset against the checkpoint,
-    build the dataset over np.arange(meta.total_exams) with the model's
-    num_leads and the checkpoint's symmetrize_edges flag, build a
-    non-shuffling loader with the requested batch_size/num_workers, and
-    gather predictions with the model's num_classes and desc."""
     import numpy as np
 
     from training.inference import predict_on_dataset
@@ -346,9 +335,6 @@ def test_predict_on_dataset_wires_arguments_through(monkeypatch):
 
 
 def test_predict_on_dataset_closes_dataset_even_when_gather_raises(monkeypatch):
-    """The dataset must be closed via try/finally, not only on the happy path.
-    a leaked HDF5 handle on an exception is exactly the bug this helper must
-    not reintroduce relative to the hand-written per-script try/finally blocks."""
     from training.inference import predict_on_dataset
 
     def _raise():
@@ -363,8 +349,6 @@ def test_predict_on_dataset_closes_dataset_even_when_gather_raises(monkeypatch):
 
 
 def test_load_checkpoint_and_predict_composes_reconstruct_and_predict(monkeypatch):
-    """load_checkpoint_and_predict must load the checkpoint exactly once and
-    return a CheckpointPredictions bundling model/state/meta/predictions."""
     from training.inference import CheckpointPredictions, load_checkpoint_and_predict
 
     rec = _patch_predict_collaborators(monkeypatch)
@@ -391,11 +375,6 @@ def test_load_checkpoint_and_predict_composes_reconstruct_and_predict(monkeypatc
     "entry_point", ["load_checkpoint_and_predict", "load_checkpoint_and_dataset"]
 )
 def test_checkpoint_entry_points_forward_explicit_legacy_numpy_flag(monkeypatch, entry_point):
-    """The explicit legacy opt-in reaches reconstruct_model_from_ckpt_with_sha256.
-
-    The per-exam figure/occlusion scripts must be able to re-infer from the one
-    historical checkpoint whose NumPy ``thresholds`` the safe loader rejects; the
-    opt-in has to survive both wrappers (default False for everyone else)."""
     import training.inference as inf
 
     rec = _patch_predict_collaborators(monkeypatch)
@@ -412,11 +391,6 @@ def test_checkpoint_entry_points_forward_explicit_legacy_numpy_flag(monkeypatch,
 
 
 def test_load_checkpoint_and_dataset_wires_arguments_through(monkeypatch):
-    """load_checkpoint_and_dataset must: reconstruct the model exactly once,
-    put it in eval mode, validate the dataset against the checkpoint, and open an ExamGraphDataset over
-    np.arange(meta.total_exams) using the model's num_leads and the
-    checkpoint's symmetrize_edges flag, mirroring predict_on_dataset's own
-    dataset construction exactly."""
     import numpy as np
 
     from training.inference import load_checkpoint_and_dataset
@@ -485,11 +459,6 @@ def test_load_checkpoint_and_dataset_derives_symmetrize_edges_false_by_default(m
 
 
 def test_load_checkpoint_and_dataset_propagates_value_error_uncaught(monkeypatch):
-    """require_compatible_dataset's ValueError must propagate straight through
-    and must NOT be caught here. CLI call sites wrap this call according to
-    their own
-    error-reporting contract, and load_checkpoint_and_dataset must not intercept
-    that decision."""
     from training.inference import load_checkpoint_and_dataset
 
     def _raise(*_args, **_kwargs):
@@ -502,9 +471,6 @@ def test_load_checkpoint_and_dataset_propagates_value_error_uncaught(monkeypatch
 
 
 def test_checkpoint_dataset_bundle_is_a_context_manager_that_closes_on_exit(monkeypatch):
-    """`with bundle:` is the documented replacement for a hand-written
-    try/finally: dataset.close(). Entering yields the bundle unchanged;
-    exiting normally closes the dataset."""
     from training.inference import load_checkpoint_and_dataset
 
     rec = _patch_predict_collaborators(monkeypatch)
@@ -522,9 +488,6 @@ def test_checkpoint_dataset_bundle_is_a_context_manager_that_closes_on_exit(monk
 
 
 def test_checkpoint_dataset_bundle_closes_dataset_even_when_body_raises(monkeypatch):
-    """The dataset must be closed even when the `with` block raises, the
-    same leaked-handle-on-exception bug the hand-rolled try/finally blocks
-    had to avoid."""
     from training.inference import load_checkpoint_and_dataset
 
     rec = _patch_predict_collaborators(monkeypatch)

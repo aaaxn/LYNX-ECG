@@ -1,13 +1,6 @@
 """A batch as the HDF5 stores it, and its expansion on the training device.
 
-PyG collation builds every tensor of a batch in the loader worker: 64-bit
-edge indices with node offsets, edge attributes, and the node-to-subgraph
-vector. For a batch of 128 exams these are about 50 MiB, which a worker
-copies to shared memory and the main process copies to pinned memory.
-
-:class:`PackedBatch` holds the stored arrays of the exams, one after the
-other, and the per-graph counts: about 13 MiB. :meth:`PackedBatch.to` moves
-them to a device and builds there the same tensors that PyG collation of
+:meth:`PackedBatch.to` builds the same tensors that PyG collation of
 ``ExamGraphDataset[i]`` items gives, value for value.
 """
 

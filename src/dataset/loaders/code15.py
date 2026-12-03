@@ -13,7 +13,7 @@ Both share the upstream packed HDF5 schema:
   CODE files pack the classes as ``[1dAVb, RBBB, LBBB, SB, ST, AF]`` (ST before
   AF), so the loader remaps columns to the canonical
   :data:`~dataset.loaders.CODE_6CLASS_LABEL_NAMES` order *by name*. Column
-  position is never trusted. Doing so silently swaps
+  position is never trusted: it would swap
   AF and ST. The attr is required; a file without it is rejected.
 
 Label taxonomies:
@@ -75,12 +75,6 @@ class Code15Loader:
     def _canonical_permutation(
         self, h5_file, label_names: tuple[str, ...]
     ) -> tuple[tuple[str, ...], list[int]]:
-        """Return validated physical names and their permutation to canonical order.
-
-        ``label_names[i]`` (the canonical order this loader emits) is found at
-        physical column ``perm[i]`` in the raw ``labels`` dataset. Contract
-        failures are raised before any label value is converted.
-        """
         context = f"HDF5 source {self.hdf5_path} 'label_names'"
         if "label_names" not in h5_file.attrs:
             raise LabelContractError(

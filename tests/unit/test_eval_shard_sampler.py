@@ -1,11 +1,3 @@
-"""Unit tests for EvalShardSampler, the non-padding DDP eval shard.
-
-DistributedSampler(drop_last=False) repeats
-samples to equalise per-rank counts, which inflates all-gathered eval metrics
-with duplicates. EvalShardSampler must partition the dataset exactly: every
-index appears on exactly one rank, none are dropped, none duplicated.
-"""
-
 from __future__ import annotations
 
 import pytest

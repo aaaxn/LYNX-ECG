@@ -106,11 +106,6 @@ def test_minimal_none_validates():
     ],
 )
 def test_persisted_contract_fields_stay_accepted(section: str, field: str, value: object) -> None:
-    """Every built HDF5 stores these fields in its config_json contract.
-
-    They drive no runtime branch, so they look dead. Removing one makes
-    `require_dataset_contract` reject every dataset built before the removal.
-    """
     config = DatasetConfig.model_validate(_minimal_dataset_dict(**{section: {field: value}}))
     assert getattr(getattr(config, section), field) == value
 

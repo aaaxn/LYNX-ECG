@@ -82,7 +82,6 @@ def test_positive_calls_use_each_class_threshold_not_logit_zero():
 
 
 def test_compute_metrics_excludes_absent_positive_classes_from_macro_metrics():
-    """Classes with no positives are unmeasurable and excluded from macro metrics."""
     y_true = np.array(
         [
             [1, 0, 0],
@@ -132,9 +131,6 @@ def test_compute_metrics_excludes_absent_positive_classes_from_macro_metrics():
 
 
 def test_pr_auc_zero_positive_class_does_not_drag_macro():
-    """sklearn returns AP=0.0 (not NaN) for a zero-positive column; the
-    positive-support mask must exclude it so pr_auc/macro equals the mean over
-    measurable classes only."""
     rng = np.random.default_rng(7)
     n = 100
     y_true = np.zeros((n, 2), dtype=np.int64)
@@ -200,7 +196,6 @@ def test_metrics_macro_invariant():
 
 
 def test_tune_thresholds_falls_back_when_no_positives():
-    """Classes with zero positives keep the default 0.5 cutoff."""
     rng = np.random.default_rng(1)
     n, c = 100, 3
     y = np.zeros((n, c), dtype=np.int64)
@@ -271,12 +266,6 @@ def test_tune_thresholds_matches_bruteforce_reference():
 
 
 def test_default_tuning_reaches_the_best_f1_of_any_cut():
-    """The default search is exact: no cutoff on the same data gives a higher F1.
-
-    The rare class has every probability below 0.05, as a model trained at
-    natural prevalence can produce; a fixed 0.05..0.95 grid could not reach
-    its best cut.
-    """
     rng = np.random.default_rng(3)
     n = 600
     y = np.zeros((n, 2), dtype=np.int64)
@@ -348,13 +337,6 @@ def test_brier_score_known_value():
 
 
 def test_ece_perfectly_calibrated_is_low():
-    """ECE must be near zero for perfectly calibrated predictions.
-
-    A Bernoulli model is perfectly calibrated by construction: labels are drawn
-    from Bernoulli(p) for each predicted probability p, so the empirical
-    positive rate within any bin converges to the mean predicted probability in
-    that bin.  With 5000 samples the ECE must stay well below 0.05.
-    """
     rng = np.random.default_rng(42)
     n = 5000
     probs_col = rng.uniform(0.01, 0.99, size=n)
@@ -369,11 +351,6 @@ def test_ece_perfectly_calibrated_is_low():
 
 
 def test_ece_maximally_miscalibrated():
-    """ECE must be near 1 for fully anti-calibrated predictions.
-
-    When the model always outputs probability ~1 for the negative class,
-    every sample lands in the highest bin with confidence≈0.99 but accuracy=0.
-    """
     n = 200
     probs_col = np.full(n, 0.99)
     y_col = np.zeros(n, dtype=np.int64)

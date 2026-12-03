@@ -1,14 +1,3 @@
-"""All-exam Prominence PR-QRS-T Shapley under two availability rules.
-
-For every CODE-Test exam, the eight structural-deletion states are evaluated
-once per availability rule, and the three morphology-class outputs are read
-from the same forward pass because Prominence intervals are class-independent.
-``beat_complete`` keeps all-or-nothing support;
-``per_region`` lets a beat missing only its T contribute its PR and its QRS.
-The two rules attenuate in opposite directions, so paired reports bracket the
-region effects from both sides.
-"""
-
 from __future__ import annotations
 
 import math
@@ -116,13 +105,7 @@ class ClassStateScoreModel(BaseModel):
 
 
 class MulticlassStateModel(BaseModel):
-    """One deletion state's structural audit and all class outputs.
-
-    ``structural`` reuses :class:`CoalitionStateModel`: its removed-node and
-    cascade counts are class-independent, but its ``probability``/``logit``
-    mirror the first morphology class only. Read per-class scores from
-    ``class_scores``.
-    """
+    """One deletion state's structural audit and all class outputs."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 

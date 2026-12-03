@@ -1,14 +1,3 @@
-"""Unit tests for training.efficiency and training.inference helpers.
-
-Structure:
-- Pure-helper tests (no I/O, no model, no wall-clock): count_parameters,
-  _beats_to_exam_sums, compute_reduction_stats_from_arrays,
-  format_params_human, batch_to_forward_kwargs, single_exam_inputs.
-- Smoke tests for the measurement functions: verify signatures and invariants
-  (e.g. measure_flops restores model device) using a tiny synthetic model +
-  dataset stub. Wall-clock values are NOT asserted.
-"""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -96,7 +85,6 @@ def test_reduction_stats_stores_sampling_rates() -> None:
 
 
 def test_retained_fraction_resampled_formula() -> None:
-    """retained_fraction_resampled = reduced / orig (same sampling-rate space)."""
     stats = _make_simple_arrays([100, 200], [10, 20], [0, 0], [2], source_sr=400, target_sr=300)
     r = stats["retained_fraction_resampled"]
     assert r["mean"] == pytest.approx(0.10)
@@ -107,12 +95,6 @@ def test_retained_fraction_resampled_formula() -> None:
 
 
 def test_retained_fraction_native_formula() -> None:
-    """retained_fraction_native = reduced / (orig * source_sr / target_sr).
-
-    With orig=300, reduced=30, source_sr=400, target_sr=300:
-        implied_native_count = 300 * (400/300) = 400
-        retained = 30 / 400 = 0.075
-    """
     stats = _make_simple_arrays([300], [30], [0], [1], source_sr=400, target_sr=300)
     assert stats["retained_fraction_native"]["mean"] == pytest.approx(0.075)
     assert stats["reduction_fraction_native"]["mean"] == pytest.approx(0.925)
@@ -126,7 +108,6 @@ def test_edges_per_beat_stats() -> None:
 
 
 def test_nodes_per_exam_sum() -> None:
-    """nodes_per_exam = sum of reduced nodes for each exam's beats."""
     stats = _make_simple_arrays(
         [100, 200, 150],
         [10, 20, 15],
@@ -150,11 +131,6 @@ def test_edges_per_exam_from_synthetic_edge_ptr() -> None:
 
 
 def test_reduction_stats_zero_orig_nodes_stay_finite() -> None:
-    """A beat with zero original nodes counts as retained 0 instead of NaN/inf.
-
-    Beats: (orig=0, reduced=0) -> retained 0; (orig=100, reduced=10) -> 0.1 at
-    the resampled rate and 10 / (100 * 400 / 300) = 0.075 at the native rate.
-    """
     stats = _make_simple_arrays([0, 100], [0, 10], [0, 5], [2], source_sr=400, target_sr=300)
     assert stats["retained_fraction_resampled"]["mean"] == pytest.approx(0.05)
     assert stats["reduction_fraction_resampled"]["mean"] == pytest.approx(0.95)
@@ -236,13 +212,6 @@ def test_batch_to_forward_kwargs_subgraph_beat_none_when_absent() -> None:
 
 
 class _SyntheticDataset:
-    """Minimal dataset stub that the measurement functions accept.
-
-    Returns PyG Data objects with all fields required by batch_to_forward_kwargs.
-    Node count varies by index to simulate graph-size variability, and node
-    features differ per exam so row alignment is observable.
-    """
-
     def __init__(self, size: int = 3, n_nodes_base: int = 4) -> None:
         self._size = size
         self._n_nodes_base = n_nodes_base
@@ -288,7 +257,6 @@ class _DummyForwardModel(nn.Module):
 
 
 def test_single_exam_inputs_rows_match_the_requested_exam() -> None:
-    """Attribution masks align row-for-row with dataset[exam_idx].x (HDF5 node order)."""
     ds = _SyntheticDataset(size=3)
     kwargs = single_exam_inputs(ds, 1, torch.device("cpu"))
     assert torch.equal(kwargs["x"], ds[1].x)
@@ -296,7 +264,6 @@ def test_single_exam_inputs_rows_match_the_requested_exam() -> None:
 
 
 def test_measure_latency_smoke() -> None:
-    """Warmup passes are excluded and throughput is exams per second of mean latency."""
     model = _DummyForwardModel()
     ds = _SyntheticDataset(size=5)
     device = torch.device("cpu")
@@ -316,11 +283,6 @@ def test_measure_peak_memory_cpu_returns_none() -> None:
 
 
 def test_measure_flops_smoke() -> None:
-    """FLOPs match the analytic count for the first n_exams exams.
-
-    Linear(2, 1) costs 2 * 2 * 1 = 4 FLOPs per node (multiply-add = 2 ops).
-    Exams 0 and 1 have 4 and 5 nodes: 16 and 20 FLOPs, mean 18.
-    """
     model = _DummyForwardModel()
     ds = _SyntheticDataset(size=3)
     result = measure_flops(model, ds, n_exams=2)

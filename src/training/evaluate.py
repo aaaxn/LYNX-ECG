@@ -1,11 +1,3 @@
-"""Loader evaluation and final test evaluation.
-
-:func:`evaluate_loader` is the single inference→metrics→threshold path shared by
-the training loop's val/peek evals, the final test eval, and the ``evaluate``
-CLI. :func:`evaluate_test` wraps it with checkpoint loading and the class-name
-guard for the post-training test pass.
-"""
-
 from __future__ import annotations
 
 import json

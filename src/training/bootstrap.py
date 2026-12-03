@@ -1,18 +1,3 @@
-"""Nonparametric bootstrap confidence intervals for evaluation metrics.
-
-Resamples exams with replacement and recomputes a metric on each resample to
-form a percentile confidence interval. The metric is supplied as a callable
-``(labels, scores) -> dict[str, float]`` so the CI uses the *exact* metric
-definitions reported in the paper tables (for example,
-:func:`training.metrics.compute_metrics`), with no divergent metric
-reimplementation.
-
-When aligned per-exam predictions are available for several model families,
-the paired routine reuses every exam resample across all models and reports the
-difference between their mean metrics across trained seeds. The scalar routines
-give CIs for per-exam scores.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -34,14 +19,8 @@ class MetricCI:
     """Point estimate and a percentile confidence interval for one metric.
 
     ``n_effective`` is the number of bootstrap resamples that yielded a finite
-    value for this key. For a PER-CLASS key it falls below ``n_boot`` on
-    resamples where that class lost all its positives (NaN, per the metric's
-    positive-support rule). For a MACRO key it stays ~``n_boot`` because the
-    macro is finite as long as *some* class has support, but then such a
-    resample averages over only the surviving classes, so a macro CI implicitly
-    assumes consistent per-class support. That assumption is exact for large
-    test sets; for small sets with very rare classes a few resamples shift the
-    macro denominator (a minor, disclosed approximation).
+    value for this key. From :func:`bootstrap_scalar_ci`, it is the number of
+    finite sample values.
     """
 
     point: float
@@ -77,10 +56,9 @@ def paired_bootstrap_model_differences(
 
     ``mean_seed(metric(reference)) - mean_seed(metric(comparator))``.
 
-    Every model and seed receives the identical resampled exam indices. This
-    preserves within-exam pairing and isolates sampling uncertainty from the
-    separately reported between-seed variation. Seeds themselves are not
-    resampled, so the interval is conditional on the supplied trained runs.
+    Every model and seed receives the identical resampled exam indices. Seeds
+    themselves are not resampled, so the interval is conditional on the
+    supplied trained runs.
 
     Returns:
         ``{comparator: {metric_key: MetricCI}}``. Positive values favor the
@@ -220,12 +198,9 @@ def bootstrap_scalar_ci(
 
     Resamples the elements of ``values`` with replacement ``n_boot`` times and
     takes the ``[alpha/2, 1-alpha/2]`` percentiles of the resampled statistic.
-    Used for per-exam interpretability metrics (e.g. deletion/insertion AUC, or a
-    per-positive region-alignment lift), where each element is one exam's scalar
-    score. Pass ``statistic=np.median`` to match a median point estimate.
 
     Non-finite values are dropped before resampling. The point estimate is the
-    statistic on the full (finite) sample, so it matches the reported number.
+    statistic on the full (finite) sample.
 
     ``statistic_axis=True`` declares that ``statistic`` accepts an ``axis=``
     keyword (e.g. ``np.mean``, ``np.median``) and switches to a one-shot
@@ -236,11 +211,9 @@ def bootstrap_scalar_ci(
     row-major order whether it is asked for one ``(n_boot, n)`` draw or
     ``n_boot`` sequential ``(n,)`` draws, so for a fixed ``seed`` this path
     draws the *same* resample indices as the loop path and, given an
-    axis-aware ``statistic``, reproduces its output exactly. The flip is a
-    pure performance change, not a statistical approximation. If
+    axis-aware ``statistic``, reproduces its output exactly. If
     ``statistic`` does not actually accept ``axis=``, the resulting
-    ``TypeError`` propagates uncaught, since the caller declared a contract it
-    didn't honor.
+    ``TypeError`` propagates uncaught.
     """
     arr = np.asarray(values, dtype=np.float64).ravel()
     arr = arr[np.isfinite(arr)]
@@ -277,10 +250,9 @@ def median_iqr_ci(
 
     Returns ``{median, q25, q75, ci_lo, ci_hi, n}`` ready for JSON. The IQR
     (``q25``/``q75``) describes the spread of the per-item sample; ``ci_lo`` /
-    ``ci_hi`` is the bootstrap uncertainty on the median *estimate* itself, which
-    is what a small-``n`` claim rests on. Non-finite values are dropped; an empty
-    or all-NaN sample yields all-NaN fields with ``n=0`` (so per-class metrics
-    with no support report the gap instead of crashing).
+    ``ci_hi`` is the bootstrap uncertainty on the median *estimate* itself.
+    Non-finite values are dropped; an empty or all-NaN sample yields all-NaN
+    fields with ``n=0``.
     """
     a = np.asarray(values, dtype=np.float64).ravel()
     a = a[np.isfinite(a)]

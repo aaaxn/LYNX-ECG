@@ -46,26 +46,6 @@ def _expected_calibration_error(
     prob_col: np.ndarray,
     n_bins: int,
 ) -> float:
-    """Compute the expected calibration error for a single binary class.
-
-    Uses equal-width binning over ``[0, 1]`` (``n_bins`` uniform intervals).
-    For each non-empty bin the signed gap between mean predicted confidence
-    and mean empirical accuracy is weighted by the fraction of samples in
-    that bin.
-
-    ``ECE = sum_b (n_b / N) * |acc_b - conf_b|``
-
-    Empty bins contribute nothing to the sum (they have zero weight).
-
-    Args:
-        y_true_col: ``[N]`` binary 0/1 targets for one class.
-        prob_col: ``[N]`` predicted probabilities for that class (in [0, 1]).
-        n_bins: number of equal-width bins; normally ``_ECE_BINS``.
-
-    Returns:
-        ECE as a float in [0, 1], or ``float("nan")`` when ``prob_col`` is
-        empty.
-    """
     if prob_col.size == 0:
         return float("nan")
 
@@ -137,9 +117,7 @@ def compute_metrics(
         * ``f1/<class>`` / ``f1/macro``: binary F1 at the applied threshold.
         * ``auroc/<class>`` / ``auroc/macro``: area under the ROC curve.
         * ``pr_auc/<class>`` / ``pr_auc/macro``: average precision (area
-          under the precision-recall curve). Threshold-free like AUROC, but
-          conditioned on the positive class, so it keeps discriminating
-          between models when AUROC saturates under heavy class imbalance.
+          under the precision-recall curve).
         * ``precision/<class>`` / ``precision/macro``: binary precision.
         * ``recall/<class>`` / ``recall/macro``: binary recall.
         * ``accuracy/<class>`` / ``accuracy/macro``: binary accuracy.
@@ -147,7 +125,7 @@ def compute_metrics(
           the applied threshold.  No macro key (counts are not averageable).
         * ``brier/<class>`` / ``brier/macro``: Brier score per class.
         * ``ece/<class>`` / ``ece/macro``: expected calibration error per
-          class (equal-width binning, ``_ECE_BINS`` bins).
+          class (equal-width binning, 10 bins).
 
         For ``f1``, ``precision``, ``recall``, and ``accuracy``: classes with
         no positives in ``y_true`` yield ``NaN`` and are excluded from the
@@ -155,9 +133,7 @@ def compute_metrics(
         without positive samples).
 
         ``brier``, ``ece``, and ``confusion`` are **not** positive-support
-        masked: all three are mathematically defined for a constant-zero class
-        and provide meaningful signal (e.g. ECE reflects how well the model
-        has learned to output low probabilities for always-negative classes).
+        masked.
     """
     try:
         y_true = np.asarray(y_true)
@@ -275,23 +251,18 @@ def tune_thresholds_per_class(
 ) -> np.ndarray:
     """Pick the per-class probability cutoff that maximizes F1 on ``(logits, labels)``.
 
-    Training calls this on the validation split only; test data never reaches it.
-
     Args:
         logits: ``[N, C]`` raw logits (sigmoid is applied internally).
         labels: ``[N, C]`` 0/1 multi-hot targets.
         grid: candidate cutoffs shared by every class. By default each class
             searches every distinct cut of its own probabilities exactly: the
             candidates are the midpoints between consecutive distinct
-            probabilities (and half the smallest one). A fixed grid would put a
-            floor under the threshold, and at natural class prevalence the
-            F1-optimal cutoff of a rare class can fall below any such floor.
+            probabilities (and half the smallest one).
 
     Returns:
         ``[C]`` float array. When several cutoffs reach the same best F1, the
         lowest one wins. Classes with zero positives in ``labels`` (or whose
-        candidates all give F1 = 0) fall back to ``0.5``; the split resolver
-        rejects a validation split that has a class with no positive.
+        candidates all give F1 = 0) fall back to ``0.5``.
     """
     try:
         logits = np.asarray(logits)

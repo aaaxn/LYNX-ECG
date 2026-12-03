@@ -1,11 +1,4 @@
-"""NeuroKit prominence adapter for model-output-blind PR-QRS-T delineation.
-
-The graph's stored R anchors are the only heartbeat anchors accepted here.
-The adapter does not detect or replace R peaks. It receives a temporary
-inverted copy of the preprocessed lead only when the graph records negative QRS
-polarity. All returned fiducials remain on the original sample grid.
-
-A complete morphology triplet is an algorithmically available, ordered set of
+"""A complete morphology triplet is an algorithmically available, ordered set of
 P onset, QRS onset/offset, and T onset/offset. Completeness is not clinical
 fiducial accuracy. Missing or invalid values carry explicit reason codes and
 are never filled from fixed windows or another delineator.
@@ -149,9 +142,7 @@ def ordering_violations(
 ) -> tuple[DelineationFailureReason, ...]:
     """Return the violated ordering relations among the present landmarks.
 
-    Each rule runs only when both of its landmarks are present, so a partial
-    beat still names each violated relation instead of hiding it behind a
-    missing landmark elsewhere in the chain.
+    Each rule runs only when both of its landmarks are present.
     """
     values = _landmark_values(landmarks, r_peak_sample=r_peak_sample)
     return tuple(

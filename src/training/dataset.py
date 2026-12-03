@@ -5,17 +5,12 @@ Each ``__getitem__(idx)`` returns one ``HierData`` per exam:
 - ``x``, ``edge_index``, ``edge_attr``: all subgraphs of the exam, batched by
   PyG's CSR layout and rebased so ``edge_index`` indexes into the exam-local
   ``x`` block (not the per-subgraph local 0..K-1 the HDF5 stores).
-  ``edge_attr`` is not stored; it is derived here from the
-  exam's ``node_t`` / ``node_x`` slices (see :mod:`dataset.edge_attrs`).
 - ``subgraph_node_batch``: ``[N]`` subgraph membership per node.
 - ``super_edge_index``, ``super_edge_step``: synthesized per-(exam, lead) chain;
   signed bidirectional edges (``+1`` forward, ``-1`` reverse).
 - ``subgraph_lead``: ``[S]`` lead id per subgraph in ``[0, num_leads)``.
 - ``subgraph_exam``: ``[S]`` zero vector (one exam per Data; PyG Batch offsets it).
 - ``y``: ``[num_classes]`` multi-hot float labels.
-
-``HierData.__inc__`` overrides ensure PyG ``Batch.from_data_list`` offsets the
-right tensors when collating multiple exams into one batch.
 """
 
 from __future__ import annotations
@@ -44,11 +39,7 @@ from training.subgraph_representation import (
 class GraphIndexArrays:
     """Per-HDF5 arrays shared by all ExamGraphDataset views over one file.
 
-    Built once per unique HDF5 path and passed into every ExamGraphDataset that
-    serves a subset of that file, so the ~7.4 GB of graph-index arrays (and the
-    uint8 label array) are resident once per process instead of once per split.
-    All fields are read-only; DataLoader workers inherit them copy-on-write via
-    fork, and the dataclass is picklable for spawn-mode workers.
+    All fields are read-only.
     """
 
     edge_attr_names: list[str]
@@ -105,16 +96,6 @@ class HierData(Data):
 def _build_super_edges(
     graph_lead: np.ndarray, graph_beat: np.ndarray, *, validate: bool = True
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Per-(exam, lead) sequential bidirectional super edges with signed step.
-
-    ``graph_lead`` and ``graph_beat`` are length-S arrays giving the lead and
-    beat index of each subgraph (in HDF5 order). Returns
-    ``(super_edge_index [2, E], super_edge_step [E])``.
-
-    The HDF5 build sorts by ``(exam, lead, beat)`` so subgraphs of the same
-    lead are already contiguous and beat-ordered. ``validate=False`` skips the
-    monotonicity re-check after the caller validates that view item.
-    """
     if graph_lead.size <= 1:
         return np.empty((2, 0), dtype=np.int64), np.empty((0,), dtype=np.int64)
 
@@ -146,32 +127,15 @@ class ExamGraphDataset(Dataset):
     The HDF5 file is opened lazily per worker so DataLoader with
     ``num_workers > 0`` works correctly (h5py file handles are not safe to share
     across processes). Each served exam validates its stored graph edges and
-    beat ordering once per dataset object. The record of validated items lives
-    in shared memory, so forked DataLoader workers share it: an item that one
-    worker validated is not validated again by another worker in a later epoch.
-
-    The four per-graph index arrays (``graph_lead``, ``graph_beat_index``,
-    ``graph_node_ptr``, ``graph_edge_ptr``) and the label array are held in a
-    :class:`GraphIndexArrays` instance. When ``arrays`` is not provided, one is
-    built from the HDF5 file automatically. When multiple dataset views share the
-    same file (e.g. train / val splits), callers should pass the same
-    ``GraphIndexArrays`` instance so the ~7.4 GB of index data is resident once
-    per process rather than once per split. DataLoader workers inherit the arrays
-    copy-on-write via fork, or pickle them for spawn-mode workers.
+    beat ordering once per dataset object.
 
     Args:
         h5_path: path to an HDF5 satisfying the current dataset contract.
-        exam_indices: indices in ``[0, num_exams)`` to expose. Derive these
-            via the splits module from the fold information in
-            :func:`training.hdf5_meta.read_hdf5_meta`.
+        exam_indices: indices in ``[0, num_exams)`` to expose.
         num_leads: total leads in the dataset (used by the model embedding).
-            Validated here against the full ``graph_lead`` array. A mismatch
-            would otherwise surface as an opaque embedding-lookup failure deep
-            inside the model forward.
+            Validated here against the full ``graph_lead`` array.
         arrays: pre-built :class:`GraphIndexArrays` for this HDF5 file. When
-            ``None`` (default), one is constructed automatically. Pass a shared
-            instance when constructing multiple views over the same file to
-            avoid loading the index arrays multiple times.
+            ``None`` (default), one is constructed automatically.
         subgraph_representation: immutable load-time topology/edge-attribute
             policy. The default is the historical stored visibility adjacency
             with endpoint-derived attributes. Temporal chains are constructed
@@ -179,18 +143,10 @@ class ExamGraphDataset(Dataset):
             symmetrization.
         symmetrize_edges: per-beat visibility-graph edges are stored directed
             (``src < dst``, enforced at build time by
-            :func:`dataset.graph_ops.build_visibility_graph`) and nothing on
-            this load path reverses them. ``GINEConv``'s default message flow
-            aggregates ``src -> dst`` only, so with directed edges the earliest
-            turning point of every beat receives zero neighbor messages at any
-            depth, and every node's receptive field covers only earlier-in-time
-            nodes. The supergraph, by contrast, is intentionally bidirectional
-            (see :func:`_build_super_edges`). When ``True``, ``__getitem__``
-            appends the reverse of every subgraph edge (with negated
-            ``delta_t`` / ``delta_y``), making subgraph message passing
-            undirected like the supergraph. Defaults to ``False``, which
-            preserves the historical (bit-identical) directed behavior, so every
-            existing checkpoint and result stays reproducible.
+            :func:`dataset.graph_ops.build_visibility_graph`). When ``True``,
+            ``__getitem__`` appends the reverse of every subgraph edge (with
+            negated ``delta_t`` / ``delta_y``), making subgraph message passing
+            undirected like the supergraph. Defaults to ``False``.
     """
 
     def __init__(
@@ -338,7 +294,6 @@ class ExamGraphDataset(Dataset):
             edge_offsets = np.repeat(local_node_ptr[:-1], np.diff(local_edge_ptr))
             edge_index = edge_index + edge_offsets[None, :]
         else:
-            # The temporal chain replaces the stored edges, so they are not read.
             edge_index = np.empty((2, 0), dtype=np.int64)
             local_edge_ptr = np.zeros(num_subgraphs + 1, dtype=np.int64)
 
@@ -378,11 +333,7 @@ class ExamGraphDataset(Dataset):
 
     @property
     def packed(self) -> bool:
-        """True when ``__getitems__`` returns one :class:`PackedBatch`.
-
-        The packed form covers the stored edges with derived attributes and no
-        reversed edges. Every other representation uses PyG collation.
-        """
+        """True when ``__getitems__`` returns one :class:`PackedBatch`."""
         representation = self.subgraph_representation
         return (
             representation.adjacency == "stored_visibility"
@@ -396,7 +347,6 @@ class ExamGraphDataset(Dataset):
 
         A packed dataset returns the stored arrays of the exams, one after the
         other, with the same first-visit validation as ``__getitem__``.
-        :meth:`PackedBatch.to` builds the batch tensors on the training device.
         """
         if not self.packed:
             return [self[i] for i in indices]

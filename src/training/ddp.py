@@ -1,10 +1,3 @@
-"""Lightweight DDP utilities.
-
-Wraps ``torch.distributed`` so the train / evaluate scripts can be DDP-aware
-without scattering ``init_process_group`` calls everywhere. Single-process
-fallbacks make the same code path work for ``--launcher single``.
-"""
-
 from __future__ import annotations
 
 import os
@@ -72,27 +65,10 @@ def wrap_model(
 
     Pass ``find_unused_parameters=True`` for models that can leave some
     parameters out of the autograd graph on a given step.
-    The default ``False`` is cheaper and correct for models that exercise every
-    parameter on every step.
 
-    Reducer tuning applied here:
-
-    - ``gradient_as_bucket_view=True``: gradients alias the communication
-      buckets directly instead of being copied into them each backward.
-      Semantics are unchanged for our optimizer path (fused/foreach AdamW and
-      ``clip_grad_norm_`` both operate on ``param.grad`` in place).
-    - ``static_graph``: ``None`` (default) resolves to
-      ``not find_unused_parameters``. A static reducer requires the set of
-      parameters receiving gradients to be identical on every iteration, which
-      is exactly the contract ``find_unused_parameters=False`` already imposes
-      (a parameter that skips one backward errors out either way), so this
-      adds no new failure mode while letting DDP skip per-step graph
-      bookkeeping. A model whose autograd graph varies per batch must pass
-      ``find_unused_parameters=True`` and keep a dynamic reducer. Callers that
-      ``torch.compile`` the wrapped model pass ``static_graph=False``
-      explicitly: dynamo's DDPOptimizer path is developed and tested against
-      the default (non-static) reducer, and the static reducer's bookkeeping
-      wins are subsumed by compilation anyway.
+    ``static_graph``: ``None`` (default) resolves to
+    ``not find_unused_parameters``. A model whose autograd graph varies per
+    batch must pass ``find_unused_parameters=True`` and keep a dynamic reducer.
     """
     if not is_distributed():
         return model
@@ -123,8 +99,7 @@ def wrap_and_compile_model(
     innermost wrapper compile sees. Accordingly ``static_graph`` is forced
     off (via :func:`wrap_model`'s ``static_graph=False`` when
     ``use_compile=True``): dynamo's ``DDPOptimizer`` path is developed and
-    tested against the default (non-static) reducer, and the static reducer's
-    bookkeeping wins are subsumed by compilation anyway.
+    tested against the default (non-static) reducer.
     """
     model = wrap_model(
         base_model,
@@ -141,13 +116,6 @@ def find_ddp_module(
 ) -> torch.nn.parallel.DistributedDataParallel | None:
     """Return the :class:`DistributedDataParallel` wrapper governing ``model``'s
     gradient synchronization, or ``None`` when ``model`` is not DDP-wrapped.
-
-    This repo compiles OUTSIDE DDP, as ``torch.compile(DistributedDataParallel(m))``
-    (see :func:`wrap_and_compile_model`), so under compilation the DDP instance
-    is not ``model`` itself but the ``OptimizedModule``'s wrapped original,
-    exposed as ``model._orig_mod``. Checking both covers the compiled and
-    uncompiled cases; a plain single-process module matches neither and yields
-    ``None`` (so callers fall back to a no-op sync context).
     """
     if isinstance(model, torch.nn.parallel.DistributedDataParallel):
         return model
@@ -161,18 +129,12 @@ def no_sync_context(model: torch.nn.Module, *, sync: bool) -> AbstractContextMan
     """Context manager selecting whether a micro-batch backward synchronizes
     gradients across ranks.
 
-    During example-weighted gradient accumulation only the FINAL micro-batch of
-    a window should trigger the DDP all-reduce, which reduces the whole
-    accumulated ``.grad``, not just that micro-batch's contribution, while the
-    earlier micro-batches accumulate gradients locally without communicating.
     Pass ``sync=False`` for every non-final micro-batch to get
     :meth:`DistributedDataParallel.no_sync`, and ``sync=True`` for the final one
     (an all-reduce-enabling :func:`~contextlib.nullcontext`).
 
     On a single-process run, or any time ``model`` is not DDP-wrapped, this is
-    always a no-op ``nullcontext`` so the accumulation loop needs no
-    ``if distributed`` branch. The DDP instance is located with
-    :func:`find_ddp_module`, which unwraps the compile-outside-DDP ordering.
+    always a no-op ``nullcontext``.
     """
     if sync:
         return nullcontext()
@@ -183,13 +145,7 @@ def no_sync_context(model: torch.nn.Module, *, sync: bool) -> AbstractContextMan
 
 
 def barrier() -> None:
-    """Block until all ranks reach this point; no-op when single-process.
-
-    Use before reading artifacts that another rank wrote (e.g. ``best_f1_val.pt``
-    written by rank 0 only). Without it the non-writing ranks may race past
-    the read and trigger a ``FileNotFoundError`` or, worse, hang on the next
-    collective because rank 0 has exited.
-    """
+    """Block until all ranks reach this point; no-op when single-process."""
     if is_distributed():
         device_id = torch.cuda.current_device() if torch.cuda.is_available() else None
         dist.barrier(device_ids=[device_id] if device_id is not None else None)
@@ -198,7 +154,8 @@ def barrier() -> None:
 def all_gather_concat(tensor: torch.Tensor) -> torch.Tensor:
     """Gather a tensor across ranks and concatenate along dim 0.
 
-    On single-process runs returns the input unchanged. The contract is that
+    Returns a detached CPU tensor. On single-process runs this is the input
+    tensor itself, detached and moved to CPU. The contract is that
     all ranks pass tensors with identical shapes EXCEPT possibly dim 0.
     """
     if not is_distributed():

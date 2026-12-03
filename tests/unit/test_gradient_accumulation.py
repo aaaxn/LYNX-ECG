@@ -1,18 +1,3 @@
-"""Unit tests for example-weighted micro-batch gradient accumulation.
-
-These exercise ``training.train.run_accumulated_training_step`` and
-``run_train_epoch`` without a GPU, a real model, or a distributed job: ``forward_batch`` is
-monkeypatched to run a plain ``nn.Linear`` on a trivial batch so the tests
-isolate the accumulation *arithmetic*: the ``*n_i`` weighting, the single
-``÷N`` normalization, the once-per-window clip/step, and the leftover partial
-window, rather than the CODE100 model.
-
-The load-bearing property: a window's accumulated gradient must equal the
-gradient of the mean loss over the *concatenated* examples, i.e. weighting each
-micro-batch by its example count (not ``1/num_micro_batches``). The unequal-size
-leftover test is what distinguishes the two.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -79,9 +64,6 @@ def _split(x: torch.Tensor, y: torch.Tensor, sizes: list[int]) -> list[_FakeBatc
 
 class TestFullWindowEquivalence:
     def test_matches_true_larger_batch(self, monkeypatch):
-        """Four equal micro-batches accumulate into the same gradient as one
-        forward/backward over their concatenation, the memory-limited run
-        reproducing the reference effective batch size."""
         monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
         torch.manual_seed(0)
         d, c, micro, accum = 4, 3, 5, 4
@@ -107,9 +89,6 @@ class TestFullWindowEquivalence:
 
 class TestLeftoverPartialWindow:
     def test_unequal_micro_batches_are_example_weighted(self, monkeypatch):
-        """A leftover window of *unequal* micro-batches (2 then 3) must weight by
-        example count: its gradient equals the mean over the 5 concatenated
-        examples. A naive ``1/num_micro_batches`` average would be wrong here."""
         monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
         torch.manual_seed(1)
         d, c = 4, 2
@@ -134,8 +113,6 @@ class TestLeftoverPartialWindow:
 class TestOptimizerStepAccounting:
     @pytest.mark.parametrize("window_sizes", [[3], [3, 3], [3, 3, 2]])
     def test_one_step_and_one_clip_of_the_window_gradient(self, monkeypatch, window_sizes):
-        """A window discards stale gradients, takes exactly one optimizer step, and
-        clips the whole window's mean gradient once (not each micro-batch)."""
         monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
         torch.manual_seed(3)
         d, c, clip = 4, 2, 1e-3
@@ -172,8 +149,6 @@ class TestRunTrainEpoch:
         ]
 
     def test_steps_once_per_window_with_partial(self, monkeypatch):
-        """10 micro-batches at accumulation=4 -> 3 optimizer steps (windows
-        [4, 4, 2]); totals count all 10 forward passes and all examples."""
         monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
         d, c, per = 4, 2, 3
         loader = self._loader(10, per, d, c)

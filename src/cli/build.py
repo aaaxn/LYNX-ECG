@@ -1,15 +1,4 @@
-"""``dataset`` CLI: build an HDF5 satisfying the current dataset contract.
-
-Defaults: ``--jobs 16``; writer in main thread. Results are written as each
-bounded chunk finishes so processed graph arrays are not globally buffered.
-
-Throughput layout: the loader yields raw native-rate samples and runs on a
-prefetch thread (next chunk loads while the current one is processed); the
-config-driven band-pass / resample transforms execute inside the parallel
-workers as the first step of ``process_exam``, keeping the serial loader
-path to pure source I/O, which is the build's wall-clock cap at high job
-counts.
-"""
+"""``dataset`` CLI: build an HDF5 satisfying the current dataset contract."""
 
 from __future__ import annotations
 
@@ -212,14 +201,7 @@ def _validate_label_chunk(
 
 
 def _exam_sort_key(exam_id: str) -> tuple[int, object]:
-    """Stable sort key for exam_ids that orders numeric ids numerically.
-
-    ``ExamSample.exam_id`` is always a ``str``; a plain string sort would place
-    ``'10'`` before ``'2'``. Numeric ids sort numerically; any non-numeric id
-    sorts lexicographically after all numeric ones (the leading 0/1 keeps the
-    two groups from being compared as int-vs-str).
-
-    Uses ``str.isdecimal`` (not ``isdigit``): ``isdigit`` is also true for chars
+    """Uses ``str.isdecimal`` (not ``isdigit``): ``isdigit`` is also true for chars
     like superscripts that ``int()`` cannot parse, which would raise here.
     """
     return (0, int(exam_id)) if exam_id.isdecimal() else (1, exam_id)

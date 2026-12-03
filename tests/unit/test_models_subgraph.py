@@ -58,12 +58,6 @@ def test_node_only_encoders_ignore_edge_attributes():
 
 
 def test_subgraph_encoder_num_subgraphs_fixes_output_rows():
-    """The pool must size its output from num_subgraphs, not batch.max()+1.
-
-    Inferring from the batch vector is a GPU sync and would silently drop
-    rows for trailing subgraphs; an explicit count keeps row i aligned with
-    subgraph i regardless of the batch vector's max.
-    """
     enc = SubgraphEncoder(
         in_channels=2, hidden_channels=32, mlp_hidden=64, num_layers=2, edge_dim=2
     )

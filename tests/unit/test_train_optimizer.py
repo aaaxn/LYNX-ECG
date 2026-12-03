@@ -1,11 +1,3 @@
-"""Unit tests for ``training.train.build_optimizer``.
-
-The fused AdamW kernel only exists on CUDA; CPU runs must silently fall back
-to the default implementation with identical hyperparameters. The benchmark
-script imports this builder so its step timings always measure the real
-training-loop optimizer.
-"""
-
 from __future__ import annotations
 
 import pytest

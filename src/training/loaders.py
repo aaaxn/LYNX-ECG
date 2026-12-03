@@ -1,5 +1,3 @@
-"""Data-loader construction for the training CLI."""
-
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -24,14 +22,9 @@ class EvalShardSampler(Sampler[int]):
     """Partition dataset indices across DDP ranks for evaluation WITHOUT padding.
 
     PyTorch's ``DistributedSampler(drop_last=False)`` repeats samples so every
-    rank receives an equal count; :func:`training.inference.gather_predictions`
-    then all-gathers those repeats, inflating val/test metrics (and the gathered
-    loss denominator) with up to ``world_size - 1`` duplicates. Evaluation does
-    not shuffle and the metrics are order-independent, so each rank instead takes
-    a strided, non-overlapping slice of ``range(len(dataset))``. The union across
-    ranks is exactly the dataset, with every sample scored exactly once, and
-    :func:`training.ddp.all_gather_concat` already handles the resulting unequal
-    per-rank counts.
+    rank receives an equal count. Here each rank takes a strided,
+    non-overlapping slice of ``range(len(dataset))``. The union across ranks
+    is exactly the dataset, with every sample scored exactly once.
     """
 
     def __init__(self, dataset_len: int, num_replicas: int, rank: int) -> None:
@@ -78,13 +71,7 @@ def build_datasets(
 ) -> tuple[ExamGraphDataset, ExamGraphDataset, ExamGraphDataset | None]:
     """Construct the train/val/test datasets once.
 
-    Each ``ExamGraphDataset`` loads the per-graph index arrays into RAM, so for
-    large datasets this is expensive; build them once and pass the result to
-    :func:`build_loaders_from_datasets`.
-
-    ``symmetrize_edges`` is forwarded identically to all three datasets. Train
-    and eval graphs must match, or metrics would be computed on a differently
-    shaped receptive field than the model was trained with.
+    ``symmetrize_edges`` is forwarded identically to all three datasets.
 
     ``subgraph_representation`` is likewise forwarded as one immutable value
     to train, validation, and test, including a separately stored test HDF5.
@@ -147,15 +134,11 @@ def build_loaders_from_datasets(
     ``sampling`` selects the train epoch. Natural sampling (the default, also
     for ``None``) visits every train exam once per epoch. ``dynamic_pos_neg``
     uses :class:`training.sampling.DynamicPosNegSampler` on the train labels.
-    Handles DDP sharding and CUDA input-pipeline options (pinned memory,
-    persistent workers). ``shuffle_block_exams`` sets the locality-preserving
+    ``shuffle_block_exams`` sets the locality-preserving
     read window of the train sampler (``None`` = fully random order).
 
     ``eval_batch_size`` sizes the val/test loaders independently of the train
-    ``batch_size``. Evaluation runs without backward, so a larger batch fits
-    the same VRAM and cuts eval wall-clock. ``None`` = same as ``batch_size``.
-
-    See :func:`build_loaders` for the all-in-one entry point.
+    ``batch_size``. ``None`` = same as ``batch_size``.
     """
     common_kwargs: dict[str, object] = {
         "num_workers": num_workers,
@@ -224,13 +207,7 @@ def build_loaders(
     subgraph_representation: SubgraphRepresentationConfig | None = None,
     sampling: SamplingConfig | None = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader | None]:
-    """Build datasets and their loaders in one call (datasets built fresh).
-
-    Convenience wrapper over :func:`build_datasets` + :func:`build_loaders_from_datasets`
-    for callers that build loaders exactly once. Callers that rebuild loaders
-    repeatedly over the same data should call the two pieces directly so the
-    datasets (which load index arrays into RAM) are built only once.
-    """
+    """Build datasets and their loaders in one call (datasets built fresh)."""
     train_ds, val_ds, test_ds = build_datasets(
         dataset_path=dataset_path,
         num_leads=num_leads,

@@ -1,11 +1,3 @@
-"""Unit tests for ``training.sampling.BlockShuffleSampler``.
-
-The sampler trades full shuffle randomness for HDF5 read locality: dataset
-positions are split into consecutive blocks; each epoch shuffles the block
-order and the order within each block. DDP correctness follows the same
-"generate-then-shard" pattern as the sibling samplers.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -23,7 +15,6 @@ def test_yields_exact_permutation():
 
 
 def test_same_seed_and_epoch_identical_across_instances():
-    """Cross-rank determinism: same (seed, epoch) => same permutation."""
     a = BlockShuffleSampler(num_samples=257, block_size=32, seed=7)
     b = BlockShuffleSampler(num_samples=257, block_size=32, seed=7)
     a.set_epoch(5)
@@ -42,8 +33,6 @@ def test_different_epochs_differ():
 
 
 def test_block_locality_preserved():
-    """Each consecutive output chunk of block length covers exactly one block's
-    positions, the property that turns random disk reads into windowed ones."""
     n, block = 128, 16
     sampler = BlockShuffleSampler(num_samples=n, block_size=block, seed=3)
     sampler.set_epoch(0)
@@ -56,7 +45,6 @@ def test_block_locality_preserved():
 
 
 def test_degenerates_to_full_shuffle_when_block_covers_all():
-    """num_samples <= block_size: a single block => plain full permutation."""
     sampler = BlockShuffleSampler(num_samples=20, block_size=64, seed=2)
     indices = list(sampler)
     assert sorted(indices) == list(range(20))
@@ -84,8 +72,6 @@ def test_ddp_shards_disjoint_and_cover_everything():
 
 
 def test_ddp_ranks_stay_in_same_block_window():
-    """The [rank::num_replicas] stride must interleave ranks within each block
-    window so all ranks share the page cache instead of fighting it."""
     n, block, world = 64, 16, 2
     shards = []
     for rank in range(world):

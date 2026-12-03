@@ -1,9 +1,3 @@
-"""The train CLI with ``test_dataset_path: null`` trains, selects on val, and scores no test set.
-
-A hyperparameter search runs the CLI once per trial. No trial may see a test set,
-and the search follows each trial through the ``[epoch-metrics]`` lines.
-"""
-
 from __future__ import annotations
 
 import json

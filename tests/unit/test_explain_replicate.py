@@ -1,13 +1,3 @@
-"""Unit tests for the replicate-exam primitive (explain.replicate).
-
-``replicate_inputs`` tiles a single-exam forward-kwargs dict as ``n``
-structurally disjoint batch copies. These tests pin the offset arithmetic
-(shapes + exact values) and the independence guarantee that batched Integrated
-Gradients relies on: copy ``i``'s logits must equal what a
-standalone forward on copy ``i`` alone would produce, regardless of what the
-other copies' ``x`` rows contain.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -25,12 +15,6 @@ pytestmark = pytest.mark.unit
 
 
 def _two_subgraph_inputs() -> dict:
-    """One exam, 2 subgraphs, 5 nodes, 4 directed edges, 1 super-edge.
-
-    Node layout: subgraph 0 = nodes {0, 1, 2}, subgraph 1 = nodes {3, 4}.
-    Small enough that the offset arithmetic in the shape test can be checked
-    by hand.
-    """
     x = torch.randn(5, 2)
     edge_index = torch.tensor([[0, 1, 2, 3], [1, 2, 0, 4]], dtype=torch.long)
     edge_attr = torch.randn(4, 3)

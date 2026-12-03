@@ -1,10 +1,3 @@
-"""Integration tests for the ``evaluate`` CLI.
-
-The tests build a minimal synthetic HDF5 dataset (2 leads, 5 classes, 6 exams
-with varied label patterns) and a tiny reconstructable HierGNNModel checkpoint,
-then invoke the CLI via its Python entry-point.
-"""
-
 from __future__ import annotations
 
 import json
@@ -36,11 +29,6 @@ _EDGE_DIM = 2
 
 
 def _build_valid_dataset(path: Path) -> Path:
-    """Build a minimal 2-lead, 5-class HDF5 with 6 exams and varied labels.
-
-    The label matrix is deliberately varied so every class has at least one
-    positive and one negative example, enabling meaningful metric computation.
-    """
     cfg = DatasetConfig.model_validate(
         {
             "dataset_source": "ptbxl",
@@ -186,7 +174,6 @@ def test_evaluate_cli_writes_json(tmp_path):
     assert payload["threshold"] == [0.5] * _NUM_CLASSES
 
     m = payload["metrics"]
-    # _build_valid_dataset writes 6 exams; NORM and MI are positive twice, the rest once.
     expected_positives = {"NORM": 2, "MI": 2, "STTC": 1, "CD": 1, "HYP": 1}
     for name, positives in expected_positives.items():
         counts = {k: m[f"confusion/{name}/{k}"] for k in ("tp", "fp", "fn", "tn")}
@@ -291,7 +278,6 @@ def test_evaluate_cli_per_class_val_uses_ckpt_thresholds(tmp_path):
     assert code == 0
     payload = json.loads(out.read_text())
     assert payload["threshold_mode"] == "per_class_val"
-    # _build_checkpoint stores 0.4 for every class; the CLI must apply those, not 0.5.
     assert payload["threshold"] == pytest.approx([0.4] * _NUM_CLASSES)
 
 
@@ -509,9 +495,6 @@ def test_evaluate_cli_missing_file_raises(tmp_path):
 
 
 def test_evaluate_cli_rejects_stale_threshold_class_order(tmp_path):
-    """Fingerprint matches the dataset, but the checkpoint's top-level
-    class_names (which the per-class thresholds are aligned to) is reordered.
-    Applying those thresholds would mis-map them to the wrong labels."""
     h5 = _build_valid_dataset(tmp_path / "data.h5")
     ckpt = tmp_path / "ckpt_stale.pt"
 
@@ -556,8 +539,6 @@ def test_evaluate_cli_rejects_stale_threshold_class_order(tmp_path):
 
 
 def test_evaluate_cli_rejects_malformed_fingerprint(tmp_path):
-    """A dataset_fingerprint payload missing a required field must raise ValueError,
-    not TypeError."""
     h5 = _build_valid_dataset(tmp_path / "data.h5")
     ckpt = tmp_path / "ckpt_malformed.pt"
 

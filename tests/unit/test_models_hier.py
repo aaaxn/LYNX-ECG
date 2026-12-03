@@ -12,13 +12,6 @@ pytestmark = pytest.mark.unit
 
 
 def _hand_batch(num_classes: int = 5, num_leads: int = 3):
-    """Build a tiny synthetic batch by hand:
-
-    - 2 exams (batch_size=2)
-    - exam 0: 2 leads with 2 beats each → 4 subgraphs
-    - exam 1: 1 lead with 1 beat → 1 subgraph (intentionally minimal)
-    Total 5 subgraphs, k_nodes=4 nodes per subgraph.
-    """
     k_nodes = 4
     x = torch.randn(5 * k_nodes, 2)
     edges = []
@@ -146,14 +139,6 @@ def test_intra_lead_pool_presence_mask_handles_duplicate_subgraphs():
 
 
 def test_intra_lead_gate_matches_attentional_aggregation():
-    """The re-derived intra-lead gate must reproduce PyG's AttentionalAggregation.
-
-    ``_intra_lead_pool`` recomputes the pool's gate weights (PyG does not expose
-    them) as ``softmax(gate_nn(x))`` grouped by ``(exam, lead)``. This test locks
-    that formula against the module itself: pooling ``gate * x`` by group must
-    equal the module's output. If a PyG version changes the gate formula, this
-    fails instead of silently returning wrong attention.
-    """
     torch.manual_seed(0)
     hidden = 16
     gate_nn = nn.Sequential(nn.Linear(hidden, 8), nn.ReLU(), nn.Linear(8, 1))

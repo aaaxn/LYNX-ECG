@@ -1,10 +1,3 @@
-"""Exact PR-QRS-T 2^3 factorial analysis on selected-Prominence support.
-
-A lead-beat graph unit enters the analysis exactly when the selected Prominence
-candidate has a complete, ordered PR/QRS/T triplet. Fixed legacy, fixed
-standardized, and Prominence are evaluated on that same mask.
-"""
-
 from __future__ import annotations
 
 import math
@@ -134,10 +127,8 @@ class ProminenceFactorialSeedRun(BaseModel):
 class SegmentMainEffectContrastSummary(BaseModel):
     """Paired contrast and data-derived equivalence-margin bound for two segments.
 
-    The margin is not a post-hoc equivalence claim. It is the smallest symmetric
-    margin around zero containing the pointwise 95% bootstrap interval. A
-    scientifically chosen margin must be declared independently before using
-    this bound in an equivalence decision.
+    The margin is the smallest symmetric margin around zero containing the pointwise 95%
+    bootstrap interval.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)

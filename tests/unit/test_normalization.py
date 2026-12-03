@@ -99,7 +99,6 @@ def test_non_finite_signal_raises_degenerate():
 
 
 def test_majority_flat_leads_still_degenerate_via_median():
-    """Median across leads is 0 when at least half the graph_leads are flat."""
     sig = _signal(1.0, n_leads=3).copy()
     sig[0] = 0.0
     sig[1] = 0.0

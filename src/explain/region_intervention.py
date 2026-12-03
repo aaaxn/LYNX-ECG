@@ -1,12 +1,3 @@
-"""Graph-local PR-QRS-T region definitions and node masks.
-
-A region belongs to one lead-beat subgraph. Its effective node mask is the
-intersection of the region interval with the nodes represented by that
-subgraph; intervals never claim nodes owned by an adjacent beat. This preserves
-the legacy fixed-window clipping semantics while giving coalition analyses
-three disjoint players.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Set
@@ -39,8 +30,7 @@ class RegionIntervals:
     on its own; unavailable cells may contain non-finite placeholders and
     produce no node masks. Beat-complete protocols mark all three regions of
     a subgraph together; per-region protocols may keep a subgraph's PR and
-    QRS while its T stays unavailable. Bounds are closed to preserve the
-    legacy fixed-window semantics. PR may end exactly at QRS onset; when it
+    QRS while its T stays unavailable. Bounds are closed. PR may end exactly at QRS onset; when it
     does, QRS owns the shared boundary node. QRS and T require a strict gap.
     """
 

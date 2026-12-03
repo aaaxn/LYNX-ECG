@@ -1,13 +1,3 @@
-"""Seven- and eight-state PR-QRS-T structural-deletion games.
-
-A coalition names regions that have been deleted. Singleton/pair directional
-effects and exact Shapley contributions use marginal score drops. The complete
-eight-state game additionally supports an orthogonal 2^3 decomposition coded
-with +1 for region presence and -1 for deletion; its pair/triple terms are
-factorial contrasts, not single before/after marginals. The intentionally
-incomplete seven-state game cannot define Shapley or factorial effects.
-"""
-
 from __future__ import annotations
 
 import math
@@ -75,8 +65,7 @@ class FactorialEffects:
 
     ``effects`` are high-minus-low factorial effects, equal to twice the
     corresponding coefficient in a saturated model coded with +1 for a region
-    being present and -1 for it being deleted. This common normalization makes
-    main, pair, and triple terms directly comparable on the same score scale.
+    being present and -1 for it being deleted.
     """
 
     grand_mean: float
@@ -140,9 +129,7 @@ def evaluate_eight_state_coalitions_multiclass(
 ) -> dict[int, CoalitionEvaluation]:
     """Evaluate every PR-QRS-T deletion coalition with cascade semantics.
 
-    The deletion states depend only on the region masks, so one structural
-    forward pass per state serves every requested class. Score finiteness and
-    failure codes are tracked per class.
+    Score finiteness and failure codes are tracked per class.
     """
     if not target_classes or len(set(target_classes)) != len(target_classes):
         raise ValueError("target_classes must be non-empty and unique")

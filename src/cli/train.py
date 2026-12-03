@@ -1,15 +1,6 @@
 """``train`` CLI: build dataset, model, run train + evaluate.
 
-Single-process:
-    uv run train --config configs/train/code100_tp.json --seed 1111
-
-Another split than the one of the preset:
-    uv run train --config configs/train/code100_tp.json --split split_normal --seed 1111
-
 Each run writes to ``<results_dir>/<run_name>_<split>_s<seed>/``.
-
-DDP (auto-relaunches under ``torchrun`` for the user):
-    uv run train --config configs/train/code100_tp.json --launcher ddp --gpus 2
 
 When ``--launcher ddp`` is set and the process is NOT already under
 ``torchrun`` (no ``RANK`` / ``WORLD_SIZE`` in env), the CLI re-exec's itself
@@ -135,14 +126,6 @@ def _apply_overrides(preset: TrainPreset, args: argparse.Namespace) -> TrainPres
 def _relaunch_under_torchrun(
     args: argparse.Namespace, preset: TrainPreset, argv: Sequence[str] | None
 ) -> None:
-    """Replace this process with ``torchrun --nproc_per_node=<gpus> -m cli.train <argv>``.
-
-    Forwards every CLI argument the user originally passed (so the second pass
-    of ``main`` sees the same flags). Sets ``CUDA_VISIBLE_DEVICES`` from
-    ``--ddp-devices`` when provided. Does not return, since ``execvpe`` replaces the
-    process image; if the exec itself fails (e.g. ``torchrun`` not on PATH),
-    raises ``FileNotFoundError``.
-    """
     forwarded = list(argv) if argv is not None else sys.argv[1:]
     cmd = [
         "torchrun",

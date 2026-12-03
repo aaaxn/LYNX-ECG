@@ -1,13 +1,3 @@
-"""Guard the wheel manifest against drift from `src/`'s actual packages.
-
-`[tool.hatch.build.targets.wheel].packages` in `pyproject.toml` is a hand-maintained
-list; nothing enforces it stays in sync with the top-level packages that actually
-live under `src/`. If a new package is added to `src/` without updating the
-manifest, a non-editable install (`pip install .`) silently drops it. This test
-fails loudly on both directions of drift: a package present in `src/` but missing
-from the manifest, and a stale manifest entry for a package no longer in `src/`.
-"""
-
 from __future__ import annotations
 
 import tomllib

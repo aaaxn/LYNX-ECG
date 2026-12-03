@@ -1,5 +1,3 @@
-"""Paper metrics and paired exam-bootstrap summaries across trained model seeds."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -57,7 +55,7 @@ def paper_metric_values(
     restricted to the reported AUROC, AUPRC, and F1 keys. F1 uses ``thresholds``,
     the ``[classes]`` cutoffs that the model tuned on its validation split. Classes without
     positive support are excluded from each macro, matching that module's
-    contract while avoiding unrelated calibration work inside every bootstrap.
+    contract.
     """
 
     labels, probabilities = _validate_labels_and_probabilities(labels, probabilities)

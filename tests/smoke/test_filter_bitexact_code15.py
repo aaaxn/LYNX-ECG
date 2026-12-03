@@ -1,17 +1,3 @@
-"""Smoke check: the in-pipeline band-pass reproduces the offline-filtered pack.
-
-``prepare_exam_sample`` over the raw code15 pack must yield signals
-bit-identical to ``code15_filtered.hdf5`` (the offline highpass 0.5 Hz /
-lowpass 40 Hz / order 4 zero-phase Butterworth). This codifies the filter's
-central guarantee, that a filtered-from-raw rebuild lands in exactly the
-amplitude domain of the existing filtered datasets. It guards against drift
-in the filter implementation, dtype handling, or scipy behaviour.
-
-Skips automatically when ``ECG_DATASETS_ROOT`` or either code15 pack is absent.
-
-Marker: ``@pytest.mark.smoke``, opt-in via ``uv run pytest -m smoke``.
-"""
-
 from __future__ import annotations
 
 import h5py

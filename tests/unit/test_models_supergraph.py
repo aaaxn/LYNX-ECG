@@ -25,7 +25,6 @@ def test_bucketize_unsigned():
 
 
 def test_supergraph_encoder_no_edges():
-    """Empty supergraph (e.g., single-beat lead) still returns a valid forward."""
     enc = SupergraphEncoder(hidden_channels=16, num_heads=4, num_layers=1, max_edge_step=1)
     x = torch.randn(3, 16)
     edge_index = torch.empty((2, 0), dtype=torch.long)

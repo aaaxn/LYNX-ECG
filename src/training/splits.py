@@ -6,20 +6,13 @@ A run selects one split by name (``TrainPreset.split``):
   a CSV, plain or gzip, with the columns ``exam_id`` and ``split``. Each row
   puts one exam in ``train``, ``val`` or ``test``. ``test`` rows are optional:
   they are the exams that the split holds out. An exam that the file does not
-  list is not used. Other columns are not read. LYNX-ECG and the baselines read
-  the same split file, so both tune their per-class thresholds on the
-  validation exams of one file.
+  list is not used. Other columns are not read.
 - ``split_normal`` draws the exams of the training HDF5 at random, by exam, into
   80/10/10 train/val/test parts with the seed of the run. It does not consider
   patients.
 
 The "test part" is the set of exams of the training HDF5 that a split holds out.
 The "test set" is always a separate HDF5 file.
-
-:func:`resolve_splits` is the single owner of "preset + dataset metadata ->
-train/val/test indices". Both CLI entry points call it. Its :class:`SplitRecord`
-goes into every checkpoint, and :func:`scorable_exams` uses the record to refuse
-to score an exam that the training of the checkpoint saw.
 """
 
 from __future__ import annotations

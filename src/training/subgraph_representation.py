@@ -1,11 +1,3 @@
-"""Materialize one checkpointed beat-graph representation at load time.
-
-HDF5 files store canonical turning-point nodes and visibility edges.
-This module is the single seam that may replace those edges with a graph-local
-consecutive temporal chain and independently derive or zero the fixed-width
-edge attributes. Common symmetrization is deliberately the final operation.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -140,11 +132,10 @@ def materialize_subgraph_representation(
     to its owning graph for exact graph-local bound checks. ``temporal_chain``
     creates ``i -> i+1`` independently inside every interval, including zero
     edges for a one-node graph. Attributes are then computed from the selected
-    endpoints or replaced by float32 zeros. Only after both factors are resolved
-    may the common reverse-edge transform run.
+    endpoints or replaced by float32 zeros.
 
-    On the historical ``stored_visibility + derived`` path with no
-    symmetrization, ``stored_edge_index`` itself is returned rather than copied.
+    With ``stored_visibility`` adjacency and no symmetrization,
+    ``stored_edge_index`` itself is returned rather than copied.
     """
     local_node_ptr = np.asarray(local_node_ptr, dtype=np.int64)
     num_nodes = int(node_t.shape[0])

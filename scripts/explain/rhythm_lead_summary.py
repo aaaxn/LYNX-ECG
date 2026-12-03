@@ -6,11 +6,6 @@ exact lead Shapley, and (when present) the six-class PR-QRS-T game. Verdicts
 are exam-class-seed triples. A positive call uses the val-tuned per-class
 thresholds that each seed's report copied from its checkpoint, with the rule
 of ``training.metrics.compute_metrics``; the summary lists them.
-
-Usage:
-    uv run python scripts/explain/rhythm_lead_summary.py \
-        --reports reports/rhythm_lead_audit/codetest_r*_s*.json \
-        --output reports/rhythm_lead_audit/summary_codetest.md
 """
 
 from __future__ import annotations
@@ -229,10 +224,7 @@ def descriptor_section(reports: list[dict], classes: list[str]) -> str:
 
 
 def variant_keys(interventions: dict, name: str) -> list[str]:
-    """Keys of one intervention family: the name itself or its numbered random draws.
-
-    A plain prefix match would also take ``template_rr`` into ``template``.
-    """
+    """Keys of one intervention family: the name itself or its numbered random draws."""
     prefix = name + "_"
     return sorted(
         k
@@ -546,11 +538,6 @@ def boot_ratio(num: np.ndarray, den: np.ndarray, n_boot: int, rng: np.random.Gen
 
 
 def _crossing(targets: np.ndarray, share: np.ndarray, falling: bool) -> float:
-    """Interpolated target rate where ``share`` crosses 0.5.
-
-    ``falling`` finds the highest crossing from above 0.5 to below it in the
-    bradycardia range; otherwise the lowest crossing from below to above.
-    """
     above = share >= 0.5
     steps = (
         np.flatnonzero(above[:-1] & ~above[1:])

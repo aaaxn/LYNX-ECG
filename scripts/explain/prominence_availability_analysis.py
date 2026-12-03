@@ -107,7 +107,6 @@ def _specificity(
     *,
     rule: AvailabilityRule,
 ) -> dict[str, object]:
-    """Negative-cohort behavior: intact scores and expected-region deletions."""
     result: dict[str, object] = {}
     cohorts = reports[0].label_defined_cohorts
     for class_name in MORPHOLOGY_CLASSES:

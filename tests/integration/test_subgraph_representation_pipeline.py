@@ -142,8 +142,6 @@ def test_build_datasets_propagates_one_resolved_mode_to_every_split(tmp_path) ->
     assert train_ds.subgraph_representation == representation
     assert val_ds.subgraph_representation == representation
     assert test_ds.subgraph_representation == representation
-    # build_tiny_hdf5 writes E001/E002/E003 with positive class 0/1/2, so each
-    # split's item label shows which exam the split index resolved to.
     for positive_class, dataset in enumerate((train_ds, val_ds, test_ds)):
         assert len(dataset) == 1
         item = dataset[0]

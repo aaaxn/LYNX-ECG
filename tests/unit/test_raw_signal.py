@@ -1,12 +1,3 @@
-"""Unit tests for dataset.raw_signal (per-exam preprocessed waveform loading).
-
-Focuses on ``_load_raw_twelve_lead``'s exam_id -> row lookup for code15/codetest,
-which must resolve by *identity* (searching the raw file's own ``exam_id``
-array), never by *position* (``row_idx = int(exam_id)``). code15 stores real
-clinical exam_ids (13 .. 4.4M, non-sequential); treating exam_id as a row index
-would silently read the wrong exam (or miss out of range).
-"""
-
 from __future__ import annotations
 
 import h5py
@@ -39,10 +30,6 @@ def _write_raw_h5(path, exam_ids: list[int], n_samples: int = 8, n_leads: int = 
 
 
 def test_code15_exam_id_lookup_is_not_positional(tmp_path, monkeypatch):
-    """exam_id 30021 lives at row 2 of this 4-row file, NOT at row 30021 (which
-    is out of range). The lookup must return row 2's data, not attempt a
-    positional read at ``tracings[30021:30022]``.
-    """
     raw_path = tmp_path / "code15_filtered.hdf5"
     exam_ids = [1005, 7, 30021, 42]
     _write_raw_h5(raw_path, exam_ids)
@@ -81,9 +68,6 @@ def _write_ptbxl_csv(path, rows: list[tuple[int, str, str]]) -> None:
 
 
 def test_load_raw_twelve_lead_ptbxl_uses_cached_metadata(tmp_path, monkeypatch):
-    """End-to-end through ``_load_raw_twelve_lead``'s ptbxl branch: the metadata
-    lookup resolves the filename for the requested exam_id, and a missing
-    ecg_id still raises KeyError from the underlying ``.loc`` lookup."""
     release_dir = tmp_path / "ptbxl_release"
     release_dir.mkdir()
     _write_ptbxl_csv(

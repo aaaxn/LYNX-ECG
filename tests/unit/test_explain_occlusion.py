@@ -1,13 +1,3 @@
-"""Unit tests for structural deletion (explain.occlusion).
-
-Structural deletion removes a node's or subgraph's *presence* regardless of its
-feature magnitude, and its incident edges go with it. These
-tests pin both node-level (delete_nodes) and subgraph-level (delete_subgraphs)
-guarantees, their respective empty-{subgraph,exam} guards, the
-node-importance-to-lead reduction, the lead occlusion curve, and the
-target-probability helper.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -34,10 +24,6 @@ K_NODES = 4
 
 
 def _path_graph_inputs() -> dict:
-    """Deterministic 4-node path 0-1-2-3 (undirected), all in one subgraph.
-
-    Column 0 of ``x`` is the node id, so relabelling is checkable by value.
-    """
     x = torch.tensor([[0.0, 0.0], [1.0, 0.1], [2.0, 0.2], [3.0, 0.3]])
     und = [(0, 1), (1, 2), (2, 3)]
     edges, edge_attrs = [], []
@@ -81,11 +67,6 @@ def test_delete_relabels_nodes_drops_incident_edges_and_bridges_the_gap():
 
 
 def _forward_beats_inputs(extra_edges: list[tuple[int, int]] | None = None) -> dict:
-    """Two forward-only beat graphs of 5 and 3 nodes with derived [dt, dy] edges.
-
-    Each beat has the consecutive edges i -> i+1 that a natural visibility graph
-    always contains, plus ``extra_edges`` (global node ids).
-    """
     t = torch.tensor([0.0, 0.1, 0.25, 0.3, 0.5, 0.0, 0.2, 0.4])
     y = torch.tensor([0.0, 1.0, -0.5, 0.2, 0.1, 0.3, 0.9, 0.0])
     sgnb = torch.tensor([0, 0, 0, 0, 0, 1, 1, 1])
@@ -227,12 +208,6 @@ def test_target_scores_reads_multiple_classes_from_one_forward():
 
 
 def _three_subgraph_path_inputs() -> dict:
-    """3 subgraphs of 2 nodes each; supergraph path 0-1-2 (subgraph 1 in the middle).
-
-    Column 0 of ``x`` is the node id, so relabelling is checkable by value.
-    Deleting the middle subgraph exercises dropping *both* its incident
-    supergraph edges, not just one.
-    """
     x = torch.tensor([[0.0, 0.0], [1.0, 0.1], [2.0, 0.2], [3.0, 0.3], [4.0, 0.4], [5.0, 0.5]])
     intra_pairs = [(0, 1), (2, 3), (4, 5)]
     edges, edge_attrs = [], []

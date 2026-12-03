@@ -1,10 +1,4 @@
-"""Pydantic models for the current dataset-build configuration contract.
-
-All models use ``extra="forbid"`` so config typos are errors, not silent.
-Cross-field rules are enforced via ``model_validator(mode="after")``.
-Warnings for redundant-but-valid configs use ``warnings.warn``; semantic
-violations raise ``ValueError`` (which pydantic surfaces as ``ValidationError``).
-"""
+"""Pydantic models for the current dataset-build configuration contract."""
 
 from __future__ import annotations
 
@@ -106,11 +100,9 @@ class SignalFilterConfig(BaseModel):
     """Source-level pre-filter applied to each lead at its native rate, before
     R-peak detection, resampling, and graph construction.
 
-    Replicates the offline zero-phase Butterworth band-pass that produced the
-    filtered HDF5 packs (e.g. ``code15_filtered.hdf5``: highpass 0.5 Hz, lowpass
-    40 Hz, order 4). Set it when building a *raw* source (e.g. code100 WFDB) that
-    must match the filtered amplitude domain of code15/codetest. Leave unset
-    (``None``) for sources whose signal is already filtered upstream.
+    Set it when building a *raw* source (e.g. code100 WFDB) that must match the
+    filtered amplitude domain of code15/codetest. Leave unset (``None``) for
+    sources whose signal is already filtered upstream.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -257,8 +249,6 @@ class DatasetConfig(BaseModel):
 
     dataset_source: Literal["ptbxl", "code15", "codetest", "code100"]
     source_variant: str
-    # None names a mixed-rate source (code100/wfdb): each record keeps its own
-    # native rate until the build resamples it to ``resample_to_hz``.
     sampling_rate: int | None
     graph_leads: list[int]
 
@@ -349,7 +339,6 @@ class DatasetConfig(BaseModel):
                     f"{self.effective_sampling_rate})"
                 )
 
-        # A mixed-rate source is checked per record when the band-pass is designed.
         if self.signal_filter is not None and self.sampling_rate is not None:
             nyquist = self.sampling_rate / 2.0
             if self.signal_filter.lowpass_hz >= nyquist:

@@ -1,21 +1,9 @@
 """Dataclasses bridging the build pipeline (workers) to the HDF5 writer.
 
-These records are the canonical handoff format between
-:mod:`dataset.builder` (where workers iterate exams, run R-peaks /
-beats / reduction / VG) and :mod:`dataset.hdf5_writer`.
-
-- :class:`ExamMetadata`. One row in the ``exam_*`` table.
-- :class:`GraphRecord`. One ``(exam, lead, beat)`` graph inside the worker.
-- :class:`PackedGraphBatch`. An exam's graphs packed into a few large arrays.
-- :class:`LeadSummary`. Per-lead stats/skips inside an ExamResult.
-- :class:`ExamResult`. What a worker returns to the main process.
-
 The worker→main IPC contract is *packed*: per-beat :class:`GraphRecord`
-objects never cross the process boundary. An exam's ~dozens of graphs would
-otherwise pickle as hundreds of small numpy arrays, and unpickling them in
-the single main process is the build's wall-clock cap at high job counts.
-:func:`pack_graphs` concatenates them (in write order) into one
-:class:`PackedGraphBatch`, the writer's native layout, inside the worker.
+objects never cross the process boundary. :func:`pack_graphs` concatenates
+them (in write order) into one :class:`PackedGraphBatch`, the writer's native
+layout, inside the worker.
 """
 
 from __future__ import annotations
@@ -201,7 +189,6 @@ def unpack_graphs(packed: PackedGraphBatch, *, exam_id: str) -> list[GraphRecord
 
     ``edge_index`` is restored to the :class:`GraphRecord` contract dtype
     (int64). Round-trips exactly: ``pack_graphs(unpack_graphs(p, ...)) == p``.
-    Used by tests and debugging; the build pipeline itself stays packed.
     """
     node_offsets = np.concatenate([[0], np.cumsum(packed.node_counts)])
     edge_offsets = np.concatenate([[0], np.cumsum(packed.edge_counts)])

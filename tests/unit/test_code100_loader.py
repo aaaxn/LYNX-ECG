@@ -1,10 +1,3 @@
-"""Tests for the CODE-100 WFDB loader.
-
-Pure-function checks for the shard addressing, plus synthetic-WFDB checks
-that exercise the loader end-to-end (record selection, off-rate rejection,
-missing-record skipping) without needing the real ~180 GB dataset on disk.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -26,7 +19,6 @@ _N_SAMPLES = 100
 
 
 def _stored8(di, dii):
-    """An 8-lead [8, T] block with the given DI/DII rows and distinct V1..V6 rows."""
     di = np.asarray(di, dtype=np.float32)
     dii = np.asarray(dii, dtype=np.float32)
     v = np.stack([np.full_like(di, 10.0 + k) for k in range(6)])
@@ -126,11 +118,6 @@ def _write_record(root, exam_id: int, fs: int, lead_names=_LEADS) -> None:
 
 @pytest.fixture
 def code100_root(tmp_path):
-    """A tiny CODE-100 tree: one 300 Hz record, one 600 Hz record, one missing.
-
-    annotations.csv lists three exams; only exam 1 (300 Hz) and exam 2 (600 Hz)
-    have records on disk, exam 3 is annotated but absent.
-    """
     _write_record(tmp_path, exam_id=1, fs=300)
     _write_record(tmp_path, exam_id=2, fs=600)
     header = "id_exam,id_patient," + ",".join(CODE_6CLASS_LABEL_NAMES)

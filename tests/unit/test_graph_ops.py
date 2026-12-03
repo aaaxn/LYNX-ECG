@@ -16,12 +16,6 @@ def test_vg_unknown_type_raises():
 
 
 def test_vg_time_axis_changes_natural_topology():
-    """The canonical 3-point example: B blocks A→C in index space but not in time space.
-
-    A(t=0, y=1.0), B(t=2.5, y=0.9), C(t=82.5, y=0.0). In index space B sits at
-    the midpoint, where the A→C sight line is at 0.5 < 0.9 → blocked. In time
-    space B is almost on top of A, where the line is at ~0.97 > 0.9 → visible.
-    """
     y = np.array([1.0, 0.9, 0.0], dtype=np.float32)
     x = np.array([0.0, 2.5, 82.5], dtype=np.float64)
 
@@ -43,7 +37,6 @@ def test_vg_uniform_x_matches_default():
 
 
 def test_vg_x_scale_invariance():
-    """Visibility is invariant under a positive uniform x-scale (samples vs seconds)."""
     rng = np.random.default_rng(6)
     y = rng.standard_normal(30).astype(np.float32)
     x_samples = np.sort(rng.choice(np.arange(300), size=30, replace=False)).astype(np.float64)
@@ -53,7 +46,6 @@ def test_vg_x_scale_invariance():
 
 
 def test_vg_horizontal_insensitive_to_x():
-    """The horizontal criterion depends on node order alone, not x spacing."""
     rng = np.random.default_rng(7)
     y = rng.standard_normal(30).astype(np.float32)
     x = np.cumsum(rng.uniform(0.5, 30.0, size=30)).astype(np.float64)
@@ -92,7 +84,6 @@ def test_vg_x_not_increasing_raises():
 
 
 def test_edge_attrs_delta_t_uses_real_node_t():
-    """delta_t must NOT be (j - i) / sampling_rate; it must be node_t[dst] - node_t[src]."""
     edge_index = np.array([[0, 1], [3, 2]], dtype=np.int64)
     node_t = np.array([0.0, 0.1, 0.4, 0.99], dtype=np.float32)
     node_x = np.array([[1.0], [2.0], [3.0], [4.0]], dtype=np.float32)
@@ -101,7 +92,6 @@ def test_edge_attrs_delta_t_uses_real_node_t():
 
 
 def test_edge_attrs_delta_y_uses_only_amplitude_column():
-    """Even if node_x has multiple feature columns, delta_y must read column 0."""
     edge_index = np.array([[0], [1]], dtype=np.int64)
     node_t = np.array([0.0, 0.1], dtype=np.float32)
     node_x = np.array([[1.0, 0.0], [5.0, 1.0]], dtype=np.float32)
@@ -118,7 +108,6 @@ def test_edge_attrs_violates_src_lt_dst_raises():
 
 
 def test_edge_attrs_validate_false_matches_validated_values():
-    """validate=False (the hot path) must compute the same values as validate=True."""
     node_t = np.array([0.0, 0.1, 0.2], dtype=np.float32)
     node_x = np.array([[1.0], [2.0], [3.0]], dtype=np.float32)
     good = np.array([[0, 1], [1, 2]], dtype=np.int64)
@@ -170,11 +159,6 @@ def test_edge_attrs_invalid_edge_index_shape():
 
 
 def _build_visibility_graph_reference(y: np.ndarray, graph_type: str = "natural") -> np.ndarray:
-    """Reference implementation using the np.unique(pairs, axis=0) path.
-
-    Kept here only to verify bit-identity with the optimised implementation.
-    Do NOT use outside of tests.
-    """
     from ts2vg import HorizontalVG, NaturalVG
 
     if graph_type == "natural":
@@ -215,10 +199,6 @@ def _make_random_signals(rng: np.random.Generator) -> list[np.ndarray]:
 
 @pytest.mark.parametrize("graph_type", ["natural", "horizontal"])
 def test_vg_optimised_equals_reference(graph_type: str):
-    """Optimised 1-D-key implementation must be bit-identical to the reference
-    np.unique(axis=0) implementation across ~200 randomised input signals
-    (including degenerate cases: empty, 1-node, 2-node, flat, duplicate amplitudes).
-    """
     rng = np.random.default_rng(42)
     signals = _make_random_signals(rng)
 

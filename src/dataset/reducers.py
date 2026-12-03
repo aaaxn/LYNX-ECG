@@ -88,12 +88,6 @@ def _best_pip_candidate(
     x_norm: np.ndarray,
     y_norm: np.ndarray,
 ) -> tuple[float, int] | None:
-    """Return the best PIP candidate inside ``(si, sj)``.
-
-    Points are scored by perpendicular distance to the segment joining the
-    selected endpoints, and ties inside the segment keep the lowest index via
-    ``np.argmax``.
-    """
     if sj - si < 2:
         return None
 

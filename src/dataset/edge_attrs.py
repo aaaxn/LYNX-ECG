@@ -10,9 +10,6 @@ Invariants:
   ``node_t``; never ``(j - i) / sampling_rate`` from reduced indices.
 - ``delta_y`` always uses ``node_x[:, 0]`` (the amplitude column), regardless
   of how many feature columns ``node_x`` has.
-
-This module is deliberately free of build-only dependencies (``ts2vg``,
-``scipy``) so the training DataLoader workers can import it cheaply.
 """
 
 from __future__ import annotations

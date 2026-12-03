@@ -159,7 +159,6 @@ def test_writer_multiple_exams_multiple_leads(tmp_path):
 
     with h5py.File(out, "r") as f:
         assert int(f["exam_id"].shape[0]) == 3
-        # Each exam owns its 2 leads x 3 beats in write order; every graph has 30 nodes.
         np.testing.assert_array_equal(f["graph_exam_index"][:], np.repeat([0, 1, 2], 6))
         np.testing.assert_array_equal(f["graph_lead"][:], np.tile([0, 0, 0, 1, 1, 1], 3))
         np.testing.assert_array_equal(np.diff(f["graph_node_ptr"][:]), np.full(18, 30))
@@ -423,8 +422,6 @@ def test_writer_preflights_whole_batch_before_any_append(tmp_path):
 
 
 def test_writer_never_stores_edge_attr(tmp_path):
-    """edge_attr is derived at load time, never stored, but the names attr
-    still declares what loaders must derive."""
     cfg = _config(edge_attr_names=("delta_t", "delta_y"))
     out = tmp_path / "noattr.h5"
     w = DatasetWriter(
@@ -443,7 +440,6 @@ def test_writer_never_stores_edge_attr(tmp_path):
 
 
 def test_writer_rejects_graph_exceeding_int16_nodes(tmp_path):
-    """int16 edge_index requires every graph to have at most 32768 nodes."""
     cfg = _config()
     w = DatasetWriter(
         tmp_path / "too_big.h5",
@@ -556,10 +552,6 @@ def _write_three_exams(out_path, *, compression: str) -> None:
 
 
 def test_writer_lzf_compression_identical_values_smaller_bulk(tmp_path):
-    """``build.compression="lzf"`` changes only the storage layout of the bulk
-    per-node / per-edge datasets: every dataset's *values* (and the attrs) are
-    identical to an uncompressed build, the bulk datasets carry the lzf filter,
-    and the small per-exam / per-graph index arrays stay raw."""
     raw_path = tmp_path / "raw.h5"
     lzf_path = tmp_path / "lzf.h5"
     _write_three_exams(raw_path, compression="none")

@@ -1,5 +1,3 @@
-"""Configurable encoder for per-beat graph subgraphs."""
-
 from __future__ import annotations
 
 import torch
@@ -13,7 +11,6 @@ def kernels_support(hidden_channels: int, mlp_hidden: int, edge_dim: int) -> boo
     """Sizes that :mod:`models.gine_block` can run.
 
     Kernel tensors need power-of-two sizes, and the matrix product needs at least 16.
-    The message kernels read two attributes for each edge.
     """
     sizes = (hidden_channels, mlp_hidden)
     return edge_dim == 2 and all(n >= 16 and n & (n - 1) == 0 for n in sizes)
@@ -22,12 +19,9 @@ def kernels_support(hidden_channels: int, mlp_hidden: int, edge_dim: int) -> boo
 class SubgraphEncoder(nn.Module):
     """Message-passing stack followed by global mean pool per subgraph.
 
-    All encoder variants share the same post-LN residual block:
-    ``norm(h + dropout(conv(h)))``. GINE consumes ``edge_attr``; the node-only
+    GINE consumes ``edge_attr``; the node-only
     GCN, GIN, and GATv2 variants accept it as part of the common forward
-    contract but intentionally ignore it. ``edge_index`` is passed through
-    unchanged, leaving each PyG operator's canonical self-message semantics
-    intact.
+    contract but intentionally ignore it.
 
     A GINE encoder on CUDA whose sizes pass :func:`kernels_support` runs each
     block in the kernels of :mod:`models.gine_block`. All other encoders, sizes

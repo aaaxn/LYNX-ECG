@@ -1,12 +1,3 @@
-"""PR-QRS-T region intervals on selected-Prominence delineation support.
-
-:func:`prominence_support_intervals_for_exam` builds the two fixed definitions
-and the Prominence definition on one mask: the units where the selected
-Prominence candidate returned a complete, ordered triplet.
-:func:`prominence_intervals_for_exam` builds Prominence intervals alone under
-one :class:`AvailabilityRule`.
-"""
-
 from __future__ import annotations
 
 import math
@@ -53,9 +44,7 @@ class AvailabilityRule(StrEnum):
     ``beat_complete`` keeps a beat only when all three regions were marked, so
     an unmarked T withholds the beat's PR and QRS as well. ``per_region``
     keeps each marked region on its own, so a beat missing only its T still
-    contributes its PR and its QRS. The two rules attenuate in opposite
-    directions: ``beat_complete`` dilutes every region of an unmarked beat,
-    while ``per_region`` deletes T from fewer beats than PR and QRS.
+    contributes its PR and its QRS.
     """
 
     BEAT_COMPLETE = "beat_complete"
@@ -79,7 +68,6 @@ def _delineated_intervals(
     available: torch.Tensor,
     sampling_rate: int,
 ) -> RegionIntervals:
-    """Build intervals from partial fiducials; ``available`` has shape [S, 3]."""
     if available.shape != (len(records), len(REGION_ORDER)):
         raise ValueError("available must have shape [S, 3] aligned with the records")
     starts = torch.full(

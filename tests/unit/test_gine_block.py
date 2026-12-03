@@ -1,5 +1,3 @@
-"""The Triton kernels of the GINE block against the PyG modules they replace."""
-
 from __future__ import annotations
 
 import copy
@@ -20,8 +18,8 @@ def _random_beat_graphs(num_nodes: int, num_edges: int, num_subgraphs: int, seed
     gen = torch.Generator().manual_seed(seed)
     x = torch.randn(num_nodes, 2, generator=gen)
     edge_index = torch.randint(0, num_nodes, (2, num_edges), generator=gen)
-    edge_index[1, : num_edges // 8] = 3  # one node with many incoming edges
-    edge_index[0, num_edges // 8 : num_edges // 4] = 5  # one node with many outgoing edges
+    edge_index[1, : num_edges // 8] = 3
+    edge_index[0, num_edges // 8 : num_edges // 4] = 5
     edge_attr = torch.randn(num_edges, 2, generator=gen)
     batch = torch.sort(torch.randint(0, num_subgraphs, (num_nodes,), generator=gen)).values
     return x, edge_index, edge_attr, batch
@@ -44,7 +42,6 @@ def _encoder(dropout: float, hidden: int = 32, num_layers: int = 3) -> SubgraphE
 @pytest.mark.parametrize("hidden", [32, 128])
 def test_values_and_gradients_equal_the_pyg_modules(hidden: int) -> None:
     x, edge_index, edge_attr, batch = _random_beat_graphs(203, 900, 17, seed=1)
-    # Dropout is set but not active in eval mode.
     reference = _encoder(dropout=0.3, hidden=hidden).eval()
     fused = copy.deepcopy(reference).cuda()
     weights = torch.randn(17, hidden, generator=torch.Generator().manual_seed(2))
@@ -139,7 +136,6 @@ def test_dropout_zeroes_the_expected_share_and_rescales_the_rest() -> None:
         )  # fmt: skip
         return out
 
-    # A huge norm_eps turns the normalization into a scaled centering, so the mask stays visible.
     centered = residual_norm(
         torch.zeros(nodes, channels, device="cuda"), ones.repeat(nodes, 1), 1e12
     )
@@ -149,7 +145,6 @@ def test_dropout_zeroes_the_expected_share_and_rescales_the_rest() -> None:
     h = torch.linspace(-1, 1, channels, device="cuda").repeat(nodes, 1)
     y = torch.rand(nodes, channels, device="cuda") + 0.5
     expected = torch.nn.functional.layer_norm(h + kept * y / (1 - drop_p), (channels,), eps=1e-5)
-    # A row that keeps all elements shows no mask after the centering.
     readable = kept.any(dim=1)
     torch.testing.assert_close(
         residual_norm(h, y, 1e-5)[readable], expected[readable], rtol=1e-4, atol=1e-5
@@ -163,7 +158,6 @@ def test_nan_input_gives_nan_where_the_pyg_modules_give_nan(tensor: str) -> None
         x[150, 1] = float("nan")
     else:
         edge_attr[600, 1] = float("nan")
-    # With one block, a NaN reaches only the nodes next to it, in both directions.
     reference = _encoder(dropout=0.0, num_layers=1).eval()
     fused = copy.deepcopy(reference).cuda()
 

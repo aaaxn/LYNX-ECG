@@ -1,10 +1,3 @@
-"""Unit tests for ``dataset.rpeaks.detect_rpeaks``.
-
-The end-to-end output (peaks, polarity, reason) must match a reference
-implementation that calls ``ecg_peaks`` internally. Additional tests cover
-degenerate signals and the output contract.
-"""
-
 from __future__ import annotations
 
 import warnings
@@ -52,7 +45,6 @@ def _reference_try_polarity(
     sampling_rate: int,
     method: str,
 ) -> np.ndarray:
-    """Call nk.ecg_peaks (correct_artifacts=False) and return ECG_R_Peaks."""
     import neurokit2 as nk
 
     with warnings.catch_warnings():
@@ -68,12 +60,6 @@ def _detect_rpeaks_reference(
     min_count: int = 3,
     hr_range_bpm: tuple[float, float] = (30.0, 240.0),
 ) -> RPeakResult | RPeakFailure:
-    """Reproduce detect_rpeaks using ecg_peaks as the inner primitive.
-
-    This is a self-contained copy of the detect_rpeaks logic with only the
-    inner NeuroKit call swapped back to ecg_peaks, making it a stable
-    reference baseline independent of the code under test.
-    """
     from dataset.qc import validate_rpeaks
 
     def _try(sig: np.ndarray) -> tuple[np.ndarray | None, str | None, dict[str, Any]]:
@@ -171,7 +157,6 @@ def _detect_rpeaks_reference(
 def test_detect_rpeaks_e2e_equivalence(
     dur: float, sr: int, hr: int, noise: float, seed: int, polarity: int
 ) -> None:
-    """detect_rpeaks (using ecg_findpeaks) must match the ecg_peaks reference."""
     sig = polarity * _simulate(dur, sr, hr, noise=noise, seed=seed)
 
     got = detect_rpeaks(sig, sampling_rate=sr)

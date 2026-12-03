@@ -179,9 +179,6 @@ def test_paired_bootstrap_reports_seed_mean_difference() -> None:
         seed=3,
     )
 
-    # Ours separates the classes at 0.5 on both seeds (F1 = 1). Baseline scores 0.5
-    # everywhere, so its 0.4 threshold calls every exam positive: precision 1/2,
-    # recall 1, F1 = 2/3. The paired point estimate is the seed-mean difference.
     assert summary["Ours"]["mean"]["f1/macro"] == pytest.approx(1.0)
     assert summary["Baseline"]["mean"]["f1/macro"] == pytest.approx(2 / 3)
     assert intervals["Baseline"]["f1/macro"].point == pytest.approx(1 / 3)

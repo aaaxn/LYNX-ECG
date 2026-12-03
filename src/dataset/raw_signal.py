@@ -1,33 +1,13 @@
 """Load the full preprocessed 12-lead waveform for one exam of a built dataset.
 
-The built graph HDF5 stores only reduced turning-point node features, not the
-underlying waveform (see :mod:`dataset.schema`).  For figures that overlay the
-graph on the real ECG, or simply show the clinical 12-lead trace a cardiologist
-recognises, we must re-read the raw source recording for a specific exam and
-re-apply the *exact* preprocessing the graph was built with, so the recovered
-signal is on the same time/amplitude scale as the stored nodes
-(``node_t`` seconds, ``node_x[:, 0]`` amplitude).
-
-This is the canonical loader for all four sources:
-
-* **All sources.**  Every source maps its own ``exam_id`` to a record by
-  identity, not position: code15/codetest by looking the id up in the raw
-  file's ``exam_id`` array (neither stores ``exam_id[i] == i`` in general, and
-  code15 in particular uses real, non-sequential clinical exam_ids), code100
-  by WFDB shard + 12-lead derivation, PTB-XL by ``ecg_id`` lookup in
-  ``ptbxl_database.csv``.
-* **Whole exam.**  We return the full multi-second, 12-lead signal (not a single
-  beat window), which is what a clinical strip and a full-lead node overlay need.
+Every source maps its own ``exam_id`` to a record by identity, not position:
+code15/codetest by looking the id up in the raw file's ``exam_id`` array,
+code100 by WFDB shard + 12-lead derivation, PTB-XL by ``ecg_id`` lookup in
+``ptbxl_database.csv``.
 
 The preprocessing parameters (band-pass, resample, amplitude normalisation) are
 read from the graph HDF5's ``config_json`` root attribute and driven through the
-same :func:`dataset.loaders.prepare_exam_sample` used at build time, so this is
-the signal the model consumed, not a differently-processed reconstruction.
-``config_json`` is parsed with ``json.loads`` rather than the strict
-``DatasetConfig`` model because an older build may carry fields since removed
-from the schema (``DatasetConfig`` uses ``extra="forbid"``); only the fields
-``prepare_exam_sample`` needs are extracted, and each is validated through its
-own (unchanged) pydantic sub-model.
+same :func:`dataset.loaders.prepare_exam_sample` used at build time.
 """
 
 from __future__ import annotations
@@ -53,12 +33,6 @@ __all__ = ["ExamSignal", "load_preprocessed_exam_signal"]
 
 @functools.lru_cache(maxsize=4)
 def _ptbxl_metadata(release_dir: str) -> pd.DataFrame:
-    """Parsed ``ptbxl_database.csv`` for ``release_dir``, cached per process.
-
-    Keyed on the string path (hash-stable); the CSV is immutable reference
-    data, so a process-lifetime cache is safe. ``maxsize=4`` covers realistic
-    multi-release use without unbounded growth.
-    """
     import pandas as pd
 
     return pd.read_csv(Path(release_dir) / "ptbxl_database.csv", index_col="ecg_id")
@@ -97,19 +71,6 @@ def _load_raw_twelve_lead(
     exam_id: str,
     native_sampling_rate: int,
 ) -> np.ndarray:
-    """Read the native-rate raw ``[n_leads, n_samples]`` signal for one exam.
-
-    Dispatches on ``dataset_source``.  Returns leads-first float32 in the
-    standard 12-lead order; code100 (which stores 8 physical leads) is expanded
-    to 12 via :func:`dataset.loaders.code100.derive_twelve_lead`.
-
-    Raises
-    ------
-    ValueError
-        For an unrecognised ``dataset_source``, or if a WFDB record's sampling
-        rate disagrees with the build config (which would signal a wrong
-        exam_id / shard, not a benign difference).
-    """
     if dataset_source in ("code15", "codetest"):
         raw_path = resolve_source_path(dataset_source, source_variant)
         with h5py.File(raw_path, "r") as raw_h5:
@@ -184,8 +145,6 @@ def load_preprocessed_exam_signal(graph_h5: h5py.File, exam_idx: int) -> ExamSig
 
     dataset_source: str = config_raw["dataset_source"]
     source_variant: str = config_raw["source_variant"]
-    # A mixed-rate source has no file-level rate; the per-exam rate names the
-    # native rate the raw record must have.
     config_rate = config_raw["sampling_rate"]
     native_sampling_rate = int(
         config_rate if config_rate is not None else graph_h5["exam_source_sampling_rate"][exam_idx]

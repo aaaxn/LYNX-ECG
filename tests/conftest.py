@@ -5,10 +5,8 @@ from pathlib import Path
 
 import pytest
 
-# A test run sees a GPU only when GPU_INDEX is set. torch_geometric 2.7 runs a
-# CUDA probe at import time when pytest is loaded and a GPU is visible, so
-# without this every run holds a CUDA context. Child processes inherit both
-# variables.
+# torch_geometric 2.7 runs a CUDA probe at import time when pytest is loaded
+# and a GPU is visible. Child processes inherit both variables.
 if "GPU_INDEX" not in os.environ:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
 

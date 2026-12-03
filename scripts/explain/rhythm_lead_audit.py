@@ -1,9 +1,5 @@
 """Rhythm, rate, lead, and regional evidence for all six CODE-6 classes.
 
-The regional PR-QRS-T audit covers only the three morphology classes. This
-workflow asks the complementary questions for every class, with emphasis on
-the rhythm classes (SB, AF, ST):
-
 - ``descriptors``: measured heart rate and RR irregularity per exam, next to
   the intact six-class logits. No model intervention.
 - ``interventions``: beat-sequence counterfactuals. Each variant rebuilds the
@@ -35,13 +31,6 @@ Time rescaling changes only the edge ``delta_t`` attribute. The node feature
 ``t_norm_beat`` is relative to the beat duration and does not change when a
 whole beat is stretched. Uniform stretching also stretches PR, QRS, and QT, so
 the rate sweep is a model-sensitivity test, not a physiological simulation.
-
-Usage:
-    uv run python scripts/explain/rhythm_lead_audit.py \
-        --run 55=results/code100_tp_split_paper_s55/best_f1_val.pt \
-        --dataset graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5 \
-        --delineation-qc reports/region_delineation_qc/codetest_all_exam_region_delineation_qc.json \
-        --device cuda:1 --output reports/rhythm_lead_audit/codetest_s55.json
 """
 
 from __future__ import annotations

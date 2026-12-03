@@ -32,8 +32,6 @@ _EDGE_DIM = 2
 
 
 def _build_dataset(path: Path, *, n_exams: int = 6) -> Path:
-    """Minimal 2-lead, 3-class HDF5 with varied labels (every class has both
-    a positive and a negative exam)."""
     cfg = DatasetConfig.model_validate(
         {
             "dataset_source": "ptbxl",
@@ -147,7 +145,6 @@ def test_load_checkpoint_and_predict_shapes(tmp_path):
     assert result.meta.total_exams == 6
     assert list(result.meta.class_names) == list(_CLASS_NAMES)
     assert result.predictions.logits.shape == (6, _NUM_CLASSES)
-    # _build_dataset gives exam i the single positive class i % 3, in file order.
     np.testing.assert_array_equal(
         result.predictions.labels, np.eye(_NUM_CLASSES)[np.arange(6) % _NUM_CLASSES]
     )

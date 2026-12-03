@@ -1,24 +1,3 @@
-"""End-to-end integration test: the real training loop + the real model on a
-synthetic, in-repo HDF5 file.
-
-This closes the seam between the two places the real ``HierGNNModel`` and the
-real :func:`training.train.train` loop otherwise meet:
-
-* ``tests/smoke/test_train_one_epoch.py`` exercises both, but requires a real
-  built PTB-XL HDF5 and auto-skips wherever that file is absent (every
-  machine without data, and any future CI).
-* Unit-level loop tests (``tests/unit/test_train_*.py``) exercise ``train()``
-  against ``tests/unit/fixtures.py::MinimalModel``, a stub returning constant
-  zero logits, never the real architecture.
-
-Building a tiny but schema-valid HDF5 in ``tmp_path`` (the same pattern
-``tests/integration/test_dataset_supergraph.py`` already uses for a bare
-model forward pass) lets this test run the full pipeline. Optimizer
-construction over real parameters, scheduler stepping, threshold evaluation
-on real logits, checkpoint writing, and the ``reconstruct_model_from_ckpt``
-round-trip, all with no external data and no GPU.
-"""
-
 from __future__ import annotations
 
 import math
@@ -56,13 +35,6 @@ VAL_IDX = np.arange(6, 8, dtype=np.int64)
 
 
 def _build_synthetic_h5(tmp_path: Path) -> Path:
-    """Build an 8-exam, 2-lead, 3-beats-per-lead, 2-class synthetic HDF5.
-
-    Deterministic (seeded via ``make_beat_graph``'s hash-derived RNG); the
-    label assignment alternates classes across exams so both classes have
-    positive AND negative support in both the train (positions 0-5) and val
-    (positions 6-7) splits used by the tests below.
-    """
     out = tmp_path / "synthetic_train.h5"
     cfg = _dataset_config()
     writer = DatasetWriter(
@@ -167,8 +139,6 @@ def _run_training(
 
 
 def test_train_two_epochs_synthetic(tmp_path):
-    """Real model + real train() for 2 epochs: both checkpoints reconstruct with
-    the run's architecture, fingerprint, and representation."""
     h5_path = _build_synthetic_h5(tmp_path)
     meta = read_hdf5_meta(h5_path)
     assert meta.num_classes == 2

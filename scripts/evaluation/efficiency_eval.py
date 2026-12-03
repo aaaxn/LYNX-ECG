@@ -1,16 +1,7 @@
 """Efficiency quantification for a HierGNNModel checkpoint.
 
-Measures and reports five groups of metrics:
-  1. Parameter count:  total and per-submodule
-  2. Graph reduction:  how aggressively turning-point reduction compresses beats
-  3. Latency:          per-exam forward-pass wall time (mean/median/std, throughput)
-  4. Peak memory:      worst-case GPU memory across a sample of exams (batch_size=1)
-  5. FLOPs:            ATen linear-op count via FlopCounterMode (lower bound only)
-
-Usage:
-    uv run python scripts/evaluation/efficiency_eval.py \\
-        --ckpt results/code100_tp_split_paper_s55555/best_f1_val.pt \\
-        --dataset graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5
+FLOPs count only the ATen linear ops that ``FlopCounterMode`` sees, so they are
+a lower bound.
 """
 
 from __future__ import annotations

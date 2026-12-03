@@ -14,8 +14,6 @@ def _bandpass(signal: np.ndarray, *, fs: int, hp: float, lp: float, order: int) 
 
 
 def test_passband_preserved_stopbands_attenuated():
-    """A 10 Hz tone (in band) survives; a 0.1 Hz drift and a 60 Hz tone (out of
-    band) are strongly attenuated by the 0.5-40 Hz band-pass."""
     fs = 400
     t = np.arange(int(fs * 4.0)) / fs
     in_band = np.sin(2.0 * np.pi * 10.0 * t)
@@ -39,7 +37,6 @@ def test_passband_preserved_stopbands_attenuated():
 
 
 def test_zero_phase_no_shift():
-    """sosfiltfilt is forward-backward, so an in-band tone is not phase-shifted."""
     fs = 400
     t = np.arange(int(fs * 4.0)) / fs
     sig = np.sin(2.0 * np.pi * 10.0 * t).astype(np.float32)[None, :]
@@ -52,7 +49,6 @@ def test_zero_phase_no_shift():
 
 
 def test_per_lead_independence():
-    """Each lead is filtered independently along the sample axis."""
     fs = 400
     t = np.arange(int(fs * 4.0)) / fs
     lead0 = np.sin(2.0 * np.pi * 10.0 * t)

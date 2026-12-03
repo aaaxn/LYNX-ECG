@@ -1,13 +1,3 @@
-"""Split-file contract, split resolution, and the exams a checkpoint may score.
-
-The split file is shared by LYNX-ECG and the baselines, so these tests protect
-the scientific invariants of a split: no exam in two parts, no patient in two
-parts of a file split, every part of the file present in the training data, and
-every class with at least one val positive for threshold tuning. The test rows
-of a split file, the ``split_normal`` draw and :func:`scorable_exams` protect
-the held-out exams: a checkpoint never scores an exam that its training saw.
-"""
-
 from __future__ import annotations
 
 import gzip
@@ -344,7 +334,6 @@ class TestScorableExams:
 
 class TestPatientHashSplit:
     def test_matches_the_split_the_paper_computed_at_load_time(self):
-        # Values from sha256(f"{patient_id}:{seed}") % 10000 < val_fraction * 10000.
         patients = np.array([str(i) for i in range(40)])
         mask = patient_hash_val_mask(patients, val_fraction=0.2, seed=42)
         assert np.flatnonzero(mask).tolist() == [2, 11, 17, 25, 26, 27, 32, 36]

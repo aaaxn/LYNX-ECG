@@ -6,14 +6,6 @@ A block of :class:`models.subgraph_encoder.SubgraphEncoder` is
     y     = W2 relu(W1 z + b1) + b2
     h'[i] = LayerNorm(h[i] + dropout(y[i]))
 
-PyG and autograd compute it with per-edge tensors of shape ``[E, C]`` (a
-gather, the edge linear, the sum with ReLU, a scatter) and with one pass over
-``[N, C]`` or ``[N, 2C]`` memory for each pointwise operation. On this model
-``E`` is about three times ``N``, and a step is bound by memory traffic, not
-by arithmetic. The kernels here read ``h`` through the edge list, write only
-node tensors, and do each group of pointwise operations in one pass. Each ReLU
-of the MLP runs inside the kernel of the matrix product next to it.
-
 All kernel arithmetic is float32, whatever the storage type of a tensor. Under
 CUDA autocast the kernels store ``z``, ``relu(.)``, ``y`` and ``h'`` as
 bfloat16. Autocast returns ``h'`` from ``LayerNorm`` as float32, so here the
@@ -35,8 +27,6 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-# Rows that one kernel program handles in sequence, and warps per program. Measured on
-# an RTX PRO 4500 with batches of 128 exams; the kernels are correct for any value.
 MESSAGE_ROWS, MESSAGE_WARPS = 4, 2
 BACKWARD_ROWS, BACKWARD_WARPS = 32, 1
 NORM_ROWS, NORM_BACKWARD_ROWS, NORM_WARPS = 16, 64, 1
@@ -76,7 +66,6 @@ def build_message_graph(edge_index: Tensor, edge_attr: Tensor, num_nodes: int) -
     src, dst = edge_index[0], edge_index[1]
     bounds = torch.arange(num_nodes + 1, dtype=torch.int32, device=edge_index.device)
     attr = edge_attr.to(torch.float32)
-    # A sort of 32-bit keys takes half the time of a sort of 64-bit keys.
     dst_sorted, by_dst = torch.sort(dst.to(torch.int32), stable=True)
     src_sorted, by_src = torch.sort(src.to(torch.int32), stable=True)
     return MessageGraph(
@@ -141,11 +130,6 @@ def _message_sum_backward_kernel(
     channels: tl.constexpr,
     rows: tl.constexpr,
 ):
-    """``gh = gu + (1 + eps) gz + sum over edges j -> i of gz[i] where the message was not <= 0``.
-
-    ``partial`` receives, for each program, the sums that give the gradients of
-    ``W`` (two columns), ``b`` and ``eps``.
-    """
     c = tl.arange(0, channels)
     w0 = tl.load(w_ptr + 2 * c).to(tl.float32)
     w1 = tl.load(w_ptr + 2 * c + 1).to(tl.float32)
@@ -234,13 +218,6 @@ def _residual_norm_backward_kernel(
     dropout: tl.constexpr,
     split: tl.constexpr,
 ):
-    """Gradients of ``LayerNorm(h + dropout(y))``: ``gu`` for ``h``, ``gy`` for ``y``.
-
-    The kernel computes the normalization statistics again from ``h`` and ``y``
-    and draws the same dropout mask from ``seed``. ``partial`` receives, for each
-    program, the sums that give the gradients of ``gamma``, ``beta`` and of the
-    bias that produced ``y``.
-    """
     c = tl.arange(0, channels)
     gamma = tl.load(gamma_ptr + c).to(tl.float32)
     sum_gamma = tl.zeros([channels], dtype=tl.float32)
@@ -289,7 +266,6 @@ def _linear_relu_kernel(
     rows: tl.constexpr,
     cols: tl.constexpr,
 ):
-    """``out = relu(x @ w.T + b)`` for ``x [num_rows, width_in]`` and ``w [width_out, width_in]``."""
     r = tl.program_id(0).to(tl.int64) * rows + tl.arange(0, rows)
     k = tl.arange(0, width_in)
     n = tl.program_id(1) * cols + tl.arange(0, cols)
@@ -316,12 +292,6 @@ def _linear_backward_relu_kernel(
     rows: tl.constexpr,
     cols: tl.constexpr,
 ):
-    """``out = g @ w``, or zero where ``a <= 0``, for ``w [width_in, width_out]``.
-
-    This is the gradient of the input of ``relu`` when ``a`` is its output and
-    ``g`` the gradient of the linear layer that reads ``a``. ``partial`` receives
-    the column sums of ``out`` for each program.
-    """
     pid = tl.program_id(0).to(tl.int64)
     r = pid * rows + tl.arange(0, rows)
     k = tl.arange(0, width_in)
@@ -343,7 +313,6 @@ def _programs(num_nodes: int, rows: int) -> int:
 def _product_blocks(
     rows: int, width_in: int, width_out: int, dtype: torch.dtype
 ) -> tuple[int, int]:
-    """Rows and output columns of one matrix-product program that fit in shared memory."""
     cols = width_out
     budget = SHARED_BYTES if dtype == torch.bfloat16 else SHARED_BYTES // 2
     while (rows + cols) * width_in * dtype.itemsize > budget and max(rows, cols) > 16:
@@ -376,7 +345,6 @@ def _gine_block(
     norm_eps: float,
     work_dtype: torch.dtype,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Return ``(h', z, relu(W1 z + b1), y, seed)``. The backward pass reads the last four."""
     with torch.cuda.device(h.device):
         num_nodes, channels = h.shape
         z = torch.empty((num_nodes, channels), dtype=work_dtype, device=h.device)
@@ -433,8 +401,6 @@ def _gine_block_backward(
     drop_p: float,
     norm_eps: float,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Gradients of ``h``, the edge linear (weight, bias), ``eps``, the MLP
-    (weight1, bias1, weight2, bias2) and the LayerNorm (gamma, beta)."""
     with torch.cuda.device(h.device):
         num_nodes, channels = h.shape
         work = y.dtype

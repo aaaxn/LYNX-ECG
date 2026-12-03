@@ -204,7 +204,6 @@ def _positive_exam_indices(
 
 
 def _label_positive_exam_indices(labels: np.ndarray, class_names: list[str]) -> list[int]:
-    """Exams positive for at least one of the six CODE labels, rhythm labels included."""
     if tuple(class_names) != CODE_6CLASS_LABEL_NAMES:
         raise ValueError("label-positive delineation requires the canonical CODE six-class order")
     return np.flatnonzero(labels.any(axis=1)).tolist()
@@ -253,7 +252,6 @@ def _duration_flags(
 def _available_region_durations_ms(
     beat: BeatDelineation, *, sampling_rate: int
 ) -> dict[DurationName, float]:
-    """Durations for each available region; availability guarantees the bounds."""
     scale = 1000.0 / sampling_rate
     landmarks = beat.landmarks
     bounds_by_region: dict[ECGRegion, tuple[int | None, int | None]] = {

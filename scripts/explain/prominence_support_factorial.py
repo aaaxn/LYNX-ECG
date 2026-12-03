@@ -3,16 +3,6 @@
 The selected Prominence candidate alone defines lead-beat availability. Fixed
 legacy, fixed standardized, and Prominence are evaluated on that same mask;
 DWT is not used.
-
-Usage:
-    uv run python scripts/explain/prominence_support_factorial.py \
-        --run 55555=results/code100_tp_split_paper_s55555/best_f1_val.pt \
-        --run 55=results/code100_tp_split_paper_s55/best_f1_val.pt \
-        --run 1111=results/code100_tp_split_paper_s1111/best_f1_val.pt \
-        --dataset graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5 \
-        --delineation-qc reports/region_delineation_qc/codetest_region_delineation_qc.json \
-        --device cuda \
-        --output reports/prominence_support_factorial/codetest.json
 """
 
 from __future__ import annotations

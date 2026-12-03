@@ -1,11 +1,5 @@
 """Per-exam pipeline orchestration.
 
-``process_exam`` is the unit of parallel work: given one ``ExamSample``
-and a ``DatasetConfig``, it runs the full per-lead pipeline (R-peak
-detection → beat segmentation → QC → node reduction → visibility graph)
-and returns an ``ExamResult``. Edge attributes are not computed at build
-time: the dataset contract derives them at load time (see :mod:`dataset.edge_attrs`).
-
 All recoverable failures (R-peak detection failures, degenerate beats,
 leads with too few valid beats, exams with no valid leads) are returned
 as structured ``SkipEvent`` entries; only logic errors / bugs raise.
@@ -53,11 +47,7 @@ def _build_node_features(
     """Compose ``node_x`` from the configured feature names. ``amplitude`` lands in column 0.
 
     ``beat_duration_sec`` is the beat's full first-to-last-sample span in
-    seconds. ``t_norm_beat`` divides each node time by it, NOT by the last
-    *selected* node time: reducers such as turning_points (without
-    ``max_gap_ms``) may omit the final sample, so normalising by ``node_t[-1]``
-    would map a node only part-way through the beat to 1.0 and make the feature
-    incomparable across beats.
+    seconds. ``t_norm_beat`` divides each node time by it.
     """
     n_nodes = int(node_t.size)
     node_x = np.empty((n_nodes, len(feature_names)), dtype=np.float32)
@@ -292,9 +282,8 @@ def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
     """Process one exam through the full per-lead pipeline.
 
     Expects a **raw native-rate** sample: the config-driven source transforms
-    (band-pass, resample, amplitude normalization) run here, as the first step,
-    so they execute inside the parallel workers rather than in the single loader
-    process. Label metadata and values are validated before graph work; a
+    (band-pass, resample, amplitude normalization) run here, as the first step.
+    Label metadata and values are validated before graph work; a
     ``LabelContractError`` propagates instead of becoming an exam skip. A
     degenerate per-exam amplitude scale is captured as a counted
     ``amplitude_norm_zero_scale`` skip; any other transform failure is captured
