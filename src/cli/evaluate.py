@@ -60,7 +60,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default="per_class_val",
         help=(
             "How to determine per-class classification thresholds. "
-            "'per_class_val' (default, the paper protocol): use the per-class "
+            "'per_class_val' (default): use the per-class "
             "thresholds stored in the checkpoint (tuned on the validation split "
             "during training); exits 2 if the checkpoint contains none. "
             "'fixed': apply the scalar --threshold to all classes."

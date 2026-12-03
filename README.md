@@ -94,7 +94,7 @@ uv run ty check
 uv run pytest -m smoke
 ```
 
-`uv run pytest` hides every GPU, so the default selection runs on a CPU. The two tests marked `gpu` need CUDA. Run them with `GPU_INDEX=0 uv run pytest -m gpu`, because the root `conftest.py` hides GPUs unless `GPU_INDEX` is set.
+`uv run pytest` hides every GPU, so the default selection runs on a CPU. The tests marked `gpu` need CUDA. Run them with `GPU_INDEX=0 uv run pytest -m gpu`, because `tests/conftest.py` hides GPUs unless `GPU_INDEX` is set.
 
 Each smoke test skips when its files are absent. The build test and the loader tests read PTB-XL under `ECG_DATASETS_ROOT`. The loader tests and the band-pass filter test also read the CODE-15 packs. The one-epoch training test reads the HDF5 file from the quick check.
 
@@ -141,7 +141,7 @@ bash scripts/evaluation/eval_ptbxl_code6.sh "$RUN/best_f1_val.pt"
 
 ### Paper results
 
-The paper runs used `split_paper`, dynamic sampling with 220,514 negative exams per epoch, and the fixed threshold 0.5 for checkpoint selection and for every score. Commit `6671665` of this repository holds the code of those runs. In the current code, `"sampling": {"mode": "dynamic_pos_neg", "n_neg": 220514}` in a training config selects dynamic sampling, and `evaluate --threshold-mode fixed --threshold 0.5` scores at 0.5. Each result covers the seeds 55, 1111, and 55555. Run each training config once per seed with `--seed`.
+The paper runs used `split_paper`, dynamic sampling with 220,514 negative exams per epoch, and the fixed threshold 0.5 for checkpoint selection and for every score. Commit `6671665` of this repository holds the code of those runs. The current code always selects the checkpoint at the validation thresholds, so only that commit repeats the paper protocol. In the current code, `"sampling": {"mode": "dynamic_pos_neg", "n_neg": 220514}` in a training config selects dynamic sampling, and `evaluate --threshold-mode fixed --threshold 0.5` scores at 0.5. Each result covers the seeds 55, 1111, and 55555. Run each training config once per seed with `--seed`.
 
 | Paper result | Configs | Workflow |
 |---|---|---|
