@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -92,12 +92,19 @@ def _try_polarity(
     return peaks, reason, info
 
 
-def _score(info: dict[str, Any]) -> tuple[int, float, float]:
-    peaks = int(info.get("num_peaks_raw") or 0)
+class _PolarityScore(NamedTuple):
+    num_peaks: int
+    heart_rate_closeness: float
+    median_anchor_amplitude: float
+
+
+def _score(info: dict[str, Any]) -> _PolarityScore:
     hr = info.get("hr_median_bpm")
-    hr_score = -abs(float(hr) - 70.0) if hr is not None else -1e9
-    amp = float(info.get("median_anchor_amplitude") or 0.0)
-    return (peaks, hr_score, amp)
+    return _PolarityScore(
+        num_peaks=int(info.get("num_peaks_raw") or 0),
+        heart_rate_closeness=-abs(float(hr) - 70.0) if hr is not None else -1e9,
+        median_anchor_amplitude=float(info.get("median_anchor_amplitude") or 0.0),
+    )
 
 
 def detect_rpeaks(
