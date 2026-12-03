@@ -168,10 +168,8 @@ def _run_training(
 
 
 def test_train_two_epochs_synthetic(tmp_path):
-    """Real model + real train() for 2 epochs with the passive EMA stream on:
-    both raw-weight checkpoints and the EMA checkpoint reconstruct with the run's
-    architecture, fingerprint, and representation, and every history row carries
-    val_ema/* metrics."""
+    """Real model + real train() for 2 epochs: both checkpoints reconstruct with
+    the run's architecture, fingerprint, and representation."""
     h5_path = _build_synthetic_h5(tmp_path)
     meta = read_hdf5_meta(h5_path)
     assert meta.num_classes == 2
@@ -194,7 +192,6 @@ def test_train_two_epochs_synthetic(tmp_path):
         log_every_steps=1000,
         early_stop_patience=10,
         seed=42,
-        ema_decay=0.9,
     )
     result = train(
         model=model,
@@ -230,25 +227,3 @@ def test_train_two_epochs_synthetic(tmp_path):
     assert state["subgraph_representation"] == representation.model_dump()
     _, pr_auc_state = reconstruct_model_from_ckpt(ckpt_dir / "best_pr_auc_val.pt")
     assert pr_auc_state["subgraph_representation"] == representation.model_dump()
-
-    assert math.isfinite(result.best_f1_val_ema)
-    assert 0.0 <= result.best_f1_val_ema <= 1.0
-    ema_model, ema_state = reconstruct_model_from_ckpt(ckpt_dir / "best_f1_val_ema.pt")
-    assert ema_model.hparams == model.hparams
-    assert ema_state["metrics"]["f1/macro"] == result.best_f1_val_ema
-    assert ema_state["subgraph_representation"] == representation.model_dump()
-    for row in result.history:
-        assert "val_ema/f1/macro" in row
-        assert "val_ema/loss" in row
-
-
-def test_train_without_ema_has_no_ema_artifacts(tmp_path):
-    """Default (ema_decay=None): no EMA checkpoint, NaN sentinel, no val_ema keys."""
-    h5_path = _build_synthetic_h5(tmp_path)
-    meta = read_hdf5_meta(h5_path)
-    result = _run_training(h5_path, meta, tmp_path / "ckpt_noema", model_seed=42)
-
-    assert math.isnan(result.best_f1_val_ema)
-    assert not (tmp_path / "ckpt_noema" / "best_f1_val_ema.pt").exists()
-    for row in result.history:
-        assert not any(k.startswith("val_ema/") for k in row)

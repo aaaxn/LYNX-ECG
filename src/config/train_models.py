@@ -189,26 +189,6 @@ class OptimConfig(BaseModel):
     scheduler_factor: float = Field(default=0.5, gt=0.0, lt=1.0)
     eval_val_every_epochs: int = Field(default=1, gt=0)
     grad_clip_norm: float | None = Field(default=1.0)
-    ema_decay: float | None = Field(
-        default=None,
-        description=(
-            "Per-step EMA decay in (0, 1) for a passively tracked averaged "
-            "copy of the model weights (e.g. 0.999). Adds a `val_ema/*` eval "
-            "stream and a best_f1_val_ema.pt checkpoint; the raw-weights "
-            "protocol (early stop, LR scheduler, best_f1_val.pt) is "
-            "unchanged. None = off."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def _validate_ema_decay(self) -> OptimConfig:
-        if self.ema_decay is not None and (
-            not math.isfinite(self.ema_decay) or not 0.0 < self.ema_decay < 1.0
-        ):
-            raise ValueError(
-                f"ema_decay must be in the open interval (0, 1) or None (off), got {self.ema_decay}"
-            )
-        return self
 
     @model_validator(mode="after")
     def _validate_grad_clip(self) -> OptimConfig:

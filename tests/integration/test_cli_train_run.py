@@ -177,13 +177,11 @@ def _assert_checkpoint_contract(path: Path, expected_fingerprint) -> None:
 
 
 def test_cli_train_run_succeeds(tmp_path: Path) -> None:
-    """One CLI run with the passive EMA stream on checks both weight streams.
-    The EMA-off case is covered by test_train_without_ema_has_no_ema_artifacts."""
     from cli.train import main
 
     h5_path = _build_cli_h5(tmp_path)
     meta = read_hdf5_meta(h5_path)
-    preset_path = _write_preset(tmp_path, h5_path, ema_decay=0.9)
+    preset_path = _write_preset(tmp_path, h5_path)
 
     assert main(["--config", str(preset_path), "--device", "cpu"]) == 0
 
@@ -207,7 +205,6 @@ def test_cli_train_run_succeeds(tmp_path: Path) -> None:
     history = json.loads((run_dir / "history.json").read_text())
     assert isinstance(history, list) and history
     assert all(isinstance(row, dict) for row in history)
-    assert all("val_ema/f1/macro" in row for row in history)
 
     best_f1 = run_dir / "best_f1_val.pt"
     assert best_f1.exists()
@@ -229,9 +226,6 @@ def test_cli_train_run_succeeds(tmp_path: Path) -> None:
     assert metrics["confusion/NORM/tp"] >= 0.0
 
     _assert_checkpoint_contract(best_f1, meta.fingerprint)
-    _assert_checkpoint_contract(run_dir / "best_f1_val_ema.pt", meta.fingerprint)
-    ema_report = json.loads((run_dir / "test_metrics_ema.json").read_text())
-    assert 0.0 <= ema_report["metrics"]["f1/macro"] <= 1.0
 
 
 def test_cli_train_run_missing_checkpoint_returns_1(tmp_path: Path, monkeypatch, capsys) -> None:

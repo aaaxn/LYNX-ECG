@@ -390,34 +390,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"test auroc/macro={test_metrics['auroc/macro']:.4f}"
         )
 
-    ema_ckpt_path = run_dir / "best_f1_val_ema.pt"
-    if preset.optim.ema_decay is not None:
-        if not ema_ckpt_path.exists():
-            if ddp.is_main_process():
-                print(
-                    f"[train] ERROR: EMA is enabled but required checkpoint was not produced: "
-                    f"{ema_ckpt_path}",
-                    file=sys.stderr,
-                )
-            ddp.shutdown_distributed()
-            return 1
-        test_metrics_ema = evaluate_test(
-            model=model,
-            test_loader=test_loader,
-            ckpt_path=ema_ckpt_path,
-            class_names=class_names,
-            device=device,
-            out_json=run_dir / "test_metrics_ema.json",
-        )
-        if ddp.is_main_process():
-            test_metrics_ema = require_final_metrics(test_metrics_ema, label="EMA test metrics")
-            print(
-                f"[train] EMA stream: best val f1/macro={result.best_f1_val_ema:.4f}; "
-                f"test f1/macro={test_metrics_ema['f1/macro']:.4f}, "
-                f"test pr_auc/macro={test_metrics_ema['pr_auc/macro']:.4f}, "
-                f"test auroc/macro={test_metrics_ema['auroc/macro']:.4f}"
-            )
-
     ddp.shutdown_distributed()
     return 0
 

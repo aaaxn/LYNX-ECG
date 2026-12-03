@@ -171,24 +171,21 @@ class TestRunTrainEpoch:
             for _ in range(num_micro)
         ]
 
-    def test_steps_and_ema_once_per_window_with_partial(self, monkeypatch):
+    def test_steps_once_per_window_with_partial(self, monkeypatch):
         """10 micro-batches at accumulation=4 -> 3 optimizer steps (windows
-        [4, 4, 2]) and 3 EMA updates; totals count all 10 forward passes and all
-        examples."""
+        [4, 4, 2]); totals count all 10 forward passes and all examples."""
         monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
         d, c, per = 4, 2, 3
         loader = self._loader(10, per, d, c)
         model = nn.Linear(d, c)
         optimizer = MagicMock(wraps=torch.optim.SGD(model.parameters(), lr=0.0))
-        ema = MagicMock()
         cfg = OptimConfig(gradient_accumulation_steps=4, grad_clip_norm=None)
 
         totals = train.run_train_epoch(
-            model, optimizer, loader, _DEVICE, F.binary_cross_entropy_with_logits, cfg, ema, epoch=1
+            model, optimizer, loader, _DEVICE, F.binary_cross_entropy_with_logits, cfg, epoch=1
         )
 
         assert optimizer.step.call_count == 3
-        assert ema.update.call_count == 3
         assert totals.example_count == 10 * per
 
     def test_accumulation_one_steps_per_micro_batch(self, monkeypatch):
@@ -197,13 +194,11 @@ class TestRunTrainEpoch:
         loader = self._loader(5, per, d, c)
         model = nn.Linear(d, c)
         optimizer = MagicMock(wraps=torch.optim.SGD(model.parameters(), lr=0.0))
-        ema = MagicMock()
         cfg = OptimConfig(gradient_accumulation_steps=1, grad_clip_norm=None)
 
         totals = train.run_train_epoch(
-            model, optimizer, loader, _DEVICE, F.binary_cross_entropy_with_logits, cfg, ema, epoch=1
+            model, optimizer, loader, _DEVICE, F.binary_cross_entropy_with_logits, cfg, epoch=1
         )
 
         assert optimizer.step.call_count == 5
-        assert ema.update.call_count == 5
         assert totals.example_count == 5 * per

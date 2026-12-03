@@ -18,14 +18,6 @@ stored thresholds, so test labels never choose a threshold.
 Early stop is triggered when ``f1/macro`` on val has not improved for
 ``early_stop_patience`` consecutive eval rounds. The LR scheduler is
 ``ReduceLROnPlateau`` driven by the same metric.
-
-When ``optim.ema_decay`` is set, a passive EMA copy of the weights is
-updated after every optimizer step and evaluated each eval round as the
-``val_ema/*`` metric stream, with its own ``best_f1_val_ema.pt`` checkpoint.
-The EMA stream never influences early stop, the LR scheduler, pruning, or
-the raw checkpoints. It exists to measure, within a single run, whether
-weight averaging escapes the calibration-collapse mode (see
-:mod:`training.ema`).
 """
 
 from __future__ import annotations
@@ -48,7 +40,6 @@ from tqdm.auto import tqdm
 from config.train_models import OptimConfig, SubgraphRepresentationConfig
 from training import ddp
 from training.checkpoint import save_checkpoint
-from training.ema import EmaTracker
 from training.evaluate import evaluate_loader
 from training.inference import bf16_autocast, forward_batch
 
@@ -64,7 +55,6 @@ class TrainResult:
     best_pr_auc_val: float
     epochs_completed: int
     history: list[dict[str, float]]
-    best_f1_val_ema: float = float("nan")
 
 
 @dataclass
@@ -214,7 +204,7 @@ def run_accumulated_training_step(
     *mean* loss over the concatenated examples, identical to a single
     forward/backward on one batch of all ``N`` examples for a mean-reduction
     ``loss_fn``. Gradients are zeroed once at the window start, clipped once, and
-    the optimizer steps once, so the caller updates any EMA exactly once per call.
+    the optimizer steps once.
 
     A single-micro-batch window (the default ``gradient_accumulation_steps == 1``
     case, and any leftover window of one) delegates to :func:`run_training_step`
@@ -271,14 +261,13 @@ def run_train_epoch(
     device: torch.device,
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     optim: OptimConfig,
-    ema: EmaTracker | None,
     *,
     epoch: int,
 ) -> EpochTotals:
     """Train one epoch, grouping the loader's micro-batches into windows of
     ``optim.gradient_accumulation_steps`` and taking one optimizer step per
-    window (:func:`run_accumulated_training_step`), updating ``ema`` once per
-    step. Returns the rank-local running sums for the epoch summary. With the
+    window (:func:`run_accumulated_training_step`). Returns the rank-local
+    running sums for the epoch summary. With the
     default ``gradient_accumulation_steps == 1`` every window is a single
     micro-batch.
     """
@@ -298,8 +287,6 @@ def run_train_epoch(
         stats = run_accumulated_training_step(
             model, optimizer, window, device, loss_fn, optim.grad_clip_norm
         )
-        if ema is not None:
-            ema.update(model)
         for micro in stats:
             running_loss += micro.loss.double() * micro.batch_size
             running_count += micro.batch_size
@@ -356,9 +343,6 @@ def train(
     best_pr_auc = -1.0
     patience_left = optim.early_stop_patience
 
-    ema = EmaTracker(model, optim.ema_decay) if optim.ema_decay is not None else None
-    best_f1_ema = -1.0
-
     epoch_iter = tqdm(
         range(1, optim.epochs + 1),
         desc="epochs",
@@ -378,7 +362,6 @@ def train(
             device,
             loss_fn,
             optim,
-            ema,
             epoch=epoch,
         )
         train_totals = torch.stack(
@@ -422,34 +405,6 @@ def train(
             patience_left -= 1
         if improved_pr_auc:
             best_pr_auc = float(pr_auc_macro)
-
-        ema_metrics: dict[str, float] | None = None
-        ema_loss = float("nan")
-        if ema is not None:
-            ema_metrics, ema_loss, ema_thresholds = _evaluate(
-                ema.module,
-                val_loader,
-                device,
-                class_names,
-            )
-            ema_f1 = ema_metrics.get("f1/macro", float("nan"))
-            if np.isfinite(ema_f1) and ema_f1 > best_f1_ema:
-                best_f1_ema = float(ema_f1)
-                if ddp.is_main_process():
-                    save_checkpoint(
-                        ckpt_dir / "best_f1_val_ema.pt",
-                        model=ema.module,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        epoch=epoch,
-                        metric_dict=ema_metrics,
-                        thresholds=ema_thresholds,
-                        class_names=class_names,
-                        dataset_fingerprint=dataset_fingerprint,
-                        symmetrize_edges=symmetrize_edges,
-                        subgraph_representation=subgraph_representation,
-                        split_record=split_record,
-                    )
 
         if ddp.is_main_process():
             if improved_f1:
@@ -501,9 +456,6 @@ def train(
                     for i, cls in enumerate(class_names)
                 }
             )
-            if ema_metrics is not None:
-                log_payload["val_ema/loss"] = ema_loss
-                log_payload.update({f"val_ema/{k}": v for k, v in ema_metrics.items()})
             history.append(log_payload)
             # One machine-readable line per evaluated epoch, so a process that runs
             # this CLI (a hyperparameter search) can follow the val curve live.
@@ -518,9 +470,6 @@ def train(
             "pr_auc": f"{pr_auc_macro:.4f}" if np.isfinite(pr_auc_macro) else "nan",
             "patience": patience_left,
         }
-        if ema_metrics is not None:
-            ema_f1_now = ema_metrics.get("f1/macro", float("nan"))
-            postfix["ema_f1"] = f"{ema_f1_now:.4f}" if np.isfinite(ema_f1_now) else "nan"
         epoch_iter.set_postfix(refresh=False, **postfix)
 
         if patience_left <= 0:
@@ -536,7 +485,6 @@ def train(
         best_pr_auc_val=float(best_pr_auc),
         epochs_completed=epoch,
         history=history,
-        best_f1_val_ema=float(best_f1_ema) if ema is not None else float("nan"),
     )
 
 
