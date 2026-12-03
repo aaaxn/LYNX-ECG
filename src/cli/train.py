@@ -37,7 +37,6 @@ from training.evaluate import evaluate_test, require_final_metrics
 from training.hdf5_meta import assert_model_meta_compatible, read_hdf5_meta
 from training.inference import resolve_device
 from training.loaders import build_loaders
-from training.loss_builder import build_train_criterion
 from training.run_summary import (
     RepresentationProvenance,
     build_run_summary,
@@ -325,13 +324,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_preset_snapshot(preset, run_dir / "preset.json")
         print(format_run_summary(summary), flush=True)
 
-    train_criterion = build_train_criterion(
-        loss_cfg=preset.loss,
-        train_pos_counts=meta.exam_labels[train_idx].sum(axis=0).astype(np.int64),
-        train_total=int(train_idx.size),
-        device=device,
-    )
-
     result = train(
         model=model,
         train_loader=train_loader,
@@ -341,7 +333,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset_fingerprint=meta.fingerprint,
         device=device,
         ckpt_dir=run_dir,
-        train_criterion=train_criterion,
         symmetrize_edges=preset.symmetrize_edges,
         subgraph_representation=preset.subgraph_representation,
         split_record=splits.record,

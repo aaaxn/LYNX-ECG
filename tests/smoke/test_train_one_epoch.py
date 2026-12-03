@@ -5,7 +5,6 @@ from pathlib import Path
 import h5py
 import pytest
 import torch
-import torch.nn as nn
 
 from config.train_models import OptimConfig, SubgraphRepresentationConfig
 from models.hier_model import HierGNNModel
@@ -89,7 +88,6 @@ def test_train_one_epoch_smoke(small_h5_path, tmp_path):
         dataset_fingerprint=read_hdf5_meta(small_h5_path).fingerprint,
         device=device,
         ckpt_dir=ckpt_dir,
-        train_criterion=nn.BCEWithLogitsLoss(),
         subgraph_representation=SubgraphRepresentationConfig(),
         split_record=OTHER_FILE_SPLIT_RECORD,
     )

@@ -46,9 +46,5 @@
   "ddp": {
     "launcher": "single",
     "gpus": 1
-  },
-  "loss": {
-    "type": "bce",
-    "pos_weight": "none"
   }
 }

@@ -309,7 +309,6 @@ def train(
     dataset_fingerprint: DatasetFingerprint,
     device: torch.device,
     ckpt_dir: Path,
-    train_criterion: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     subgraph_representation: SubgraphRepresentationConfig,
     split_record: SplitRecord,
     symmetrize_edges: bool = False,
@@ -318,14 +317,8 @@ def train(
 
     Returns the run history (per-eval metric dicts) and best val metrics.
     Both checkpoints (``best_f1_val.pt``, ``best_pr_auc_val.pt``) are written
-    by rank 0 only when their respective metric improves.
-
-    ``train_criterion`` is the loss callable applied during training (it
-    receives raw logits and float targets and must return a scalar). The
-    CLI builds the right criterion from ``preset.loss`` (BCE with optional
-    per-class ``pos_weight``, or focal loss with ``gamma`` + optional
-    ``alpha``); the val/peek loss in :func:`_evaluate` is always the
-    unweighted BCE so ``val/loss`` stays comparable across runs.
+    by rank 0 only when their respective metric improves. The training loss
+    is the unweighted mean ``BCEWithLogitsLoss``.
     """
     torch.manual_seed(optim.seed)
     np.random.seed(optim.seed)
@@ -336,7 +329,7 @@ def train(
     scheduler = ReduceLROnPlateau(
         optimizer, mode="max", factor=optim.scheduler_factor, patience=optim.scheduler_patience
     )
-    loss_fn = train_criterion
+    loss_fn = nn.BCEWithLogitsLoss()
 
     history: list[dict[str, float]] = []
     best_f1 = -1.0

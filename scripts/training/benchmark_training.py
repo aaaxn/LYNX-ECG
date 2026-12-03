@@ -41,7 +41,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -50,7 +49,6 @@ from config.train_models import TrainPreset, load_train_preset
 from training.hdf5_meta import read_hdf5_meta
 from training.inference import batch_to_forward_kwargs, bf16_autocast, forward_batch
 from training.loaders import build_datasets, build_loaders_from_datasets
-from training.loss_builder import build_train_criterion
 from training.splits import resolve_splits
 from training.train import build_optimizer, configure_matmul_precision, run_training_step
 
@@ -286,12 +284,7 @@ def bench_step(
     if use_compile:
         model = torch.compile(model, dynamic=True)
     optimizer = _build_optimizer(model, preset, device)
-    loss_fn = build_train_criterion(
-        loss_cfg=preset.loss,
-        train_pos_counts=meta.exam_labels[factory.train_idx].sum(axis=0).astype(np.int64),
-        train_total=int(factory.train_idx.size),
-        device=device,
-    )
+    loss_fn = nn.BCEWithLogitsLoss()
     model.train()
 
     cycle = itertools.cycle(pool)
@@ -329,12 +322,7 @@ def bench_e2e(
     if use_compile:
         model = torch.compile(model, dynamic=True)
     optimizer = _build_optimizer(model, preset, device)
-    loss_fn = build_train_criterion(
-        loss_cfg=preset.loss,
-        train_pos_counts=meta.exam_labels[factory.train_idx].sum(axis=0).astype(np.int64),
-        train_total=int(factory.train_idx.size),
-        device=device,
-    )
+    loss_fn = nn.BCEWithLogitsLoss()
     model.train()
 
     loader = factory.train_loader(batch_size, epoch=2)

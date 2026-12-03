@@ -230,93 +230,6 @@ class DDPConfig(BaseModel):
     gpus: int = Field(default=1, gt=0)
 
 
-class LossConfig(BaseModel):
-    """Per-run loss specification.
-
-    Two ``type`` modes (mutually exclusive, one reweighting recipe at a
-    time, never both):
-
-    * ``type="bce"`` (default). ``nn.BCEWithLogitsLoss`` with optional
-      per-class ``pos_weight``. ``pos_weight`` may be ``"none"``,
-      ``"inv_freq"``, ``"sqrt_inv_freq"``, or an explicit ``list[float]``.
-      ``gamma`` and ``alpha`` are forbidden.
-
-    * ``type="focal"``. Binary multi-label focal loss (Lin et al., 2017)
-      with focusing parameter ``gamma >= 0`` and optional ``alpha``
-      (scalar in ``[0, 1]`` or per-class ``list[float]``). ``pos_weight``
-      is forbidden.
-
-    All runtime tensors are materialized in the training CLI from TRAIN
-    counts only, never from val/test prevalence.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    type: Literal["bce", "focal"] = "bce"
-    pos_weight: Literal["none", "inv_freq", "sqrt_inv_freq"] | list[float] = "none"
-    gamma: float | None = None
-    alpha: float | list[float] | None = None
-
-    @model_validator(mode="after")
-    def _validate(self) -> LossConfig:
-        if self.type == "bce":
-            if self.gamma is not None:
-                raise ValueError("type='bce' does not accept gamma (focal-loss only)")
-            if self.alpha is not None:
-                raise ValueError("type='bce' does not accept alpha (focal-loss only)")
-            self._validate_pos_weight_list()
-            return self
-        if self.pos_weight != "none":
-            raise ValueError("type='focal' does not accept pos_weight (mutually exclusive)")
-        if self.gamma is None:
-            raise ValueError("type='focal' requires gamma >= 0")
-        if not math.isfinite(self.gamma) or self.gamma < 0:
-            raise ValueError(f"gamma must be >= 0 and finite, got {self.gamma}")
-        self._validate_alpha()
-        return self
-
-    def _validate_pos_weight_list(self) -> None:
-        if not isinstance(self.pos_weight, list):
-            return
-        if not self.pos_weight:
-            raise ValueError("pos_weight list must be non-empty")
-        for v in self.pos_weight:
-            if not isinstance(v, (int, float)) or isinstance(v, bool):
-                raise ValueError(
-                    f"pos_weight list entries must be ints/floats, got {self.pos_weight}"
-                )
-            if not math.isfinite(float(v)):
-                raise ValueError(
-                    f"pos_weight list entries must be finite (no NaN / inf), got {self.pos_weight}"
-                )
-            if float(v) <= 0:
-                raise ValueError(
-                    f"pos_weight list entries must be strictly positive, got {self.pos_weight}"
-                )
-
-    def _validate_alpha(self) -> None:
-        if self.alpha is None:
-            return
-        if isinstance(self.alpha, list):
-            if not self.alpha:
-                raise ValueError("alpha list must be non-empty")
-            for v in self.alpha:
-                if not isinstance(v, (int, float)) or isinstance(v, bool):
-                    raise ValueError(f"alpha list entries must be ints/floats, got {self.alpha}")
-                if not math.isfinite(float(v)):
-                    raise ValueError(
-                        f"alpha list entries must be finite (no NaN / inf), got {self.alpha}"
-                    )
-                if not 0.0 <= float(v) <= 1.0:
-                    raise ValueError(f"alpha list entries must be in [0, 1], got {self.alpha}")
-            return
-        a = float(self.alpha)
-        if not math.isfinite(a):
-            raise ValueError(f"scalar alpha must be finite, got {self.alpha}")
-        if not 0.0 <= a <= 1.0:
-            raise ValueError(f"scalar alpha must be in [0, 1], got {a}")
-
-
 class SubgraphRepresentationConfig(BaseModel):
     """Load-time beat-graph topology and edge-feature policy.
 
@@ -394,7 +307,6 @@ class TrainPreset(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     optim: OptimConfig = Field(default_factory=OptimConfig)
     ddp: DDPConfig = Field(default_factory=DDPConfig)
-    loss: LossConfig = Field(default_factory=LossConfig)
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
 
     @model_validator(mode="after")

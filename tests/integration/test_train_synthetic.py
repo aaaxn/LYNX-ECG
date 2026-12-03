@@ -161,7 +161,6 @@ def _run_training(
         dataset_fingerprint=meta.fingerprint,
         device=torch.device("cpu"),
         ckpt_dir=ckpt_dir,
-        train_criterion=torch.nn.BCEWithLogitsLoss(),
         subgraph_representation=representation,
         split_record=OTHER_FILE_SPLIT_RECORD,
     )
@@ -202,7 +201,6 @@ def test_train_two_epochs_synthetic(tmp_path):
         dataset_fingerprint=meta.fingerprint,
         device=torch.device("cpu"),
         ckpt_dir=ckpt_dir,
-        train_criterion=torch.nn.BCEWithLogitsLoss(),
         subgraph_representation=representation,
         split_record=OTHER_FILE_SPLIT_RECORD,
     )

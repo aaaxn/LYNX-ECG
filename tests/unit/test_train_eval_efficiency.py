@@ -76,7 +76,6 @@ def test_train_survives_empty_train_loader(tmp_path, monkeypatch):
         dataset_fingerprint=_FP_AB,
         device=torch.device("cpu"),
         ckpt_dir=tmp_path,
-        train_criterion=torch.nn.BCEWithLogitsLoss(),
         subgraph_representation=SubgraphRepresentationConfig(),
         split_record=OTHER_FILE_SPLIT_RECORD,
     )

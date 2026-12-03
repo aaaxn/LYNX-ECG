@@ -26,10 +26,6 @@
     "head_hidden_multiplier": 0.5,
     "head_dropout": 0.118
   },
-  "loss": {
-    "type": "bce",
-    "pos_weight": "none"
-  },
   "optim": {
     "epochs": 2,
     "batch_size": 16,
