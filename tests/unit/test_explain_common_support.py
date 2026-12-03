@@ -1,5 +1,3 @@
-"""Common-support region definitions shared by all four methods."""
-
 from __future__ import annotations
 
 import pytest
@@ -12,7 +10,7 @@ from explain.common_support import (
     prominence_intervals_for_exam,
     prominence_support_intervals_for_exam,
 )
-from explain.delineation import DelineationFailureReason, DelineationMethod
+from explain.delineation import DelineationFailureReason
 from explain.delineation_qc import DelineationRecord, FiducialSamples
 from explain.region_intervention import ECGRegion, graph_local_region_masks
 
@@ -22,8 +20,6 @@ pytestmark = pytest.mark.unit
 def _record(
     graph_idx: int,
     *,
-    method: DelineationMethod,
-    candidate: str,
     complete: bool,
 ) -> DelineationRecord:
     if complete:
@@ -60,9 +56,6 @@ def _record(
         boundary_type=0,
         r_peak_sample=150,
         polarity=1,
-        method=method,
-        candidate=candidate,
-        signal_orientation="original",
         polarity_corrected=False,
         complete=complete,
         available_regions=available_regions,
@@ -75,18 +68,14 @@ def _record(
     )
 
 
-def test_prominence_support_uses_every_complete_prominence_unit_without_dwt() -> None:
+def test_prominence_support_uses_every_complete_prominence_unit() -> None:
     records = [
         _record(
             10,
-            method=DelineationMethod.PROMINENCE,
-            candidate="selected",
             complete=True,
         ),
         _record(
             11,
-            method=DelineationMethod.PROMINENCE,
-            candidate="selected",
             complete=False,
         ),
     ]
@@ -97,7 +86,6 @@ def test_prominence_support_uses_every_complete_prominence_unit_without_dwt() ->
         beat_r_peak_t=torch.tensor([0.05, 0.05]),
         class_name="RBBB",
         sampling_rate=1000,
-        selected_prominence_candidate="selected",
     )
 
     assert result.common_mask.tolist() == [True, False]
@@ -123,14 +111,10 @@ def test_prominence_availability_rules_bracket_a_t_missing_beat():
     records = [
         _record(
             10,
-            method=DelineationMethod.PROMINENCE,
-            candidate="selected",
             complete=True,
         ),
         _record(
             11,
-            method=DelineationMethod.PROMINENCE,
-            candidate="selected",
             complete=False,
         ),
     ]
@@ -140,7 +124,6 @@ def test_prominence_availability_rules_bracket_a_t_missing_beat():
         graph_indices=(10, 11),
         beat_r_peak_t=torch.tensor([0.05, 0.05]),
         sampling_rate=1000,
-        selected_prominence_candidate="selected",
         availability_rule=AvailabilityRule.BEAT_COMPLETE,
     )
     per_region = prominence_intervals_for_exam(
@@ -148,7 +131,6 @@ def test_prominence_availability_rules_bracket_a_t_missing_beat():
         graph_indices=(10, 11),
         beat_r_peak_t=torch.tensor([0.05, 0.05]),
         sampling_rate=1000,
-        selected_prominence_candidate="selected",
         availability_rule=AvailabilityRule.PER_REGION,
     )
 

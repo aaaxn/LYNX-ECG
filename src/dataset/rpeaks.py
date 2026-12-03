@@ -11,8 +11,8 @@ The detected indices reference the same sample positions in either polarity
 because ``-y[k]`` and ``y[k]`` share index ``k``. The graph itself is always
 built from the original ``y``; only the detection pre-step uses ``-y``.
 
-``graph_rpeak_polarity`` is ``+1`` when detection used ``y`` and ``-1`` when
-it used ``-y``.
+Contract: ``graph_rpeak_polarity`` is ``+1`` when detection used
+``y`` and ``-1`` when it used ``-y``.
 
 Implementation note: ``nk.ecg_findpeaks`` is used instead of the higher-level
 ``nk.ecg_peaks`` because ``ecg_peaks`` (with ``correct_artifacts=False``,
@@ -40,6 +40,7 @@ class RPeakResult:
 
     peaks: np.ndarray
     polarity: int
+    method: str
     info: dict[str, Any] = field(default_factory=dict)
 
 
@@ -54,10 +55,10 @@ class RPeakFailure:
 def _try_polarity(
     signal: np.ndarray,
     sampling_rate: int,
+    method: str,
     min_count: int,
     hr_range_bpm: tuple[float, float],
 ) -> tuple[np.ndarray | None, str | None, dict[str, Any]]:
-    """Run NeuroKit on ``signal`` and validate. Returns (peaks_or_None, reason_or_None, info)."""
     info: dict[str, Any] = {
         "num_peaks_raw": 0,
         "hr_median_bpm": None,
@@ -68,9 +69,11 @@ def _try_polarity(
             warnings.simplefilter("ignore")
             import neurokit2 as nk
 
-            nk_info = nk.ecg_findpeaks(signal, sampling_rate=int(sampling_rate), method="neurokit")
+            nk_info = nk.ecg_findpeaks(
+                signal, sampling_rate=int(sampling_rate), method=method.lower()
+            )
         peaks = np.asarray(nk_info.get("ECG_R_Peaks", []), dtype=np.int64).reshape(-1)
-    except Exception as e:  # pragma: no cover
+    except Exception as e:
         return None, "rpeak_detection_exception", {**info, "exception": repr(e)}
 
     info["num_peaks_raw"] = int(peaks.size)
@@ -108,6 +111,7 @@ def detect_rpeaks(
     signal: np.ndarray,
     sampling_rate: int,
     *,
+    method: str = "neurokit",
     polarity_mode: RPeakPolarityMode = "auto",
     min_count: int = 3,
     hr_range_bpm: tuple[float, float] = (30.0, 240.0),
@@ -127,27 +131,33 @@ def detect_rpeaks(
         )
 
     if polarity_mode == "positive":
-        peaks, reason, info = _try_polarity(sig, sampling_rate, min_count, hr_range_bpm)
+        peaks, reason, info = _try_polarity(sig, sampling_rate, method, min_count, hr_range_bpm)
         if reason is not None:
             return RPeakFailure(reason=reason, details={"polarity": "positive", **info})
         return RPeakResult(
             peaks=peaks,
             polarity=1,
+            method=method,
             info={"polarity": "positive", **info},
         )
 
     if polarity_mode == "negative":
-        peaks, reason, info = _try_polarity(-sig, sampling_rate, min_count, hr_range_bpm)
+        peaks, reason, info = _try_polarity(-sig, sampling_rate, method, min_count, hr_range_bpm)
         if reason is not None:
             return RPeakFailure(reason=reason, details={"polarity": "negative", **info})
         return RPeakResult(
             peaks=peaks,
             polarity=-1,
+            method=method,
             info={"polarity": "negative", **info},
         )
 
-    pos_peaks, pos_reason, pos_info = _try_polarity(sig, sampling_rate, min_count, hr_range_bpm)
-    neg_peaks, neg_reason, neg_info = _try_polarity(-sig, sampling_rate, min_count, hr_range_bpm)
+    pos_peaks, pos_reason, pos_info = _try_polarity(
+        sig, sampling_rate, method, min_count, hr_range_bpm
+    )
+    neg_peaks, neg_reason, neg_info = _try_polarity(
+        -sig, sampling_rate, method, min_count, hr_range_bpm
+    )
     pos_valid = pos_reason is None
     neg_valid = neg_reason is None
 
@@ -166,12 +176,14 @@ def detect_rpeaks(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
+            method=method,
             info={"polarity": "positive", "negative_failure": neg_reason, **pos_info},
         )
     if neg_valid and not pos_valid:
         return RPeakResult(
             peaks=neg_peaks,
             polarity=-1,
+            method=method,
             info={"polarity": "negative", "positive_failure": pos_reason, **neg_info},
         )
 
@@ -181,6 +193,7 @@ def detect_rpeaks(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
+            method=method,
             info={
                 "polarity": "positive",
                 "selected_score": list(pos_score),
@@ -191,6 +204,7 @@ def detect_rpeaks(
     return RPeakResult(
         peaks=neg_peaks,
         polarity=-1,
+        method=method,
         info={
             "polarity": "negative",
             "selected_score": list(neg_score),

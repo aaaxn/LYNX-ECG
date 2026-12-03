@@ -1,5 +1,3 @@
-"""Contracts for strict paired-prediction cohorts and paper metric bootstraps."""
-
 from __future__ import annotations
 
 import json
@@ -63,6 +61,7 @@ def _write_cohort(
         models=models,
         seeds=seeds,
         y_prob=y_prob,
+        thresholds=np.full((len(models), len(seeds), len(labels)), 0.4),
         sources=_sources(models, seeds),
     )
 
@@ -78,6 +77,7 @@ def test_paired_prediction_cohort_round_trip_preserves_identity(tmp_path: Path) 
     np.testing.assert_array_equal(loaded.ids, ["e1", "e2", "e3", "e4"])
     np.testing.assert_array_equal(loaded.y_true, written.y_true)
     np.testing.assert_allclose(loaded.y_prob, written.y_prob)
+    np.testing.assert_allclose(loaded.thresholds, np.full((1, 2, 2), 0.4))
     assert [(source["model"], source["seed"]) for source in loaded.sources] == [
         ("Baseline", 7),
         ("Baseline", 11),
@@ -95,6 +95,7 @@ def test_paired_prediction_cohort_rejects_incomplete_source_matrix(tmp_path: Pat
             models=("M",),
             seeds=(1, 2),
             y_prob=np.array([[[[0.8]], [[0.7]]]]),
+            thresholds=np.full((1, 2, 1), 0.5),
             sources=_sources(("M",), (1,)),
         )
 
@@ -128,6 +129,7 @@ def test_combining_cohorts_requires_exact_exam_order_and_disjoint_models(
 
     assert combined.models == ("Baseline", "Ours")
     assert combined.y_prob.shape == (2, 2, 4, 2)
+    assert combined.thresholds.shape == (2, 2, 2)
 
     reordered = _write_cohort(
         tmp_path / "reordered.npz",
@@ -146,8 +148,9 @@ def test_probability_metrics_match_full_metric_contract() -> None:
     probabilities = rng.uniform(0.01, 0.99, size=labels.shape)
     logits = np.log(probabilities / (1.0 - probabilities))
 
-    expected = compute_metrics(labels, logits, class_names=("A", "B", "C"), threshold=0.5)
-    observed = paper_metric_values(labels, probabilities)
+    thresholds = np.array([0.3, 0.5, 0.7])
+    expected = compute_metrics(labels, logits, class_names=("A", "B", "C"), threshold=thresholds)
+    observed = paper_metric_values(labels, probabilities, thresholds)
 
     for key in PRIMARY_METRIC_KEYS:
         assert observed[key] == pytest.approx(expected[key], abs=1e-12)
@@ -163,17 +166,33 @@ def test_paired_bootstrap_reports_seed_mean_difference() -> None:
     )
     baseline = np.full((2, 4, 1), 0.5)
     scores = {"Ours": ours, "Baseline": baseline}
+    thresholds = {"Ours": np.full((2, 1), 0.5), "Baseline": np.full((2, 1), 0.4)}
 
-    summary = summarize_model_metrics(labels, scores, seeds=(7, 11))
+    summary = summarize_model_metrics(labels, scores, thresholds, seeds=(7, 11))
     intervals = paired_model_bootstrap(
         labels,
         scores,
+        thresholds,
         reference_model="Ours",
         n_boot=50,
         alpha=0.05,
         seed=3,
     )
 
-    expected_delta = summary["Ours"]["mean"]["f1/macro"] - summary["Baseline"]["mean"]["f1/macro"]
-    assert intervals["Baseline"]["f1/macro"].point == pytest.approx(expected_delta)
+    # Ours separates the classes at 0.5 on both seeds (F1 = 1). Baseline scores 0.5
+    # everywhere, so its 0.4 threshold calls every exam positive: precision 1/2,
+    # recall 1, F1 = 2/3. The paired point estimate is the seed-mean difference.
+    assert summary["Ours"]["mean"]["f1/macro"] == pytest.approx(1.0)
+    assert summary["Baseline"]["mean"]["f1/macro"] == pytest.approx(2 / 3)
+    assert intervals["Baseline"]["f1/macro"].point == pytest.approx(1 / 3)
     assert 0 < intervals["Baseline"]["f1/macro"].n_effective <= 50
+
+
+def test_threshold_metrics_use_each_seed_val_thresholds() -> None:
+    labels = np.array([[0], [0], [1], [1]], dtype=np.uint8)
+    probabilities = np.array([[0.1], [0.35], [0.4], [0.9]])
+    at_half = paper_metric_values(labels, probabilities, np.array([0.5]))
+    at_tuned = paper_metric_values(labels, probabilities, np.array([0.4]))
+    assert at_half["f1/macro"] == pytest.approx(2 / 3)
+    assert at_tuned["f1/macro"] == pytest.approx(1.0)
+    assert at_half["auroc/macro"] == at_tuned["auroc/macro"]

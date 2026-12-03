@@ -1,5 +1,3 @@
-"""Integration-test fixtures: re-export synthetic ECG generators."""
-
 from __future__ import annotations
 
 from tests.fixtures.synthetic_ecg import (  # noqa: F401

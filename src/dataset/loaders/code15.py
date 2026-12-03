@@ -1,11 +1,13 @@
-"""CODE-test loader.
+"""CODE-15 / CODE-test loader.
 
-Reads the CODE-15 packed HDF5 schema that ``scripts/dataset/pack_codetest.py``
-writes for CODE-test:
+Both share the upstream packed HDF5 schema:
 
-- ``tracings``   ``[N, T, L]`` float32 (sample-major; transposed to ``[L, T]``).
+- ``tracings``   ``[N, T, L]`` float32 (sample-major; transposed to ``[L, T]``),
+  leads in the order DI, DII, DIII, AVR, AVL, AVF, V1..V6. The CODE-Test
+  release stores AVL, AVF, AVR; ``scripts/dataset/pack_codetest.py`` reorders
+  them. The build checks the order with :mod:`dataset.limb_leads`.
 - ``exam_id``    ``[N]`` int, converted to string by the loader.
-- ``patient_id`` ``[N]`` int, optional (``codetest`` lacks this key).
+- ``patient_id`` ``[N]`` int (CODE-15 only; ``codetest`` lacks this key).
 - ``labels``     ``[N, 6]`` uint8 multi-hot.
 - ``label_names`` attr. The **physical** column order of ``labels``. The raw
   CODE files pack the classes as ``[1dAVb, RBBB, LBBB, SB, ST, AF]`` (ST before
@@ -14,7 +16,10 @@ writes for CODE-test:
   position is never trusted. Doing so silently swaps
   AF and ST. The attr is required; a file without it is rejected.
 
-Label taxonomy: ``codetest_6class`` (the six CODE classes, cardiologist-annotated).
+Label taxonomies:
+
+- CODE-15: ``code15_6class``
+- CODE-test: ``codetest_6class`` (same six classes, cardiologist-annotated)
 """
 
 from __future__ import annotations
@@ -31,21 +36,28 @@ from dataset.labels import (
 )
 from dataset.loaders import CODE_6CLASS_LABEL_NAMES, ExamSample
 
-CODETEST_LABEL_TAXONOMY = "codetest_6class"
+CODE15_LABEL_TAXONOMIES = {
+    "code15": "code15_6class",
+    "codetest": "codetest_6class",
+}
 
 
 class Code15Loader:
-    """Iterable loader over CODE-test exams in a CODE-15 packed HDF5 file."""
+    """Iterable loader over CODE-15 / CODE-test exams in a packed HDF5 file."""
 
     def __init__(
         self,
         hdf5_path: Path,
+        dataset_source: str,
         sampling_rate: int,
         limit_exams: int | None = None,
     ) -> None:
         self.hdf5_path = Path(hdf5_path)
+        self.dataset_source = dataset_source
         self.sampling_rate = int(sampling_rate)
         self.limit_exams = limit_exams
+        if dataset_source not in CODE15_LABEL_TAXONOMIES:
+            raise ValueError(f"Unsupported dataset_source for Code15Loader: {dataset_source!r}")
 
     def __len__(self) -> int:
         import h5py
@@ -102,7 +114,7 @@ class Code15Loader:
             raise FileNotFoundError(f"HDF5 source not found: {self.hdf5_path}")
 
         label_names = CODE_6CLASS_LABEL_NAMES
-        taxonomy = CODETEST_LABEL_TAXONOMY
+        taxonomy = CODE15_LABEL_TAXONOMIES[self.dataset_source]
 
         with h5py.File(self.hdf5_path, "r") as f:
             signal_key = "tracings" if "tracings" in f else "signal"
@@ -117,7 +129,7 @@ class Code15Loader:
             if "labels" not in f:
                 raise ValueError(
                     f"HDF5 source {self.hdf5_path} has no 'labels' dataset; "
-                    "CODE-test sources require [N, 6] multi-hot labels."
+                    "CODE-15/CODE-test sources require [N, 6] multi-hot labels."
                 )
 
             raw_names, perm = self._canonical_permutation(f, label_names)

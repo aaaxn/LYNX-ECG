@@ -47,8 +47,6 @@ class ExamSample:
 
 
 class ExamLoader(Protocol):
-    """A loader is any iterable of ``ExamSample`` with optional length."""
-
     def __iter__(self) -> Iterator[ExamSample]: ...
 
     def __len__(self) -> int: ...
@@ -65,7 +63,8 @@ def prepare_exam_sample(
     """Apply the config-driven source transforms to one exam.
 
     Order is fixed: the optional zero-phase band-pass runs first, at the
-    sample's **native** rate. Then the optional anti-aliased
+    sample's **native** rate, exactly as the offline step that produced the
+    filtered HDF5 packs ran on the raw source. Then the optional anti-aliased
     resample re-stamps ``sampling_rate``, and finally the optional per-exam
     amplitude normalization rescales the (already filtered, resampled) signal
     into a gain-invariant canonical scale. Labels, ids, and taxonomy pass
@@ -117,6 +116,7 @@ def get_loader(
     source_variant: str,
     *,
     limit_exams: int | None = None,
+    ptbxl_label_mapping: str = "superclass5",
 ) -> Iterable[ExamSample]:
     """Resolve and instantiate the loader for the given source/variant.
 
@@ -124,32 +124,41 @@ def get_loader(
     band-pass / resample transforms are applied per sample by
     :func:`prepare_exam_sample` (the build runs it inside the parallel
     workers).
+
+    ``ptbxl_label_mapping`` selects the PTB-XL label space; it is
+    ignored by the CODE loaders, which carry the 6-class labels natively.
     """
     sv = get_source_variant(dataset_source, source_variant)
     path = resolve_source_path(dataset_source, source_variant)
 
+    if sv.dataset_source == "code100":
+        from dataset.loaders.code100 import Code100Loader
+
+        return Code100Loader(
+            root_dir=path,
+            sampling_rate=sv.sampling_rate,
+            limit_exams=limit_exams,
+        )
+
+    rate = sv.sampling_rate
+    if rate is None:
+        raise ValueError(f"{sv.dataset_source}/{sv.source_variant}: only code100 can be mixed-rate")
     if sv.dataset_source == "ptbxl":
         from dataset.loaders.ptbxl import PTBXLLoader
 
         loader: Iterable[ExamSample] = PTBXLLoader(
             release_dir=path.parent,
-            sampling_rate=sv.sampling_rate,
+            sampling_rate=rate,
             limit_exams=limit_exams,
+            label_mapping=ptbxl_label_mapping,
         )
-    elif sv.dataset_source == "codetest":
+    elif sv.dataset_source in ("code15", "codetest"):
         from dataset.loaders.code15 import Code15Loader
 
         loader = Code15Loader(
             hdf5_path=path,
-            sampling_rate=sv.sampling_rate,
-            limit_exams=limit_exams,
-        )
-    elif sv.dataset_source == "code100":
-        from dataset.loaders.code100 import Code100Loader
-
-        loader = Code100Loader(
-            root_dir=path,
-            sampling_rate=sv.sampling_rate,
+            dataset_source=sv.dataset_source,
+            sampling_rate=rate,
             limit_exams=limit_exams,
         )
     else:

@@ -1,62 +1,33 @@
-"""Integration tests for beat segmentation on synthetic ECG."""
-
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
 from dataset.beats import BoundaryType, segment_beats
-from dataset.qc import validate_beat_anchor, validate_beat_signal
-from dataset.rpeaks import RPeakResult, detect_rpeaks
+from dataset.qc import validate_beat_signal
+from dataset.rpeaks import detect_rpeaks
 
 pytestmark = pytest.mark.integration
 
 
-def test_segment_basic_boundaries(synthetic_ecg_clean):
-    res = detect_rpeaks(synthetic_ecg_clean, sampling_rate=400)
-    assert isinstance(res, RPeakResult)
-    spans = segment_beats(synthetic_ecg_clean.size, res.peaks)
-    assert len(spans) == res.peaks.size
+def test_segment_basic_boundaries():
+    """Midpoint rule partitions the signal into contiguous, R-peak-anchored spans."""
+    spans = segment_beats(signal_length=4000, peaks=np.array([500, 1500, 2500, 3500]))
 
-    assert spans[0].boundary_type == BoundaryType.FIRST
-    assert spans[-1].boundary_type == BoundaryType.LAST
-    for s in spans[1:-1]:
-        assert s.boundary_type == BoundaryType.MIDDLE
-
-
-def test_segment_first_beat_starts_at_zero(synthetic_ecg_clean):
-    res = detect_rpeaks(synthetic_ecg_clean, sampling_rate=400)
-    spans = segment_beats(synthetic_ecg_clean.size, res.peaks)
-    assert spans[0].start_sample == 0
-
-
-def test_segment_last_beat_ends_at_signal_end(synthetic_ecg_clean):
-    res = detect_rpeaks(synthetic_ecg_clean, sampling_rate=400)
-    spans = segment_beats(synthetic_ecg_clean.size, res.peaks)
-    assert spans[-1].end_sample == synthetic_ecg_clean.size - 1
-
-
-def test_segment_no_overlap_no_gap(synthetic_ecg_clean):
-    """Adjacent beats must touch exactly: end_k + 1 == start_{k+1}."""
-    res = detect_rpeaks(synthetic_ecg_clean, sampling_rate=400)
-    spans = segment_beats(synthetic_ecg_clean.size, res.peaks)
-    for k in range(len(spans) - 1):
-        assert spans[k].end_sample + 1 == spans[k + 1].start_sample
-
-
-def test_segment_anchors_inside_spans(synthetic_ecg_clean):
-    res = detect_rpeaks(synthetic_ecg_clean, sampling_rate=400)
-    spans = segment_beats(synthetic_ecg_clean.size, res.peaks)
-    for s in spans:
-        assert validate_beat_anchor(s.start_sample, s.r_peak_sample, s.end_sample) is None
-
-
-def test_segment_local_idx_consistent(synthetic_ecg_clean):
-    res = detect_rpeaks(synthetic_ecg_clean, sampling_rate=400)
-    spans = segment_beats(synthetic_ecg_clean.size, res.peaks)
-    for s in spans:
-        assert s.r_peak_local_idx == s.r_peak_sample - s.start_sample
-        assert 0 <= s.r_peak_local_idx < s.num_samples
+    assert [s.boundary_type for s in spans] == [
+        BoundaryType.FIRST,
+        BoundaryType.MIDDLE,
+        BoundaryType.MIDDLE,
+        BoundaryType.LAST,
+    ]
+    assert [(s.start_sample, s.end_sample) for s in spans] == [
+        (0, 999),
+        (1000, 1999),
+        (2000, 2999),
+        (3000, 3999),
+    ]
+    assert [s.r_peak_sample for s in spans] == [500, 1500, 2500, 3500]
+    assert [s.r_peak_local_idx for s in spans] == [500, 500, 500, 500]
 
 
 def test_segment_zero_peaks_returns_empty():
@@ -102,20 +73,3 @@ def test_segment_beat_qc_passes_for_clean_signal(synthetic_ecg_clean):
             min_samples=3,
         )
         assert reason is None, f"middle beat failed QC: {reason}"
-
-
-def test_segment_beat_qc_flat_segment_flagged():
-    """A flat slice through validate_beat_signal must be flagged."""
-    flat = np.full(200, 0.5, dtype=np.float32)
-    reason = validate_beat_signal(flat, 0.5, (0.25, 2.0), 1e-4, 3)
-    assert reason == "beat_flat_amplitude"
-
-
-def test_segment_inverted_signal_indices_valid(synthetic_ecg_inverted):
-    """Indices stay valid for the original signal regardless of which polarity won."""
-    res = detect_rpeaks(synthetic_ecg_inverted, sampling_rate=400)
-    assert res.polarity in (1, -1)
-    spans = segment_beats(synthetic_ecg_inverted.size, res.peaks)
-    for s in spans:
-        assert 0 <= s.r_peak_sample < synthetic_ecg_inverted.size
-        assert s.start_sample <= s.r_peak_sample <= s.end_sample

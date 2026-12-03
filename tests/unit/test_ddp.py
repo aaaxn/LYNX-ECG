@@ -1,8 +1,4 @@
-"""Process-free unit tests for DDP helper fallbacks and wrappers."""
-
 from __future__ import annotations
-
-import contextlib
 
 import pytest
 import torch
@@ -47,12 +43,34 @@ def test_wrap_model_noops_when_not_distributed(monkeypatch):
     assert ddp.wrap_model(model) is model
 
 
-def test_find_ddp_module_returns_none_for_plain_module():
-    assert ddp.find_ddp_module(torch.nn.Linear(2, 2)) is None
+def _capture_ddp_kwargs(monkeypatch) -> dict:
+    captured: dict = {}
+
+    def fake_ddp(model, **kwargs):
+        captured.update(kwargs)
+        return model
+
+    monkeypatch.setattr(ddp, "is_distributed", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.nn.parallel, "DistributedDataParallel", fake_ddp)
+    return captured
 
 
-def test_no_sync_context_is_nullcontext_without_ddp():
-    model = torch.nn.Linear(2, 2)
-    for sync in (True, False):
-        ctx = ddp.no_sync_context(model, sync=sync)
-        assert isinstance(ctx, contextlib.nullcontext)
+@pytest.mark.parametrize(
+    ("kwargs", "find_unused", "static_graph"),
+    [
+        pytest.param({}, False, True, id="default-static"),
+        pytest.param({"find_unused_parameters": True}, True, False, id="find-unused-not-static"),
+        pytest.param({"static_graph": False}, False, False, id="compile-forces-dynamic"),
+    ],
+)
+def test_wrap_model_reducer_flags(monkeypatch, kwargs, find_unused, static_graph):
+    """find_unused=False implies a static graph unless the caller (torch.compile)
+    forces it off; a per-batch-varying graph must never be static."""
+    captured = _capture_ddp_kwargs(monkeypatch)
+
+    ddp.wrap_model(torch.nn.Linear(2, 2), **kwargs)
+
+    assert captured["find_unused_parameters"] is find_unused
+    assert captured["static_graph"] is static_graph
+    assert captured["gradient_as_bucket_view"] is True

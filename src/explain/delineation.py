@@ -1,10 +1,9 @@
-"""NeuroKit adapters for model-output-blind PR-QRS-T delineation.
+"""NeuroKit prominence adapter for model-output-blind PR-QRS-T delineation.
 
 The graph's stored R anchors are the only heartbeat anchors accepted here.
-Neither adapter detects or replaces R peaks. DWT receives the preprocessed lead
-in its original orientation; prominence receives a temporary inverted copy only
-when the graph records negative QRS polarity. All returned fiducials remain on
-the original sample grid.
+The adapter does not detect or replace R peaks. It receives a temporary
+inverted copy of the preprocessed lead only when the graph records negative QRS
+polarity. All returned fiducials remain on the original sample grid.
 
 A complete morphology triplet is an algorithmically available, ordered set of
 P onset, QRS onset/offset, and T onset/offset. Completeness is not clinical
@@ -22,19 +21,10 @@ from typing import Any
 
 import numpy as np
 
-from explain.ecg_taxonomy import DurationName, ECGRegion, Polarity
-
-
-class DelineationMethod(StrEnum):
-    """Supported NeuroKit delineation methods."""
-
-    DWT = "dwt"
-    PROMINENCE = "prominence"
+from explain.ecg_taxonomy import ECGRegion, Polarity
 
 
 class DelineationFailureReason(StrEnum):
-    """Stable reason codes for an incomplete morphology triplet."""
-
     DELINEATOR_ERROR = "delineator_error"
 
     MISSING_P_ONSET_OUTPUT = "missing_p_onset_output"
@@ -73,28 +63,6 @@ class DelineationFailureReason(StrEnum):
     QRS_OFFSET_NOT_BEFORE_T_ONSET = "qrs_offset_not_before_t_onset"
     T_ONSET_NOT_AFTER_R_PEAK = "t_onset_not_after_r_peak"
     T_ONSET_NOT_BEFORE_T_OFFSET = "t_onset_not_before_t_offset"
-
-
-@dataclass(frozen=True)
-class MorphologyTriplet:
-    """Five absolute sample indices defining PR, QRS, and T regions."""
-
-    p_onset_sample: int
-    qrs_onset_sample: int
-    qrs_offset_sample: int
-    t_onset_sample: int
-    t_offset_sample: int
-
-    def durations_ms(self, *, sampling_rate: int) -> dict[DurationName, float]:
-        """Return PR, QRS, and T durations in milliseconds."""
-        if sampling_rate <= 0:
-            raise ValueError(f"sampling_rate must be positive, got {sampling_rate}")
-        scale = 1000.0 / sampling_rate
-        return {
-            ECGRegion.PR: (self.qrs_onset_sample - self.p_onset_sample) * scale,
-            ECGRegion.QRS: (self.qrs_offset_sample - self.qrs_onset_sample) * scale,
-            ECGRegion.T: (self.t_offset_sample - self.t_onset_sample) * scale,
-        }
 
 
 @dataclass(frozen=True)
@@ -209,8 +177,7 @@ def region_availability(
       ``qrs_offset < t_onset`` so QRS and T stay disjoint.
 
     A beat where all three regions are available satisfies the full ordered
-    chain ``p_onset < qrs_onset < r_peak < qrs_offset < t_onset < t_offset``,
-    which is exactly the ``beat_complete`` rule.
+    chain ``p_onset < qrs_onset < r_peak < qrs_offset < t_onset < t_offset``.
     """
     values = _landmark_values(landmarks, r_peak_sample=r_peak_sample)
     violated = frozenset(ordering_violations(landmarks, r_peak_sample=r_peak_sample))
@@ -236,32 +203,9 @@ class BeatDelineation:
     def complete(self) -> bool:
         return all(self.available_regions.values())
 
-    @property
-    def triplet(self) -> MorphologyTriplet | None:
-        """Return the complete ordered triplet, or ``None`` for a partial beat."""
-        if not self.complete:
-            return None
-        landmarks = self.landmarks
-        assert landmarks.p_onset_sample is not None
-        assert landmarks.qrs_onset_sample is not None
-        assert landmarks.qrs_offset_sample is not None
-        assert landmarks.t_onset_sample is not None
-        assert landmarks.t_offset_sample is not None
-        return MorphologyTriplet(
-            p_onset_sample=landmarks.p_onset_sample,
-            qrs_onset_sample=landmarks.qrs_onset_sample,
-            qrs_offset_sample=landmarks.qrs_offset_sample,
-            t_onset_sample=landmarks.t_onset_sample,
-            t_offset_sample=landmarks.t_offset_sample,
-        )
-
 
 @dataclass(frozen=True)
 class LeadDelineation:
-    """Ordered delineation results for one exam-lead sequence."""
-
-    method: DelineationMethod
-    candidate: str
     sampling_rate: int
     polarity: Polarity
     polarity_corrected: bool
@@ -275,10 +219,6 @@ class LeadDelineation:
             raise ValueError("r_peak_samples and beats must have equal lengths")
         if tuple(beat.r_peak_sample for beat in self.beats) != self.r_peak_samples:
             raise ValueError("beats must remain aligned to the stored R peaks")
-
-    @property
-    def complete_mask(self) -> tuple[bool, ...]:
-        return tuple(beat.complete for beat in self.beats)
 
 
 @dataclass(frozen=True)
@@ -403,10 +343,7 @@ def adapt_neurokit_waves(
     r_peak_samples: np.ndarray,
     signal_length: int,
     sampling_rate: int,
-    method: DelineationMethod,
-    candidate: str,
     polarity: int,
-    polarity_corrected: bool,
     warning_messages: tuple[str, ...] = (),
 ) -> LeadDelineation:
     """Validate and align NeuroKit wave outputs to explicit stored R peaks.
@@ -420,12 +357,6 @@ def adapt_neurokit_waves(
     if sampling_rate <= 0:
         raise ValueError(f"sampling_rate must be positive, got {sampling_rate}")
     normalized_polarity = _validated_polarity(polarity)
-    if not candidate:
-        raise ValueError("candidate must be non-empty")
-    method = DelineationMethod(method)
-    expected_correction = method is DelineationMethod.PROMINENCE and normalized_polarity == -1
-    if polarity_corrected != expected_correction:
-        raise ValueError("polarity_corrected disagrees with the method-specific polarity policy")
     peaks = _stored_r_peaks(r_peak_samples, signal_length=signal_length)
     n_beats = peaks.size
 
@@ -480,11 +411,9 @@ def adapt_neurokit_waves(
         )
 
     return LeadDelineation(
-        method=method,
-        candidate=candidate,
         sampling_rate=sampling_rate,
         polarity=normalized_polarity,
-        polarity_corrected=polarity_corrected,
+        polarity_corrected=normalized_polarity == -1,
         r_peak_samples=tuple(int(value) for value in peaks),
         beats=tuple(beats),
         warning_messages=warning_messages,
@@ -494,11 +423,13 @@ def adapt_neurokit_waves(
 def prepare_delineation_signal(
     signal: np.ndarray,
     *,
-    method: DelineationMethod,
     polarity: int,
 ) -> tuple[np.ndarray, bool]:
-    """Return the method-specific signal copy and whether polarity was corrected."""
-    method = DelineationMethod(method)
+    """Return the Prominence input signal and whether it was inverted.
+
+    Prominence searches for a positive R wave, so a lead with negative stored
+    QRS polarity is inverted. Sample indices do not move.
+    """
     normalized_polarity = _validated_polarity(polarity)
     values = np.asarray(signal)
     if values.ndim != 1:
@@ -507,7 +438,7 @@ def prepare_delineation_signal(
         raise ValueError("signal must be numeric")
     if not np.isfinite(values).all():
         raise ValueError("signal must be finite")
-    polarity_corrected = method is DelineationMethod.PROMINENCE and normalized_polarity == -1
+    polarity_corrected = normalized_polarity == -1
     prepared = np.negative(values) if polarity_corrected else values.copy()
     return prepared, polarity_corrected
 
@@ -517,23 +448,16 @@ def delineate_lead(
     *,
     r_peak_samples: np.ndarray,
     sampling_rate: int,
-    method: DelineationMethod,
-    candidate: str,
     polarity: int,
     prominence_kwargs: Mapping[str, int] | None = None,
 ) -> LeadDelineation:
-    """Run one NeuroKit adapter using only the supplied stored R peaks."""
+    """Run NeuroKit Prominence delineation using only the supplied stored R peaks."""
     import neurokit2 as nk
 
-    method = DelineationMethod(method)
     normalized_polarity = _validated_polarity(polarity)
-    prepared, polarity_corrected = prepare_delineation_signal(
-        signal, method=method, polarity=normalized_polarity
-    )
+    prepared, polarity_corrected = prepare_delineation_signal(signal, polarity=normalized_polarity)
     peaks = _stored_r_peaks(r_peak_samples, signal_length=prepared.size)
     kwargs = dict(prominence_kwargs or {})
-    if method is DelineationMethod.DWT and kwargs:
-        raise ValueError("prominence_kwargs are only valid for the prominence method")
     unknown = kwargs.keys() - _PROMINENCE_KWARGS
     if unknown:
         raise ValueError(f"unsupported prominence kwargs: {sorted(unknown)}")
@@ -551,7 +475,7 @@ def delineate_lead(
                 prepared,
                 rpeaks=peaks,
                 sampling_rate=sampling_rate,
-                method=method.value,
+                method="prominence",
                 check=False,
                 **kwargs,
             )
@@ -568,8 +492,6 @@ def delineate_lead(
             for r_peak in peaks
         )
         return LeadDelineation(
-            method=method,
-            candidate=candidate,
             sampling_rate=sampling_rate,
             polarity=normalized_polarity,
             polarity_corrected=polarity_corrected,
@@ -584,9 +506,6 @@ def delineate_lead(
         r_peak_samples=peaks,
         signal_length=prepared.size,
         sampling_rate=sampling_rate,
-        method=method,
-        candidate=candidate,
         polarity=normalized_polarity,
-        polarity_corrected=polarity_corrected,
         warning_messages=warning_messages,
     )

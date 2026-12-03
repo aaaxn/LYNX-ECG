@@ -1,22 +1,35 @@
 {
   "run_name": "code100_tp",
-  "dataset_path": "graph_datasets/code100/code100__turning_points__40hz-original-mgap80ms__wfdb_300hz__bp0p5-40hz-o4__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5",
+  "dataset_path": "graph_datasets/code100/code100__turning_points__40hz-original-mgap80ms__wfdb__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5",
   "test_dataset_path": "graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5",
+  "split": "split_paper",
+  "split_paths": {
+    "split_paper": "splits/code100.csv",
+    "split_patient_free": "splits/code_v2/splits.csv.gz"
+  },
   "results_dir": "results",
   "model": {
     "hidden_channels": 128,
     "in_channels": 2,
     "edge_dim": 2,
     "beat_encoder": {
+      "method": "gine",
       "layers": 3,
-      "mlp_hidden": 256
+      "gine": {
+        "mlp_hidden": 256
+      }
     },
     "dropout": 0.012003743014500115,
     "gatv2_heads": 4,
     "gatv2_layers": 2,
     "gatv2_max_edge_step": 1,
+    "gatv2_edge_step_mode": "signed",
     "head_hidden_multiplier": 0.5,
     "head_dropout": 0.118031252595432
+  },
+  "loss": {
+    "type": "bce",
+    "pos_weight": "none"
   },
   "optim": {
     "epochs": 40,
@@ -38,16 +51,5 @@
   "ddp": {
     "launcher": "single",
     "gpus": 1
-  },
-  "threshold": {
-    "value": 0.5
-  },
-  "split": {
-    "strategy": "patient_hash",
-    "val_fraction": 0.02,
-    "seed": 42
-  },
-  "sampling": {
-    "n_neg": 220514
   }
 }

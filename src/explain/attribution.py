@@ -2,7 +2,7 @@
 
 The attention surfaced in :class:`models.hier_model.AttentionMaps` is intrinsic
 and *class-agnostic*: it reflects how the model pools its hierarchy, not which
-nodes drive a *specific* diagnosis. The GINE subgraph encoder, where per-node
+nodes drive a *specific* diagnosis. The GIN subgraph encoder, where per-node
 (turning-point) information enters, has no attention at all. This module fills
 that gap with a *class-specific* post-hoc attribution.
 
@@ -90,7 +90,7 @@ def integrated_gradients(
     if micro_batch < 1:
         raise ValueError(f"micro_batch must be >= 1, got {micro_batch}")
 
-    x: torch.Tensor = inputs["x"]
+    attributed: torch.Tensor = inputs["x"]
     batch_size = int(inputs["batch_size"])
     if not 0 <= target_exam < batch_size:
         raise ValueError(f"target_exam {target_exam} out of range [0, {batch_size})")
@@ -98,45 +98,49 @@ def integrated_gradients(
         raise ValueError(f"target_class {target_class} out of range [0, {model.num_classes})")
 
     if baseline is None:
-        baseline = torch.zeros_like(x)
-    elif baseline.shape != x.shape:
-        raise ValueError(f"baseline shape {tuple(baseline.shape)} != x shape {tuple(x.shape)}")
+        baseline = torch.zeros_like(attributed)
+    elif baseline.shape != attributed.shape:
+        raise ValueError(
+            f"baseline shape {tuple(baseline.shape)} != x shape {tuple(attributed.shape)}"
+        )
     else:
-        baseline = baseline.to(x.device)
+        baseline = baseline.to(attributed.device)
 
     was_training = model.training
     model.eval()
     try:
-        delta = x - baseline
-        n_nodes, n_features = x.shape
+        delta = attributed - baseline
+        n_items, n_features = attributed.shape
 
-        alphas = (torch.arange(steps, dtype=x.dtype, device=x.device) + 0.5) / steps
+        alphas = (
+            torch.arange(steps, dtype=attributed.dtype, device=attributed.device) + 0.5
+        ) / steps
         all_interp = baseline.unsqueeze(0) + alphas.view(-1, 1, 1) * delta.unsqueeze(0)
 
-        grad_sum = torch.zeros_like(x)
+        grad_sum = torch.zeros_like(attributed)
         for start in range(0, steps, micro_batch):
             chunk_n = min(micro_batch, steps - start)
             rep_inputs = replicate_inputs(inputs, chunk_n)
             chunk = (
                 all_interp[start : start + chunk_n]
-                .reshape(chunk_n * n_nodes, n_features)
+                .reshape(chunk_n * n_items, n_features)
                 .detach()
                 .requires_grad_(True)
             )
             rep_inputs["x"] = chunk
             logits = model(**rep_inputs).logits
-            copy_offsets = torch.arange(chunk_n, device=x.device) * batch_size
+            copy_offsets = torch.arange(chunk_n, device=attributed.device) * batch_size
             target_logits = logits[target_exam + copy_offsets, target_class]
             (grad,) = torch.autograd.grad(target_logits.sum(), chunk)
-            grad_sum += grad.reshape(chunk_n, n_nodes, n_features).sum(dim=0)
+            grad_sum += grad.reshape(chunk_n, n_items, n_features).sum(dim=0)
 
         avg_grad = grad_sum / steps
         feature_importance = delta * avg_grad
-        node_importance = feature_importance.sum(dim=1)
+        importance = feature_importance.sum(dim=1)
 
         with torch.no_grad():
             endpoints_inputs = replicate_inputs(inputs, 2)
-            endpoints_inputs["x"] = torch.cat([x, baseline], dim=0)
+            endpoints_inputs["x"] = torch.cat([attributed, baseline], dim=0)
             endpoint_logits = model(**endpoints_inputs).logits
             f_x = endpoint_logits[target_exam, target_class]
             f_b = endpoint_logits[target_exam + batch_size, target_class]
@@ -146,7 +150,7 @@ def integrated_gradients(
         model.train(was_training)
 
     return NodeAttribution(
-        node_importance=node_importance.detach(),
+        node_importance=importance.detach(),
         feature_importance=feature_importance.detach(),
         target_class=target_class,
         target_exam=target_exam,

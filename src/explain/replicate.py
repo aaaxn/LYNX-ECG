@@ -1,15 +1,3 @@
-"""Replicate a forward-kwargs dict as independent batch copies.
-
-Integrated Gradients scores many variants of the SAME exam (its interpolation
-points). The attribution docstring (:mod:`explain.attribution`) states the
-property that makes batching those variants safe: because the model pools per
-exam, gradients (and, a fortiori, values) of one exam's logit are structurally
-independent of another exam's nodes. Tiling the SAME graph structure ``n``
-times as disjoint batch copies and only varying ``x`` per copy therefore scores
-``n`` variants in one forward pass, with copy ``i``'s output identical to what
-a standalone forward on copy ``i`` alone would produce.
-"""
-
 from __future__ import annotations
 
 from typing import Any

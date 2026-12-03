@@ -6,9 +6,9 @@ exact Shapley allocations. One invocation analyzes one checkpoint.
 
 Usage:
     uv run python scripts/explain/prominence_availability_shapley.py \
-        --run 55=results/code100_tp_s55/best_f1_val.pt \
-        --dataset graph_datasets/codetest/DATASET.h5 \
-        --delineation-qc reports/region_delineation_qc/codetest_region_delineation_qc.json \
+        --run 55=results/code100_tp_split_paper_s55/best_f1_val.pt \
+        --dataset graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5 \
+        --delineation-qc reports/region_delineation_qc/codetest_all_exam_region_delineation_qc.json \
         --device cuda \
         --output reports/prominence_availability_shapley/s55.json
 """
@@ -21,7 +21,6 @@ from pathlib import Path
 import h5py
 
 from cli.run_arguments import seed_path_type
-from ecg_artifact_io import sha256_file
 from explain.delineation_workflow import load_delineation_qc_report
 from explain.prominence_availability_workflow import (
     analyze_prominence_availability_seed,
@@ -49,7 +48,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--delineation-qc", type=Path, required=True)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--allow-symmetrized-checkpoint", action="store_true")
+    parser.add_argument("--allow-legacy-numpy-thresholds", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--progress", action="store_true")
@@ -59,17 +58,14 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = _parser().parse_args()
     dataset_path = args.dataset.resolve()
-    delineation_qc_path = args.delineation_qc.resolve()
-    delineation_qc_report_sha256 = sha256_file(delineation_qc_path)
-    dataset_hdf5_sha256 = sha256_file(dataset_path)
-    delineation = load_delineation_qc_report(delineation_qc_path)
+    delineation = load_delineation_qc_report(args.delineation_qc)
     device = resolve_device(args.device)
     try:
         bundle = load_checkpoint_and_dataset(
             args.run.path.resolve(),
             dataset_path,
             device,
-            allow_symmetrized=args.allow_symmetrized_checkpoint,
+            allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
         )
     except ValueError as exc:
         raise SystemExit(
@@ -81,13 +77,9 @@ def main() -> None:
             bundle.dataset,
             h5,
             delineation,
-            delineation_qc_path=delineation_qc_path,
-            delineation_qc_report_sha256=delineation_qc_report_sha256,
-            checkpoint_path=args.run.path.resolve(),
-            checkpoint_sha256=bundle.checkpoint_sha256,
+            checkpoint_path=args.run.path,
             checkpoint_state=bundle.state,
             dataset_meta=bundle.meta,
-            dataset_hdf5_sha256=dataset_hdf5_sha256,
             seed=args.run.seed,
             device=device,
             show_progress=args.progress,

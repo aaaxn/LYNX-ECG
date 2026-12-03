@@ -1,9 +1,15 @@
 """Filter design and application for the dataset build pipeline.
 
-The band-pass is a zero-phase Butterworth filter (``butter`` + ``sosfiltfilt``
-with default padding, float64 compute). It runs on each raw source lead at the
-source's native rate, before any resampling, so every source (code100 WFDB,
-CODE-test, PTB-XL) is built in the same filtered amplitude domain.
+The band-pass mirrors the offline zero-phase Butterworth band-pass that
+produced ``code15_filtered.hdf5`` from ``code15_raw.hdf5`` (highpass 0.5 Hz,
+lowpass 40 Hz, order 4). Applying the *same* filter in-pipeline lets a raw
+source, such as the code100 WFDB tree, be built into graphs whose node
+amplitudes live in the same filtered domain as code15/codetest, instead of
+carrying baseline wander and high-frequency content the filtered datasets
+never see. It runs at the source's native rate, before any resampling, exactly
+as the offline step did. The scipy calls (``butter`` + ``sosfiltfilt`` with
+default padding, float64 compute) match the original byte-for-byte so a
+rebuild reproduces the existing filtered datasets.
 
 The low-pass is the per-lead smoothing filter used by the turning_points
 node reducer.

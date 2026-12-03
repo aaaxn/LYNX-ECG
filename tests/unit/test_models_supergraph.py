@@ -1,5 +1,3 @@
-"""Unit tests for SupergraphEncoder."""
-
 from __future__ import annotations
 
 import pytest
@@ -10,33 +8,20 @@ from models.supergraph_encoder import SupergraphEncoder
 pytestmark = pytest.mark.unit
 
 
-def test_bucketize_signed_in_range():
-    enc = SupergraphEncoder(hidden_channels=16, num_heads=4, max_edge_step=2)
-    steps = torch.tensor([-2, -1, 0, 1, 2])
-    buckets = enc._bucketize(steps)
-    assert buckets.tolist() == [1, 2, 3, 4, 5]
-
-
 def test_bucketize_signed_under_overflow():
-    enc = SupergraphEncoder(hidden_channels=16, num_heads=4, max_edge_step=1)
+    enc = SupergraphEncoder(
+        hidden_channels=16, num_heads=4, max_edge_step=1, edge_step_mode="signed"
+    )
     steps = torch.tensor([-5, -2, -1, 0, 1, 2, 5])
     assert enc._bucketize(steps).tolist() == [0, 0, 1, 2, 3, 4, 4]
 
 
-def test_supergraph_encoder_forward_shape():
+def test_bucketize_unsigned():
     enc = SupergraphEncoder(
-        hidden_channels=32, num_heads=4, num_layers=2, max_edge_step=1, num_leads=3
+        hidden_channels=16, num_heads=4, max_edge_step=2, edge_step_mode="unsigned"
     )
-    n = 6
-    x = torch.randn(n, 32)
-    super_edge_index = torch.tensor([[0, 1, 2, 3, 4, 5], [1, 0, 3, 2, 5, 4]], dtype=torch.long)
-    super_edge_step = torch.tensor([1, -1, 1, -1, 1, -1])
-    subgraph_lead = torch.tensor([0, 0, 1, 1, 2, 2])
-    edge_attr = enc.embed_step(super_edge_step)
-    out, attns = enc(x, super_edge_index, edge_attr, subgraph_lead)
-    assert out.shape == (n, 32)
-    assert torch.isfinite(out).all()
-    assert len(attns) == 2
+    steps = torch.tensor([-1, 0, 1, 2, 3, 5])
+    assert enc._bucketize(steps).tolist() == [0, 0, 1, 2, 3, 3]
 
 
 def test_supergraph_encoder_no_edges():
@@ -54,13 +39,17 @@ def test_supergraph_encoder_no_edges():
     assert alpha.shape == (0, 4)
 
 
+def test_supergraph_encoder_invalid_step_mode():
+    with pytest.raises(ValueError, match="edge_step_mode"):
+        SupergraphEncoder(edge_step_mode="bogus")
+
+
 def test_supergraph_encoder_invalid_heads_div():
     with pytest.raises(ValueError, match="divisible"):
         SupergraphEncoder(hidden_channels=33, num_heads=4)
 
 
 def test_supergraph_encoder_returns_attention_with_output():
-    """forward yields per-layer (edge_index, alpha) alongside the node embeddings h."""
     torch.manual_seed(0)
     hidden, heads, layers = 32, 4, 2
     enc = SupergraphEncoder(
@@ -88,7 +77,6 @@ def test_supergraph_encoder_returns_attention_with_output():
 
 
 def test_supergraph_encoder_attention_empty_nodes():
-    """Empty supergraph (no nodes) returns empty attention list, not a crash."""
     enc = SupergraphEncoder(hidden_channels=16, num_heads=4, num_layers=2)
     enc.eval()
     x = torch.empty((0, 16))

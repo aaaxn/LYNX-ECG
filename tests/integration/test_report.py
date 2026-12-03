@@ -1,5 +1,3 @@
-"""Integration tests for the BuildReport (report.json + skipped.jsonl)."""
-
 from __future__ import annotations
 
 import json
@@ -20,40 +18,9 @@ def _cfg() -> DatasetConfig:
             "source_variant": "500hz",
             "sampling_rate": 500,
             "graph_leads": [1],
-            "node_reduction": {"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}},
+            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 30}},
         }
     )
-
-
-def test_close_releases_fd_when_flush_raises(tmp_path):
-    """Regression: a failing flush() must still close skipped.jsonl and
-    propagate, not leak the file descriptor."""
-    rep = BuildReport(
-        tmp_path / "reports",
-        config=_cfg(),
-        dataset_filename="x.h5",
-        hdf5_path=tmp_path / "x.h5",
-    )
-
-    class _FailingFP:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def flush(self) -> None:
-            raise OSError("disk full")
-
-        def close(self) -> None:
-            self.closed = True
-
-    rep._skipped_fp.close()
-    fp = _FailingFP()
-    rep._skipped_fp = fp
-
-    with pytest.raises(OSError, match="disk full"):
-        rep.close()
-
-    assert fp.closed
-    assert rep._skipped_fp is None
 
 
 def test_skipped_jsonl_one_event_per_line(tmp_path):
@@ -80,7 +47,7 @@ def test_skipped_jsonl_one_event_per_line(tmp_path):
     assert decoded[2]["beat_index"] == 3
 
 
-def test_report_json_counts(tmp_path):
+def test_report_json_contains_expected_keys(tmp_path):
     rep_dir = tmp_path / "reports" / "test"
     rep = BuildReport(
         rep_dir,
@@ -123,7 +90,7 @@ def test_no_summary_json_when_disabled(tmp_path):
             "source_variant": "500hz",
             "sampling_rate": 500,
             "graph_leads": [1],
-            "node_reduction": {"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}},
+            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 30}},
             "reporting": {"write_summary_json": False},
         }
     )

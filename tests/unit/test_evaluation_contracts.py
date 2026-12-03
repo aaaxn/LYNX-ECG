@@ -5,9 +5,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-from training import PRIMARY_METRIC_KEYS
 from training.evaluate import evaluate_loader, require_checkpoint_epoch, require_final_metrics
 from training.inference import GatheredPredictions
+from training.metrics import PRIMARY_METRIC_KEYS
 
 pytestmark = pytest.mark.unit
 
@@ -58,12 +58,23 @@ def test_require_checkpoint_epoch_accepts_non_negative_integer() -> None:
 
 
 class _Model(nn.Module):
-    def forward(self, *args, **kwargs):  # pragma: no cover
+    def forward(self, *args, **kwargs):
         raise NotImplementedError
 
 
-@pytest.mark.parametrize("threshold", [float("nan"), float("inf"), -0.1, 1.1])
-def test_evaluate_loader_rejects_invalid_threshold(monkeypatch, threshold) -> None:
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        np.array([0.2]),
+        np.array([0.2, np.nan]),
+        np.array([0.2, np.inf]),
+        np.array([-0.1, 0.5]),
+        np.array([0.5, 1.1]),
+        float("nan"),
+        1.1,
+    ],
+)
+def test_evaluate_loader_rejects_invalid_threshold_policy(monkeypatch, thresholds) -> None:
     predictions = GatheredPredictions(
         logits=np.array([[0.0, 0.0]]),
         labels=np.array([[0, 1]]),
@@ -80,5 +91,5 @@ def test_evaluate_loader_rejects_invalid_threshold(monkeypatch, threshold) -> No
             [],
             torch.device("cpu"),
             class_names=["A", "B"],
-            threshold=threshold,
+            thresholds=thresholds,
         )

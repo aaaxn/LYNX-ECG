@@ -2,15 +2,14 @@
 
 ``make_beat_graph`` and ``tiny_dataset_config`` are the low-level pieces: a
 single deterministic (hash-seeded) beat ``GraphRecord`` and the 8-node
-uniform-reduction ``DatasetConfig`` used by every synthetic-HDF5 integration
-test. ``make_exam_metadata`` builds a single-positive-class ``ExamMetadata``
-for an arbitrary label space, and ``write_exam`` appends one exam through the
-writer's packed path, as the build does.
+pip_anchored natural-graph ``DatasetConfig`` used by every synthetic-HDF5
+integration test on this branch. ``make_exam_metadata`` builds a
+single-positive-class ``ExamMetadata`` for an arbitrary label space.
 
 ``build_tiny_hdf5`` composes all three into the minimal fixture shared by
 tests/integration/test_dataset_supergraph.py and
 tests/integration/test_explain_ecg_timing.py: 3 exams (train/val/test fold) x
-2 leads x 3 beats, 5 synthetic labels. tests/integration/
+2 leads x 3 beats, 5-class ptbxl-shaped labels. tests/integration/
 test_train_synthetic.py needs a differently-shaped fixture (8 exams, 2-class,
 alternating labels, for a real train/val split) and builds it directly from
 the low-level pieces rather than from ``build_tiny_hdf5``.
@@ -18,25 +17,20 @@ the low-level pieces rather than from ``build_tiny_hdf5``.
 
 from __future__ import annotations
 
+import zlib
 from pathlib import Path
 
 import numpy as np
 
 from config.models import DatasetConfig
 from dataset.hdf5_writer import DatasetWriter
-from dataset.records import ExamMetadata, GraphRecord, pack_graphs
+from dataset.records import ExamMetadata, GraphRecord
 
-SYNTHETIC_LABEL_NAMES = ("1dAVb", "RBBB", "LBBB", "SB", "AF")
-SYNTHETIC_LABEL_TAXONOMY = "synthetic_test_labels"
-
-
-def write_exam(writer: DatasetWriter, metadata: ExamMetadata, graphs: list[GraphRecord]) -> None:
-    """Append one exam through the packed writer path the build uses."""
-    writer.add_packed_exam_batch([(metadata, pack_graphs(graphs))])
+PTBXL_LABEL_NAMES = ("NORM", "MI", "STTC", "CD", "HYP")
+PTBXL_LABEL_TAXONOMY = "ptbxl_superclass_v1.0.3"
 
 
 def tiny_dataset_config(*, graph_leads: tuple[int, ...] = (0, 1)) -> DatasetConfig:
-    """8-node uniform-reduction config shared by the synthetic-HDF5 tests."""
     return DatasetConfig.model_validate(
         {
             "dataset_source": "ptbxl",
@@ -44,8 +38,13 @@ def tiny_dataset_config(*, graph_leads: tuple[int, ...] = (0, 1)) -> DatasetConf
             "sampling_rate": 500,
             "graph_leads": list(graph_leads),
             "node_features": ["amplitude", "t_norm_beat"],
-            "node_reduction": {"method": "uniform", "uniform": {"target_nodes": 8}},
-            "graph": {"edge_attr_names": ["delta_t", "delta_y"]},
+            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 8}},
+            "graph": {
+                "type": "natural",
+                "edge_attr_names": ["delta_t", "delta_y"],
+                "temporal_edges": [],
+                "include_edge_type": False,
+            },
         }
     )
 
@@ -58,8 +57,7 @@ def make_beat_graph(
     n_nodes: int = 8,
     sampling_rate: float = 500.0,
 ) -> GraphRecord:
-    """Deterministic single-beat ``GraphRecord``, seeded from ``exam_id``/``lead``/``beat_index``."""
-    rng = np.random.default_rng(seed=hash(exam_id + str(lead) + str(beat_index)) & 0xFFFF)
+    rng = np.random.default_rng(seed=zlib.crc32(f"{exam_id}:{lead}:{beat_index}".encode()))
     start = beat_index * 1000
     end = start + 700
     rpeak = start + 350
@@ -96,19 +94,15 @@ def make_beat_graph(
 
 def make_exam_metadata(
     exam_id: str,
-    label_index: int | None,
+    label_index: int,
     fold: int,
     *,
     label_names: tuple[str, ...],
     label_taxonomy: str,
+    source_sampling_rate: int = 500,
 ) -> ExamMetadata:
-    """Single-positive-class ``ExamMetadata``: only ``label_names[label_index]`` is 1.
-
-    ``label_index=None`` gives a negative exam with no positive label.
-    """
     labels = np.zeros(len(label_names), dtype=np.uint8)
-    if label_index is not None:
-        labels[label_index] = 1
+    labels[label_index] = 1
     return ExamMetadata(
         exam_id=exam_id,
         patient_id=f"p_{exam_id}",
@@ -116,6 +110,7 @@ def make_exam_metadata(
         labels=labels,
         label_names=label_names,
         label_taxonomy=label_taxonomy,
+        source_sampling_rate=source_sampling_rate,
     )
 
 
@@ -125,23 +120,23 @@ def write_current_hdf5(
     n_exams: int,
     label_names: tuple[str, ...],
     sampling_rate: int = 500,
+    graph_type: str = "natural",
+    graph_x_axis: str = "index",
     target_nodes: int = 30,
     overwrite: bool = False,
 ) -> Path:
-    """Write a small, fully conforming HDF5 for metadata-oriented tests.
-
-    ``sampling_rate`` is the built (effective) rate: any rate other than the
-    500 Hz PTB-XL source rate is reached through ``resample_to_hz``.
-    """
     config = DatasetConfig.model_validate(
         {
             "dataset_source": "ptbxl",
-            "source_variant": "500hz",
-            "sampling_rate": 500,
-            "resample_to_hz": None if sampling_rate == 500 else sampling_rate,
+            "source_variant": f"{sampling_rate}hz",
+            "sampling_rate": sampling_rate,
             "graph_leads": [0, 1],
             "node_features": ["amplitude", "t_norm_beat"],
-            "node_reduction": {"method": "uniform", "uniform": {"target_nodes": target_nodes}},
+            "node_reduction": {
+                "method": "pip_anchored",
+                "pip_anchored": {"target_nodes": target_nodes},
+            },
+            "graph": {"type": graph_type, "x_axis": graph_x_axis},
         }
     )
     writer = DatasetWriter(
@@ -163,14 +158,14 @@ def write_current_hdf5(
             )
             for lead in (0, 1)
         ]
-        write_exam(
-            writer,
+        writer.add_exam(
             make_exam_metadata(
                 exam_id,
                 exam_idx % len(label_names),
                 exam_idx + 1,
                 label_names=label_names,
                 label_taxonomy="test",
+                source_sampling_rate=sampling_rate,
             ),
             graphs,
         )
@@ -190,8 +185,8 @@ def build_tiny_hdf5(tmp_path: Path) -> str:
     writer = DatasetWriter(
         out,
         config=cfg,
-        label_taxonomy=SYNTHETIC_LABEL_TAXONOMY,
-        label_names=SYNTHETIC_LABEL_NAMES,
+        label_taxonomy=PTBXL_LABEL_TAXONOMY,
+        label_names=PTBXL_LABEL_NAMES,
         created_by_version="test",
     )
     fold_seq = [1, 9, 10]
@@ -203,14 +198,13 @@ def build_tiny_hdf5(tmp_path: Path) -> str:
             for lead in (0, 1)
             for beat in (0, 1, 2)
         ]
-        write_exam(
-            writer,
+        writer.add_exam(
             make_exam_metadata(
                 exam_id,
                 lab,
                 fold,
-                label_names=SYNTHETIC_LABEL_NAMES,
-                label_taxonomy=SYNTHETIC_LABEL_TAXONOMY,
+                label_names=PTBXL_LABEL_NAMES,
+                label_taxonomy=PTBXL_LABEL_TAXONOMY,
             ),
             graphs,
         )

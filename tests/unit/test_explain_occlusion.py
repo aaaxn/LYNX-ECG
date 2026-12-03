@@ -1,10 +1,12 @@
 """Unit tests for structural deletion (explain.occlusion).
 
-Structural deletion removes a node's or subgraph's *presence* regardless of its
-feature magnitude, and its incident edges go with it. These tests cover
-node-level deletion with gap bridging (delete_nodes), subgraph-level deletion
-(delete_subgraphs), their composition (delete_nodes_with_cascade), the
-empty-subgraph and empty-exam guards, and the target-score helper.
+The point of structural deletion (vs. the feature-baseline "deletion" in
+explain.faithfulness) is that a node's or subgraph's *presence* is removed
+regardless of its feature magnitude, and its incident edges go with it. These
+tests pin both node-level (delete_nodes) and subgraph-level (delete_subgraphs)
+guarantees, their respective empty-{subgraph,exam} guards, the
+node-importance-to-lead reduction, the lead occlusion curve, and the
+target-probability helper.
 """
 
 from __future__ import annotations
@@ -171,6 +173,22 @@ def test_delete_empty_mask_is_identity_for_prediction():
     assert torch.allclose(p_full, p_keep, atol=1e-6)
 
 
+def test_partial_deletion_changes_graph_size_and_stays_valid():
+    torch.manual_seed(1)
+    model = _model()
+    model.eval()
+    inputs = _single_exam_inputs()
+    remove = torch.zeros(inputs["x"].shape[0], dtype=torch.bool)
+    remove[[0, K_NODES, 2 * K_NODES, 3 * K_NODES]] = True
+
+    out = delete_nodes(model, inputs, remove)
+    assert out["x"].shape[0] == inputs["x"].shape[0] - 4
+    assert torch.equal(torch.unique(out["subgraph_node_batch"]), torch.arange(4))
+    with torch.no_grad():
+        logits = model(**out).logits
+    assert logits.shape == (1, model.num_classes)
+
+
 def test_emptying_a_subgraph_raises():
     model = _model()
     inputs = _single_exam_inputs()
@@ -180,11 +198,11 @@ def test_emptying_a_subgraph_raises():
         delete_nodes(model, inputs, remove)
 
 
-def test_rejects_wrong_mask_shape():
+def test_rejects_non_bool_mask():
     model = _model()
     inputs = _single_exam_inputs()
-    with pytest.raises(ValueError, match="remove_mask must have shape"):
-        delete_nodes(model, inputs, torch.zeros(3, dtype=torch.bool))
+    with pytest.raises(ValueError, match="remove_mask must be bool"):
+        delete_nodes(model, inputs, torch.zeros(inputs["x"].shape[0], dtype=torch.long))
 
 
 def test_target_scores_reads_multiple_classes_from_one_forward():
@@ -254,6 +272,16 @@ def test_delete_subgraphs_relabels_and_drops_incident_supergraph_edges():
     assert out["super_edge_step"].shape == (0,)
 
 
+def test_delete_subgraphs_does_not_mutate_inputs():
+    model = _model()
+    inputs = _three_subgraph_path_inputs()
+    x_before = inputs["x"].clone()
+    lead_before = inputs["subgraph_lead"].clone()
+    delete_subgraphs(model, inputs, torch.tensor([False, True, False]))
+    assert torch.equal(inputs["x"], x_before)
+    assert torch.equal(inputs["subgraph_lead"], lead_before)
+
+
 def test_delete_subgraphs_empty_mask_is_identity_for_prediction():
     torch.manual_seed(0)
     model = _model()
@@ -276,6 +304,14 @@ def test_emptying_an_exam_of_all_subgraphs_raises():
         delete_subgraphs(model, inputs, torch.ones(n_sub, dtype=torch.bool))
 
 
+def test_delete_subgraphs_rejects_non_bool_mask():
+    model = _model()
+    inputs = _single_exam_inputs()
+    n_sub = inputs["subgraph_lead"].shape[0]
+    with pytest.raises(ValueError, match="remove_mask must be bool"):
+        delete_subgraphs(model, inputs, torch.zeros(n_sub, dtype=torch.long))
+
+
 def test_delete_nodes_with_cascade_removes_empty_subgraphs_and_partial_nodes():
     model = _model()
     inputs = _three_subgraph_path_inputs()
@@ -286,7 +322,6 @@ def test_delete_nodes_with_cascade_removes_empty_subgraphs_and_partial_nodes():
 
     assert result.removed_nodes == 3
     assert result.removed_subgraphs == 1
-    assert torch.equal(result.removed_subgraph_ids, torch.tensor([1]))
     assert torch.equal(out["x"][:, 0], torch.tensor([0.0, 1.0, 5.0]))
     assert torch.equal(out["subgraph_node_batch"], torch.tensor([0, 0, 1]))
     assert torch.equal(out["subgraph_lead"], torch.tensor([0, 1]))
@@ -303,7 +338,6 @@ def test_delete_nodes_with_cascade_reports_no_removed_subgraphs_for_partial_dele
 
     assert result.removed_nodes == 1
     assert result.removed_subgraphs == 0
-    assert result.removed_subgraph_ids.numel() == 0
     assert result.inputs["subgraph_lead"].shape[0] == 3
 
 

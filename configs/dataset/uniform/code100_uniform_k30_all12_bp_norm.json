@@ -1,7 +1,8 @@
 {
   "dataset_source": "code100",
-  "source_variant": "wfdb_300hz",
-  "sampling_rate": 300,
+  "source_variant": "wfdb",
+  "sampling_rate": null,
+  "resample_to_hz": 300,
   "graph_leads": [
     0,
     1,

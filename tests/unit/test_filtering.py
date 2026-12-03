@@ -1,5 +1,3 @@
-"""Tests for the source-level zero-phase band-pass pre-filter."""
-
 from __future__ import annotations
 
 import numpy as np

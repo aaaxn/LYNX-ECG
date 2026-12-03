@@ -1,28 +1,18 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
 import pytest
 
 from explain.coalition import EIGHT_STATE_ORDER, EIGHT_STATE_REGIONS, FACTORIAL_TERM_ORDER
 from explain.coalition_workflow import CoalitionStateModel
 from explain.common_support import PROMINENCE_SUPPORT_METHOD_ORDER, RegionDefinitionMethod
-from explain.delineation_qc import ProminenceParameters
 from explain.factorial_aggregation import build_factorial_method_result
 from explain.prominence_factorial_workflow import (
     ProminenceFactorialClassResult,
     ProminenceFactorialExamResult,
     ProminenceFactorialSeedRun,
-    ProminenceSupportFactorialReport,
     build_prominence_factorial_report,
-    validate_prominence_factorial_report_integrity,
-)
-from explain.report import (
-    ArtifactPathBinding,
-    DatasetBinding,
-    DatasetFingerprintModel,
-    RepresentationBinding,
 )
 
 pytestmark = pytest.mark.unit
@@ -51,23 +41,7 @@ def _states(effects: dict[str, float]) -> list[CoalitionStateModel]:
     return states
 
 
-def _dataset(tmp_path: Path) -> DatasetBinding:
-    return DatasetBinding(
-        path=str((tmp_path / "dataset.h5").resolve()),
-        fingerprint=DatasetFingerprintModel(
-            num_classes=6,
-            num_leads=12,
-            class_names=["1dAVb", "RBBB", "LBBB", "SB", "AF", "ST"],
-            sampling_rate=300,
-            node_feature_names=["amplitude", "t_norm_beat"],
-            edge_attr_names=["delta_t", "delta_y"],
-            amplitude_normalization="p95_lead_median",
-            node_reduction={"method": "none"},
-        ),
-    )
-
-
-def _run(tmp_path: Path, seed: int) -> ProminenceFactorialSeedRun:
+def _run(seed: int) -> ProminenceFactorialSeedRun:
     exams: list[ProminenceFactorialExamResult] = []
     for exam_index in (0, 1):
         methods = []
@@ -88,36 +62,8 @@ def _run(tmp_path: Path, seed: int) -> ProminenceFactorialSeedRun:
         )
     return ProminenceFactorialSeedRun(
         seed=seed,
-        delineation_qc_report=ArtifactPathBinding(
-            path=str((tmp_path / "delineation.json").resolve())
-        ),
-        delineation_qc_report_sha256="d" * 64,
-        checkpoint_path=str((tmp_path / f"checkpoint-{seed}.pt").resolve()),
-        checkpoint_sha256=f"{seed}" * 64,
-        training_preset_path=str((tmp_path / f"preset-{seed}.json").resolve()),
-        training_preset_sha256=f"{seed + 3}" * 64,
-        dataset=_dataset(tmp_path),
-        dataset_hdf5_sha256="a" * 64,
-        representation=RepresentationBinding.model_validate(
-            {
-                "subgraph_representation": {
-                    "adjacency": "stored_visibility",
-                    "edge_attributes": "derived",
-                },
-                "symmetrize_edges": False,
-            }
-        ),
+        checkpoint_path=f"/checkpoints/s{seed}.pt",
         selected_prominence_candidate="selected",
-        selected_prominence_parameters=ProminenceParameters(
-            max_qrs_interval=204,
-            max_pr_interval=500,
-            max_r_rise_time=200,
-            typical_st_segment=164,
-            max_p_basepoint_interval=100,
-            max_r_basepoint_interval=250,
-            max_t_basepoint_interval=200,
-        ),
-        candidate_selection_rationale="model-output-blind technical search",
         classes=[
             ProminenceFactorialClassResult(
                 class_name="1dAVb",
@@ -160,24 +106,23 @@ def test_prominence_factorial_exam_rejects_any_incomplete_eight_state_game() -> 
         )
 
 
-def test_prominence_factorial_report_rejects_tampered_segment_contrast(tmp_path: Path) -> None:
+def test_prominence_factorial_segment_contrast_recovers_the_main_effect_difference() -> None:
     report = build_prominence_factorial_report(
-        [_run(tmp_path, seed) for seed in (1, 2, 3)],
+        [_run(seed) for seed in (1, 2, 3)],
         bootstrap_seed=0,
         bootstrap_resamples=100,
     )
-    tampered = report.segment_main_effect_contrasts[0].model_copy(
-        update={"mean_difference_a_minus_b": 999.0}
+    contrast = next(
+        contrast
+        for contrast in report.segment_main_effect_contrasts
+        if contrast.support_view == "nonzero_prominence_support"
+        and contrast.method is RegionDefinitionMethod.PROMINENCE
+        and contrast.scale == "logit"
+        and (contrast.segment_a, contrast.segment_b) == ("pr", "qrs")
     )
-    payload = report.model_copy(
-        update={
-            "segment_main_effect_contrasts": [
-                tampered,
-                *report.segment_main_effect_contrasts[1:],
-            ]
-        }
-    ).model_dump()
 
-    parsed = ProminenceSupportFactorialReport.model_validate(payload)
-    with pytest.raises(ValueError, match="segment main-effect contrasts"):
-        validate_prominence_factorial_report_integrity(parsed)
+    assert contrast.n_exams == 2
+    assert contrast.mean_difference_a_minus_b == pytest.approx(-2.0)
+    assert contrast.bootstrap_mean_difference_ci_low == pytest.approx(-2.0)
+    assert contrast.bootstrap_mean_difference_ci_high == pytest.approx(-2.0)
+    assert contrast.minimum_symmetric_equivalence_margin == pytest.approx(2.0)

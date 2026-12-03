@@ -16,7 +16,6 @@ from training.sampling import DynamicPosNegSampler
 
 @pytest.mark.unit
 def test_same_seed_and_epoch_yield_identical_indices():
-    """Cross-rank determinism: two samplers with same (seed, epoch) match exactly."""
     pos = np.arange(0, 20, dtype=np.int64)
     neg = np.arange(20, 220, dtype=np.int64)
 
@@ -35,7 +34,6 @@ def test_same_seed_and_epoch_yield_identical_indices():
 
 @pytest.mark.unit
 def test_all_positives_included_and_negatives_without_replacement():
-    """Every positive position appears each epoch; negatives have no duplicates."""
     pos = np.arange(0, 20, dtype=np.int64)
     neg = np.arange(20, 220, dtype=np.int64)
 
@@ -53,7 +51,6 @@ def test_all_positives_included_and_negatives_without_replacement():
 
 @pytest.mark.unit
 def test_different_epochs_draw_different_negative_subsets():
-    """``set_epoch(0)`` vs ``set_epoch(1)`` must change the negative composition."""
     pos = np.arange(0, 20, dtype=np.int64)
     neg = np.arange(20, 1020, dtype=np.int64)
 
@@ -148,7 +145,6 @@ def test_ddp_padding_tiles_when_epoch_smaller_than_world_size():
 
 @pytest.mark.unit
 def test_constructor_rejects_n_neg_above_pool_size():
-    """Misconfiguration must fail loudly at sampler construction, not mid-epoch."""
     pos = np.arange(0, 10, dtype=np.int64)
     neg = np.arange(10, 60, dtype=np.int64)
 
@@ -158,7 +154,6 @@ def test_constructor_rejects_n_neg_above_pool_size():
 
 @pytest.mark.unit
 def test_constructor_rejects_n_neg_zero_and_negative():
-    """Sampler must enforce ``n_neg > 0`` to match the config's ``Field(gt=0)``."""
     pos = np.arange(0, 10, dtype=np.int64)
     neg = np.arange(10, 60, dtype=np.int64)
 

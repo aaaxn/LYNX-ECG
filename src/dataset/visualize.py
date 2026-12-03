@@ -1,11 +1,20 @@
 """Figure rendering for built dataset HDF5s.
 
-All render functions are pure: they take an open ``h5py.File`` and return a
-``matplotlib.figure.Figure``. The backend is forced to ``Agg`` at import time
-so headless servers / pytest captured stdout don't crash on missing display.
+All render functions are pure: they take an open ``h5py.File`` (or two for
+compare) and return a ``matplotlib.figure.Figure``. The backend is forced
+to ``Agg`` at import time so headless servers / pytest captured stdout
+don't crash on missing display.
 
 Per-graph reads go through :class:`dataset.schema.GraphSlice` (the shared
 CSR read pattern); this module only draws.
+
+Public surface:
+- :func:`render_beat_figure`
+- :func:`render_compare_figure`
+- :func:`render_exam_figure`
+- :func:`render_stats_figure`
+- :func:`render_smoke_figure`
+- :func:`find_graph_index` (helper)
 """
 
 from __future__ import annotations
@@ -27,7 +36,6 @@ def _exam_id_str(h5: h5py.File, exam_idx: int) -> str:
 
 
 def _plot_beat(ax, graph: GraphSlice, *, title: str | None = None) -> None:
-    """Plot a single reduced beat: line + dots + R-peak marker."""
     t = graph.node_t
     amp = graph.node_x[:, 0]
     sampling_rate = float(graph.sampling_rate)
@@ -52,13 +60,6 @@ def _plot_beat(ax, graph: GraphSlice, *, title: str | None = None) -> None:
 
 
 def _plot_visibility_graph(ax, graph: GraphSlice) -> None:
-    """Draw the visibility graph directly on the signal (edges as chords).
-
-    Uses a single ``LineCollection`` with per-edge color/alpha keyed to edge
-    span (viridis): short chain edges stay faint and recede, long-range
-    visibility bridges stand out. The signal trace + nodes + R-peak guide are
-    overlaid on top.
-    """
     import matplotlib.pyplot as plt
 
     t = np.asarray(graph.node_t, dtype=float)
@@ -120,7 +121,6 @@ def render_beat_figure(
     graph_idx: int,
     method: str | None = None,
 ) -> Figure:
-    """Two panels: reduced beat + visibility graph + metadata strip."""
     import matplotlib.pyplot as plt
 
     graph = GraphSlice.from_hdf5(h5, graph_idx)
@@ -143,7 +143,6 @@ def render_beat_figure(
 
 
 def render_smoke_figure(h5: h5py.File) -> Figure:
-    """Single-graph figure for build-time smoke check (uses graph_idx=0)."""
     if int(h5["graph_exam_index"].shape[0]) == 0:
         raise ValueError("dataset has zero graphs; smoke render impossible")
     return render_beat_figure(h5, graph_idx=0)

@@ -1,8 +1,10 @@
-"""Paired PR-QRS-T definitions on audited delineation support.
+"""PR-QRS-T region intervals on selected-Prominence delineation support.
 
-The four-method path uses the exact DWT/Prominence intersection. The separate
-three-method path uses selected-Prominence completeness alone and never reads a
-DWT record when constructing support.
+:func:`prominence_support_intervals_for_exam` builds the two fixed definitions
+and the Prominence definition on one mask: the units where the selected
+Prominence candidate returned a complete, ordered triplet.
+:func:`prominence_intervals_for_exam` builds Prominence intervals alone under
+one :class:`AvailabilityRule`.
 """
 
 from __future__ import annotations
@@ -13,7 +15,6 @@ from enum import StrEnum
 
 import torch
 
-from explain.delineation import DelineationMethod
 from explain.delineation_qc import DelineationRecord
 from explain.ecg_taxonomy import REGION_ORDER, ECGRegion
 from explain.region_intervention import (
@@ -24,15 +25,13 @@ from explain.region_intervention import (
 
 
 class RegionDefinitionMethod(StrEnum):
-    """Region definitions compared by the common-support robustness suite."""
+    """Region definitions compared on selected-Prominence support."""
 
     FIXED_LEGACY = "fixed_legacy"
     FIXED_STANDARDIZED = "fixed_standardized"
-    DWT = "dwt"
     PROMINENCE = "prominence"
 
 
-METHOD_ORDER: tuple[RegionDefinitionMethod, ...] = tuple(RegionDefinitionMethod)
 PROMINENCE_SUPPORT_METHOD_ORDER = (
     RegionDefinitionMethod.FIXED_LEGACY,
     RegionDefinitionMethod.FIXED_STANDARDIZED,
@@ -46,21 +45,6 @@ class CommonSupportIntervals:
 
     common_mask: torch.Tensor
     intervals: dict[RegionDefinitionMethod, RegionIntervals]
-
-
-def _records_by_graph(
-    records: list[DelineationRecord],
-    *,
-    method: DelineationMethod,
-    candidate: str,
-) -> dict[int, DelineationRecord]:
-    selected = [
-        record for record in records if record.method is method and record.candidate == candidate
-    ]
-    by_graph = {record.graph_idx: record for record in selected}
-    if len(by_graph) != len(selected):
-        raise ValueError(f"duplicate {method.value}/{candidate} records")
-    return by_graph
 
 
 class AvailabilityRule(StrEnum):
@@ -86,7 +70,6 @@ def _region_availability_matrix(records: list[DelineationRecord]) -> torch.Tenso
 
 
 def _broadcast_region_mask(mask: torch.Tensor) -> torch.Tensor:
-    """Expand a per-unit availability mask to one owned column per region."""
     return mask[:, None].expand(-1, len(REGION_ORDER)).contiguous()
 
 
@@ -138,42 +121,19 @@ def prominence_support_intervals_for_exam(
     beat_r_peak_t: torch.Tensor,
     class_name: str,
     sampling_rate: int,
-    selected_prominence_candidate: str,
 ) -> CommonSupportIntervals:
     """Build fixed/Prominence definitions on selected-Prominence support only.
 
-    A graph unit is available exactly when the selected Prominence candidate
-    has a complete, ordered PR/QRS/T triplet. Fixed definitions are restricted
-    to that same mask; no DWT record is read or required. Unsupported units
-    remain intact under every compared method.
+    A graph unit is available exactly when Prominence returned a complete,
+    ordered PR/QRS/T triplet. Fixed definitions are restricted to that same
+    mask. Unsupported units remain intact under every compared method.
     """
-    if not graph_indices or len(set(graph_indices)) != len(graph_indices):
-        raise ValueError("graph_indices must be non-empty and unique")
-    if beat_r_peak_t.shape != (len(graph_indices),):
-        raise ValueError("beat_r_peak_t must align one-to-one with graph_indices")
-    if sampling_rate <= 0:
-        raise ValueError("sampling_rate must be positive")
-    if not selected_prominence_candidate:
-        raise ValueError("selected prominence candidate must be non-empty")
-
-    prominence_by_graph = _records_by_graph(
+    prominence_records = _validated_prominence_records(
         records,
-        method=DelineationMethod.PROMINENCE,
-        candidate=selected_prominence_candidate,
+        graph_indices=graph_indices,
+        beat_r_peak_t=beat_r_peak_t,
+        sampling_rate=sampling_rate,
     )
-    if set(prominence_by_graph) != set(graph_indices):
-        raise ValueError("selected Prominence records do not match the exam graph units")
-    prominence_records = [prominence_by_graph[index] for index in graph_indices]
-    for local_index, record in enumerate(prominence_records):
-        expected_r = (record.r_peak_sample - record.start_sample) / sampling_rate
-        if not math.isclose(
-            float(beat_r_peak_t[local_index]),
-            expected_r,
-            rel_tol=0.0,
-            abs_tol=1e-6,
-        ):
-            raise ValueError(f"stored R timing differs for graph_idx {record.graph_idx}")
-
     available = torch.tensor(
         [record.complete for record in prominence_records],
         dtype=torch.bool,
@@ -211,7 +171,6 @@ def _validated_prominence_records(
     graph_indices: tuple[int, ...],
     beat_r_peak_t: torch.Tensor,
     sampling_rate: int,
-    selected_prominence_candidate: str,
 ) -> list[DelineationRecord]:
     if not graph_indices or len(set(graph_indices)) != len(graph_indices):
         raise ValueError("graph_indices must be non-empty and unique")
@@ -219,15 +178,11 @@ def _validated_prominence_records(
         raise ValueError("beat_r_peak_t must align one-to-one with graph_indices")
     if sampling_rate <= 0:
         raise ValueError("sampling_rate must be positive")
-    if not selected_prominence_candidate:
-        raise ValueError("selected prominence candidate must be non-empty")
-    prominence_by_graph = _records_by_graph(
-        records,
-        method=DelineationMethod.PROMINENCE,
-        candidate=selected_prominence_candidate,
-    )
+    prominence_by_graph = {record.graph_idx: record for record in records}
+    if len(prominence_by_graph) != len(records):
+        raise ValueError("duplicate Prominence records for one graph unit")
     if set(prominence_by_graph) != set(graph_indices):
-        raise ValueError("selected Prominence records do not match the exam graph units")
+        raise ValueError("Prominence records do not match the exam graph units")
     prominence_records = [prominence_by_graph[index] for index in graph_indices]
     for local_index, record in enumerate(prominence_records):
         expected_r = (record.r_peak_sample - record.start_sample) / sampling_rate
@@ -247,7 +202,6 @@ def prominence_intervals_for_exam(
     graph_indices: tuple[int, ...],
     beat_r_peak_t: torch.Tensor,
     sampling_rate: int,
-    selected_prominence_candidate: str,
     availability_rule: AvailabilityRule,
 ) -> RegionIntervals:
     """Build Prominence-delineated intervals under one availability rule.
@@ -262,7 +216,6 @@ def prominence_intervals_for_exam(
         graph_indices=graph_indices,
         beat_r_peak_t=beat_r_peak_t,
         sampling_rate=sampling_rate,
-        selected_prominence_candidate=selected_prominence_candidate,
     )
     rule = AvailabilityRule(availability_rule)
     if rule is AvailabilityRule.BEAT_COMPLETE:

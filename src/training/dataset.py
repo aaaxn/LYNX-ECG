@@ -21,7 +21,6 @@ right tensors when collating multiple exams into one batch.
 from __future__ import annotations
 
 import operator
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,108 +32,12 @@ from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
 from config.train_models import SubgraphRepresentationConfig
-from dataset.schema import require_dataset_contract
-from training.subgraph_representation import materialize_subgraph_representation
-
-_GRAPH_EXAM_INDEX_CHUNK_SIZE = 1_048_576
-
-
-def _stream_graph_exam_boundaries(
-    graph_exam_index: h5py.Dataset,
-    num_exams: int,
-    chunk_size: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Validate ownership and construct per-exam graph boundaries in one pass."""
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
-    if graph_exam_index.ndim != 1 or np.dtype(graph_exam_index.dtype) != np.dtype(np.int64):
-        raise ValueError(
-            "graph_exam_index must be a 1-D int64 dataset; "
-            f"got shape {graph_exam_index.shape}, dtype {graph_exam_index.dtype}"
-        )
-
-    starts = np.full(num_exams, -1, dtype=np.int64)
-    ends = np.full(num_exams, -1, dtype=np.int64)
-    first_value: int | None = None
-    previous: int | None = None
-    range_failure: tuple[int, int] | None = None
-    order_failure: tuple[int, int, int] | None = None
-    first_gap: int | None = None
-
-    for lo in range(0, int(graph_exam_index.shape[0]), chunk_size):
-        hi = min(lo + chunk_size, int(graph_exam_index.shape[0]))
-        values = graph_exam_index[lo:hi]
-        if values.size == 0:
-            continue
-
-        if first_value is None:
-            first_value = int(values[0])
-
-        invalid = (values < 0) | (values >= num_exams)
-        if range_failure is None:
-            invalid_positions = np.flatnonzero(invalid)
-            if invalid_positions.size:
-                offset = int(invalid_positions[0])
-                range_failure = (lo + offset, int(values[offset]))
-
-        cross_chunk_decrease = previous is not None and int(values[0]) < previous
-        decreases = np.flatnonzero(values[1:] < values[:-1])
-        if order_failure is None:
-            if cross_chunk_decrease:
-                order_failure = (lo, previous, int(values[0]))
-            elif decreases.size:
-                offset = int(decreases[0]) + 1
-                order_failure = (lo + offset, int(values[offset - 1]), int(values[offset]))
-
-        if first_gap is None and range_failure is None and order_failure is None:
-            if previous is not None and int(values[0]) > previous + 1:
-                first_gap = previous + 1
-            else:
-                jumps = np.flatnonzero(values[1:] > values[:-1] + 1)
-                if jumps.size:
-                    first_gap = int(values[int(jumps[0])]) + 1
-
-        chunk_is_ordered = not cross_chunk_decrease and decreases.size == 0
-        if not np.any(invalid) and chunk_is_ordered:
-            exam_indices, run_starts, run_counts = np.unique(
-                values, return_index=True, return_counts=True
-            )
-            for exam_index, run_start, run_count in zip(
-                exam_indices, run_starts, run_counts, strict=True
-            ):
-                exam = int(exam_index)
-                global_start = lo + int(run_start)
-                if starts[exam] == -1:
-                    starts[exam] = global_start
-                ends[exam] = global_start + int(run_count)
-
-        previous = int(values[-1])
-
-    if range_failure is not None:
-        pos, value = range_failure
-        raise ValueError(f"graph_exam_index[{pos}]={value} is outside [0, {num_exams})")
-    if order_failure is not None:
-        pos, prior, value = order_failure
-        raise ValueError(
-            "graph_exam_index must be non-decreasing "
-            f"(decreases at graph {pos}: {prior} -> {value})"
-        )
-
-    missing: int | None = None
-    if num_exams > 0:
-        if first_value is None or first_value > 0:
-            missing = 0
-        elif first_gap is not None:
-            missing = first_gap
-        elif previous is not None and previous < num_exams - 1:
-            missing = previous + 1
-    if missing is not None:
-        raise ValueError(
-            "graph_exam_index must cover every exam in "
-            f"[0, {num_exams}); first missing exam index {missing}"
-        )
-
-    return starts, ends
+from dataset.schema import graph_exam_boundaries, require_dataset_contract
+from training.packed_batch import PackedBatch
+from training.subgraph_representation import (
+    materialize_subgraph_representation,
+    validate_stored_graphs,
+)
 
 
 @dataclass(frozen=True)
@@ -166,8 +69,8 @@ class GraphIndexArrays:
         with h5py.File(h5_path, "r") as f:
             require_dataset_contract(f, Path(h5_path))
             num_exams = int(f["exam_id"].shape[0])
-            exam_to_graph_start, exam_to_graph_end = _stream_graph_exam_boundaries(
-                f["graph_exam_index"], num_exams, _GRAPH_EXAM_INDEX_CHUNK_SIZE
+            exam_to_graph_start, exam_to_graph_end = graph_exam_boundaries(
+                f["graph_exam_index"], num_exams
             )
             return cls(
                 edge_attr_names=[str(n) for n in f.attrs["edge_attr_names"]],
@@ -185,8 +88,6 @@ class GraphIndexArrays:
 
 
 class HierData(Data):
-    """``Data`` with custom ``__inc__`` for hierarchical fields."""
-
     def __inc__(self, key: str, value: Any, *args: Any, **kwargs: Any) -> Any:
         if key == "super_edge_index":
             return int(self.subgraph_lead.size(0))
@@ -245,7 +146,9 @@ class ExamGraphDataset(Dataset):
     The HDF5 file is opened lazily per worker so DataLoader with
     ``num_workers > 0`` works correctly (h5py file handles are not safe to share
     across processes). Each served exam validates its stored graph edges and
-    beat ordering once per process.
+    beat ordering once per dataset object. The record of validated items lives
+    in shared memory, so forked DataLoader workers share it: an item that one
+    worker validated is not validated again by another worker in a later epoch.
 
     The four per-graph index arrays (``graph_lead``, ``graph_beat_index``,
     ``graph_node_ptr``, ``graph_edge_ptr``) and the label array are held in a
@@ -270,7 +173,7 @@ class ExamGraphDataset(Dataset):
             instance when constructing multiple views over the same file to
             avoid loading the index arrays multiple times.
         subgraph_representation: immutable load-time topology/edge-attribute
-            policy. The default is the stored visibility adjacency
+            policy. The default is the historical stored visibility adjacency
             with endpoint-derived attributes. Temporal chains are constructed
             independently inside each beat graph before any common
             symmetrization.
@@ -285,8 +188,9 @@ class ExamGraphDataset(Dataset):
             (see :func:`_build_super_edges`). When ``True``, ``__getitem__``
             appends the reverse of every subgraph edge (with negated
             ``delta_t`` / ``delta_y``), making subgraph message passing
-            undirected like the supergraph. Defaults to ``False`` (the stored
-            directed edges).
+            undirected like the supergraph. Defaults to ``False``, which
+            preserves the historical (bit-identical) directed behavior, so every
+            existing checkpoint and result stays reproducible.
     """
 
     def __init__(
@@ -311,8 +215,10 @@ class ExamGraphDataset(Dataset):
         )
         self._h5: h5py.File | None = None
         self._datasets: dict[str, h5py.Dataset] | None = None
-        self._validated_items = np.zeros(self.exam_indices.size, dtype=bool)
-        self._validation_pid: int | None = None
+        # Shared memory, so that forked DataLoader workers write to one record.
+        self._validated_items = (
+            torch.zeros(self.exam_indices.size, dtype=torch.bool).share_memory_().numpy()
+        )
 
         if arrays is None:
             arrays = GraphIndexArrays.from_hdf5(self.h5_path)
@@ -379,8 +285,12 @@ class ExamGraphDataset(Dataset):
     def __len__(self) -> int:
         return int(self.exam_indices.size)
 
+    @property
+    def labels(self) -> np.ndarray:
+        """``[len(self), num_classes]`` multi-hot labels in dataset order."""
+        return self._arrays.exam_labels[self.exam_indices]
+
     def effective_edges_per_exam(self) -> np.ndarray:
-        """Effective edge totals after representation selection and direction policy."""
         if self.subgraph_representation.adjacency == "stored_visibility":
             graph_edge_counts = np.diff(self.graph_edge_ptr)
         else:
@@ -393,14 +303,6 @@ class ExamGraphDataset(Dataset):
             counts = counts * 2
         return counts
 
-    def _needs_invariant_validation(self, item_idx: int) -> bool:
-        """Return whether this view item needs validation in the current process."""
-        current_pid = os.getpid()
-        if self._validation_pid != current_pid:
-            self._validated_items.fill(False)
-            self._validation_pid = current_pid
-        return not bool(self._validated_items[item_idx])
-
     def __getitem__(self, idx: int) -> HierData:
         item_idx = operator.index(idx)
         if item_idx < 0:
@@ -408,7 +310,7 @@ class ExamGraphDataset(Dataset):
         if item_idx < 0 or item_idx >= len(self):
             raise IndexError(f"dataset index out of range: {idx}")
         exam_idx = int(self.exam_indices[item_idx])
-        validate = self._needs_invariant_validation(item_idx)
+        validate = not bool(self._validated_items[item_idx])
         dsets = self.datasets
 
         g_start = int(self.exam_to_graph_start[exam_idx])
@@ -427,14 +329,18 @@ class ExamGraphDataset(Dataset):
         node_t = dsets["node_t"][n_start:n_end]
         local_node_ptr = node_ptr - n_start
 
-        edge_ptr = self.graph_edge_ptr[g_start : g_end + 1]
-        e_start = int(edge_ptr[0])
-        e_end = int(edge_ptr[-1])
-        edge_index = dsets["edge_index"][:, e_start:e_end].astype(np.int64)
-        local_edge_ptr = edge_ptr - e_start
-
-        edge_offsets = np.repeat(local_node_ptr[:-1], np.diff(local_edge_ptr))
-        edge_index = edge_index + edge_offsets[None, :]
+        if self.subgraph_representation.adjacency == "stored_visibility":
+            edge_ptr = self.graph_edge_ptr[g_start : g_end + 1]
+            e_start = int(edge_ptr[0])
+            e_end = int(edge_ptr[-1])
+            edge_index = dsets["edge_index"][:, e_start:e_end].astype(np.int64)
+            local_edge_ptr = edge_ptr - e_start
+            edge_offsets = np.repeat(local_node_ptr[:-1], np.diff(local_edge_ptr))
+            edge_index = edge_index + edge_offsets[None, :]
+        else:
+            # The temporal chain replaces the stored edges, so they are not read.
+            edge_index = np.empty((2, 0), dtype=np.int64)
+            local_edge_ptr = np.zeros(num_subgraphs + 1, dtype=np.int64)
 
         edge_index, edge_attr = materialize_subgraph_representation(
             edge_index,
@@ -470,12 +376,107 @@ class ExamGraphDataset(Dataset):
             y=torch.from_numpy(self._arrays.exam_labels[exam_idx].astype(np.float32)),
         )
 
+    @property
+    def packed(self) -> bool:
+        """True when ``__getitems__`` returns one :class:`PackedBatch`.
+
+        The packed form covers the stored edges with derived attributes and no
+        reversed edges. Every other representation uses PyG collation.
+        """
+        representation = self.subgraph_representation
+        return (
+            representation.adjacency == "stored_visibility"
+            and representation.edge_attributes == "derived"
+            and not self.symmetrize_edges
+            and set(self.edge_attr_names) <= {"delta_t", "delta_y"}
+        )
+
+    def __getitems__(self, indices: list[int]) -> PackedBatch | list[HierData]:
+        """Read one batch. The DataLoader calls this with the positions of a batch.
+
+        A packed dataset returns the stored arrays of the exams, one after the
+        other, with the same first-visit validation as ``__getitem__``.
+        :meth:`PackedBatch.to` builds the batch tensors on the training device.
+        """
+        if not self.packed:
+            return [self[i] for i in indices]
+        dsets = self.datasets
+        exams = self.exam_indices[np.asarray(indices, dtype=np.int64)]
+        g_start = self.exam_to_graph_start[exams]
+        g_end = self.exam_to_graph_end[exams]
+        if np.any(g_end == g_start):
+            bad = int(exams[np.flatnonzero(g_end == g_start)[0]])
+            raise RuntimeError(f"Exam {bad} (id={self.exam_id[bad]!r}) has no subgraphs")
+        n_lo, n_hi = self.graph_node_ptr[g_start], self.graph_node_ptr[g_end]
+        e_lo, e_hi = self.graph_edge_ptr[g_start], self.graph_edge_ptr[g_end]
+        node_at = np.concatenate(([0], np.cumsum(n_hi - n_lo)))
+        edge_at = np.concatenate(([0], np.cumsum(e_hi - e_lo)))
+        graph_at = np.concatenate(([0], np.cumsum(g_end - g_start)))
+
+        node_x = np.empty((node_at[-1], dsets["node_x"].shape[1]), dtype=np.float32)
+        node_t = np.empty(node_at[-1], dtype=np.float32)
+        edge_index = np.empty((2, edge_at[-1]), dtype=dsets["edge_index"].dtype)
+        graph_nodes = np.empty(graph_at[-1], dtype=np.int32)
+        graph_edges = np.empty(graph_at[-1], dtype=np.int32)
+        graph_lead = np.empty(graph_at[-1], dtype=self.graph_lead.dtype)
+        graph_beat = np.empty(graph_at[-1], dtype=self.graph_beat_index.dtype)
+        super_edge_index: list[np.ndarray] = []
+        super_edge_step: list[np.ndarray] = []
+        for k, item_idx in enumerate(indices):
+            nodes = np.s_[node_at[k] : node_at[k + 1]]
+            edges = np.s_[edge_at[k] : edge_at[k + 1]]
+            graphs = np.s_[graph_at[k] : graph_at[k + 1]]
+            dsets["node_x"].read_direct(node_x, np.s_[n_lo[k] : n_hi[k]], nodes)
+            dsets["node_t"].read_direct(node_t, np.s_[n_lo[k] : n_hi[k]], nodes)
+            if e_hi[k] > e_lo[k]:
+                dsets["edge_index"].read_direct(
+                    edge_index, np.s_[:, e_lo[k] : e_hi[k]], np.s_[:, edges]
+                )
+            local_node_ptr = self.graph_node_ptr[g_start[k] : g_end[k] + 1] - n_lo[k]
+            local_edge_ptr = self.graph_edge_ptr[g_start[k] : g_end[k] + 1] - e_lo[k]
+            graph_nodes[graphs] = np.diff(local_node_ptr)
+            graph_edges[graphs] = np.diff(local_edge_ptr)
+            graph_lead[graphs] = self.graph_lead[g_start[k] : g_end[k]]
+            graph_beat[graphs] = self.graph_beat_index[g_start[k] : g_end[k]]
+
+            validate = not bool(self._validated_items[item_idx])
+            if validate:
+                exam_local = edge_index[:, edges].astype(np.int64)
+                exam_local += np.repeat(local_node_ptr[:-1], graph_edges[graphs])[None, :]
+                validate_stored_graphs(
+                    exam_local, local_node_ptr, local_edge_ptr, int(n_hi[k] - n_lo[k])
+                )
+            exam_super_edges, exam_super_step = _build_super_edges(
+                graph_lead[graphs].astype(np.int64),
+                graph_beat[graphs].astype(np.int64),
+                validate=validate,
+            )
+            super_edge_index.append(exam_super_edges + graph_at[k])
+            super_edge_step.append(exam_super_step)
+            if validate:
+                self._validated_items[item_idx] = True
+
+        return PackedBatch(
+            x=torch.from_numpy(node_x),
+            node_t=torch.from_numpy(node_t),
+            edge_index=torch.from_numpy(edge_index),
+            graph_nodes=torch.from_numpy(graph_nodes),
+            graph_edges=torch.from_numpy(graph_edges),
+            graph_lead=torch.from_numpy(graph_lead),
+            graph_beat=torch.from_numpy(graph_beat),
+            exam_graphs=torch.from_numpy((g_end - g_start).astype(np.int32)),
+            super_edge_index=torch.from_numpy(
+                np.concatenate(super_edge_index, axis=1).astype(np.int32)
+            ),
+            super_edge_step=torch.from_numpy(np.concatenate(super_edge_step).astype(np.int8)),
+            y=torch.from_numpy(self._arrays.exam_labels[exams].astype(np.float32).reshape(-1)),
+            edge_attr_names=tuple(self.edge_attr_names),
+        )
+
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_h5"] = None
         state["_datasets"] = None
-        state["_validated_items"] = np.zeros_like(self._validated_items)
-        state["_validation_pid"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:

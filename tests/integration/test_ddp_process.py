@@ -1,5 +1,3 @@
-"""DDP contracts that require real Gloo process groups."""
-
 from __future__ import annotations
 
 import multiprocessing

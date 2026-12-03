@@ -1,11 +1,17 @@
 """PTB-XL loader.
 
-Streams one exam at a time. Reads ``ptbxl_database.csv`` for metadata and
-maps PTB-XL SCP codes onto the CODE 6-class taxonomy (``1dAVb, RBBB, LBBB, SB,
-AF, ST``) by strict code presence, so a CODE-trained checkpoint can be scored
-on PTB-XL as an external evaluation set.
+Streams one exam at a time. Reads ``ptbxl_database.csv`` and
+``scp_statements.csv`` for metadata and labels. Two label spaces are supported
+(``label_mapping``):
 
-Signal data comes from the 500 Hz WFDB records under ``records500/``.
+- ``superclass5`` (default): PTB-XL's native 5-class diagnostic superclass
+  (``NORM, MI, STTC, CD, HYP``), taxonomy ``ptbxl_superclass_v1.0.3``.
+- ``code6_strict``: PTB-XL SCP codes mapped onto the
+  code15 6-class taxonomy (``1dAVb, RBBB, LBBB, SB, AF, ST``), so a CODE-trained
+  checkpoint can be scored on PTB-XL as an external evaluation set.
+
+Signal data comes from WFDB records under ``records100/`` or ``records500/``
+according to the chosen ``sampling_rate``.
 """
 
 from __future__ import annotations
@@ -19,7 +25,12 @@ import numpy as np
 
 from dataset.loaders import CODE_6CLASS_LABEL_NAMES, ExamSample
 
+PTBXL_SUPERCLASS_TAXONOMY = "ptbxl_superclass_v1.0.3"
+PTBXL_SUPERCLASS_NAMES: tuple[str, ...] = ("NORM", "MI", "STTC", "CD", "HYP")
+
 PTBXL_CODE6_STRICT_TAXONOMY = "code6_ptbxl_strict_scp_v1.0.3"
+
+PTBXL_LABEL_MAPPINGS: tuple[str, ...] = ("superclass5", "code6_strict")
 
 _CODE6_STRICT_CODES: dict[str, tuple[str, ...]] = {
     "1dAVb": ("1AVB",),
@@ -52,19 +63,30 @@ def code6_labels_from_scp(scp_codes: dict, mapping: dict[str, tuple[str, ...]]) 
 
 
 class PTBXLLoader:
-    """Iterable loader over the 500 Hz PTB-XL exams."""
+    """Iterable loader over PTB-XL exams at the requested sampling rate."""
 
     def __init__(
         self,
         release_dir: Path,
         sampling_rate: int,
         limit_exams: int | None = None,
+        label_mapping: str = "superclass5",
     ) -> None:
-        if int(sampling_rate) != 500:
-            raise ValueError(f"PTB-XL loader reads the 500 Hz records; got {sampling_rate}")
+        if label_mapping not in PTBXL_LABEL_MAPPINGS:
+            raise ValueError(
+                f"label_mapping must be one of {PTBXL_LABEL_MAPPINGS}, got {label_mapping!r}"
+            )
         self._release_dir = Path(release_dir)
         self.sampling_rate = int(sampling_rate)
         self.limit_exams = limit_exams
+        self.label_mapping = label_mapping
+
+        if label_mapping == "superclass5":
+            self._label_names = PTBXL_SUPERCLASS_NAMES
+            self._label_taxonomy = PTBXL_SUPERCLASS_TAXONOMY
+        else:
+            self._label_names = CODE_6CLASS_LABEL_NAMES
+            self._label_taxonomy = PTBXL_CODE6_STRICT_TAXONOMY
 
     def __len__(self) -> int:
         df = self._metadata_df
@@ -75,21 +97,23 @@ class PTBXLLoader:
         """Fully prepared metadata + per-exam labels, built once per instance.
 
         A pure function of the immutable constructor inputs (``_release_dir``,
-        ``limit_exams``): parsed on first access and cached
+        ``limit_exams``, ``label_mapping``): parsed on first access and cached
         in the instance ``__dict__``, so ``__len__`` and ``__iter__`` share one
         parse instead of re-reading the CSVs on every call. Treat the returned
         frame and its nested arrays as READ-ONLY. ``__len__`` only reads it;
         ``__iter__`` reads rows and copies each cached label array at the
         ``ExamSample`` yield boundary so caller mutation cannot corrupt the
-        cache. Different limits live on different instances, so the cache never
-        crosses them.
+        cache. Different mappings/limits live on different instances, so the
+        cache never crosses them.
         """
         import pandas as pd
 
         db_path = self._release_dir / "ptbxl_database.csv"
-        if not db_path.exists():
+        scp_path = self._release_dir / "scp_statements.csv"
+        if not db_path.exists() or not scp_path.exists():
             raise FileNotFoundError(
-                f"PTB-XL metadata not found under {self._release_dir}; expected ptbxl_database.csv"
+                f"PTB-XL metadata not found under {self._release_dir}; "
+                f"expected ptbxl_database.csv and scp_statements.csv"
             )
 
         df = pd.read_csv(db_path, index_col="ecg_id")
@@ -114,18 +138,50 @@ class PTBXLLoader:
             if bool(np.any(invalid)):
                 raise ValueError(f"PTB-XL metadata column {column!r} contains invalid values")
 
-        mapping = code6_scp_mapping()
-        df["_labels"] = df.scp_codes.apply(lambda scp: code6_labels_from_scp(scp, mapping))
+        df["_labels"] = self._compute_labels(df, scp_path)
         return df
+
+    def _compute_labels(self, df, scp_path: Path):
+        """Per-exam multi-hot label vectors, ordered by ``self._label_names``."""
+        if self.label_mapping == "superclass5":
+            import pandas as pd
+
+            agg = pd.read_csv(scp_path, index_col=0)
+            agg = agg[agg.diagnostic == 1]
+            class_of = agg["diagnostic_class"].to_dict()
+            label_index = {name: i for i, name in enumerate(PTBXL_SUPERCLASS_NAMES)}
+
+            def superclass_multihot(scp_codes: dict) -> np.ndarray:
+                labels = np.zeros(len(PTBXL_SUPERCLASS_NAMES), dtype=np.uint8)
+                for key in scp_codes:
+                    idx = label_index.get(class_of.get(key, ""))
+                    if idx is not None:
+                        labels[idx] = 1
+                return labels
+
+            return df.scp_codes.apply(superclass_multihot)
+
+        mapping = code6_scp_mapping()
+        return df.scp_codes.apply(lambda scp: code6_labels_from_scp(scp, mapping))
 
     def __iter__(self) -> Iterator[ExamSample]:
         import wfdb
 
         df = self._metadata_df
+
+        if self.sampling_rate == 100:
+            filename_col = "filename_lr"
+        elif self.sampling_rate == 500:
+            filename_col = "filename_hr"
+        else:
+            raise ValueError(
+                f"PTB-XL only ships 100 Hz and 500 Hz; got sampling_rate={self.sampling_rate}"
+            )
+
         records_root = self._release_dir
 
         for ecg_id, row in df.iterrows():
-            relative = row["filename_hr"]
+            relative = row[filename_col]
             wfdb_path = (records_root / relative).with_suffix("")
             record = wfdb.rdrecord(str(wfdb_path))
             sig = np.asarray(record.p_signal, dtype=np.float32).T
@@ -135,8 +191,8 @@ class PTBXLLoader:
                 patient_id=str(int(row["patient_id"])),
                 strat_fold=int(row["strat_fold"]),
                 labels=np.asarray(row["_labels"], dtype=np.uint8).copy(),
-                label_names=CODE_6CLASS_LABEL_NAMES,
-                label_taxonomy=PTBXL_CODE6_STRICT_TAXONOMY,
+                label_names=self._label_names,
+                label_taxonomy=self._label_taxonomy,
                 signal=sig,
                 sampling_rate=self.sampling_rate,
             )

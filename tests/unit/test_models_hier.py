@@ -1,5 +1,3 @@
-"""Unit tests for HierGNNModel, end-to-end forward + backward with a tiny batch."""
-
 from __future__ import annotations
 
 import pytest
@@ -103,26 +101,7 @@ def test_hier_model_backward_updates_params():
     assert any(g.abs().sum() > 0 for g in grads)
 
 
-def test_hier_model_lead_mask_handles_absent_leads():
-    """Exam 1 only has lead 0. The inter-lead pool must not mix in absent leads."""
-    torch.manual_seed(0)
-    model = HierGNNModel(
-        num_classes=3,
-        num_leads=4,
-        hidden_channels=16,
-        beat_encoder_layers=1,
-        beat_encoder_mlp_hidden=16,
-        gatv2_heads=2,
-        gatv2_layers=1,
-    )
-    batch = _hand_batch(num_classes=3, num_leads=4)
-    out = model(**batch)
-    assert out.logits.shape == (2, 3)
-    assert torch.isfinite(out.logits).all()
-
-
 def test_inter_lead_pool_ignores_absent_lead_rows():
-    """Perturbing the rows of absent leads must not change the exam embedding."""
     torch.manual_seed(0)
     model = HierGNNModel(num_classes=3, num_leads=4, hidden_channels=16, beat_encoder_layers=1)
     model.eval()
@@ -146,7 +125,6 @@ def test_inter_lead_pool_ignores_absent_lead_rows():
 
 
 def test_intra_lead_pool_presence_mask_handles_duplicate_subgraphs():
-    """Multiple subgraphs in the same (exam, lead) slot must not corrupt the mask."""
     torch.manual_seed(0)
     model = HierGNNModel(num_classes=3, num_leads=4, hidden_channels=16, beat_encoder_layers=1)
     model.eval()
@@ -198,7 +176,6 @@ def test_intra_lead_gate_matches_attentional_aggregation():
 
 
 def test_hier_model_return_attention_invariance_and_shapes():
-    """return_attention surfaces faithful maps WITHOUT changing the logits."""
     torch.manual_seed(0)
     num_classes, num_leads = 5, 3
     model = HierGNNModel(

@@ -3,7 +3,7 @@
 For every CODE-Test exam, the eight structural-deletion states are evaluated
 once per availability rule, and the three morphology-class outputs are read
 from the same forward pass because Prominence intervals are class-independent.
-``beat_complete`` is all-or-nothing support (a beat needs all three regions);
+``beat_complete`` keeps all-or-nothing support;
 ``per_region`` lets a beat missing only its T contribute its PR and its QRS.
 The two rules attenuate in opposite directions, so paired reports bracket the
 region effects from both sides.
@@ -12,18 +12,16 @@ region effects from both sides.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any, Literal, NamedTuple, Self
+from typing import Annotated, Any, NamedTuple, Self
 
 import h5py
 import numpy as np
 import torch
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from config.train_models import load_train_preset
 from dataset.schema import decode_vlen_str
-from ecg_artifact_io import sha256_file, staged_artifact
+from ecg_artifact_io import staged_artifact
 from explain.coalition import (
     EIGHT_STATE_ORDER,
     evaluate_eight_state_coalitions_multiclass,
@@ -31,24 +29,18 @@ from explain.coalition import (
 )
 from explain.coalition_workflow import CoalitionStateModel, build_coalition_state_models
 from explain.common_support import AvailabilityRule, prominence_intervals_for_exam
-from explain.delineation import DelineationMethod
-from explain.delineation_qc import DelineationRecord, ProminenceParameters
+from explain.delineation_qc import DelineationRecord
 from explain.delineation_workflow import DelineationQCReport, LabelDefinedCohorts
 from explain.ecg_taxonomy import MORPHOLOGY_CLASSES, REGION_ORDER, REGION_PAIR_STATE_ORDER
 from explain.ecg_timing import exam_timing
 from explain.region_intervention import graph_local_region_masks
-from explain.report import (
-    ArtifactPathBinding,
-    DatasetBinding,
-    DatasetFingerprintModel,
-    RepresentationBinding,
-)
-from explain.report_contracts import ReportProducer, SharedReportValue
 from models.hier_model import HierGNNModel
-from training.checkpoint import resolve_subgraph_representation, resolve_symmetrize_edges
+from training.checkpoint import require_checkpoint_thresholds
 from training.dataset import ExamGraphDataset
 from training.hdf5_meta import HDF5Meta
 from training.inference import single_exam_inputs
+from training.metrics import positive_calls
+from training.run_summary import read_preset_snapshot_seed
 
 AVAILABILITY_RULE_ORDER: tuple[AvailabilityRule, ...] = (
     AvailabilityRule.BEAT_COMPLETE,
@@ -57,8 +49,6 @@ AVAILABILITY_RULE_ORDER: tuple[AvailabilityRule, ...] = (
 
 
 class ControlShapleyScaleModel(BaseModel):
-    """Exact three-region Shapley values on one model-output scale."""
-
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     contributions: dict[str, float]
@@ -94,8 +84,6 @@ class ControlShapleyScaleModel(BaseModel):
 
 
 class ClassShapleyModel(BaseModel):
-    """Exact Shapley allocations for one class, or the reason they are absent."""
-
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     class_name: str
@@ -112,8 +100,6 @@ class ClassShapleyModel(BaseModel):
 
 
 class ClassStateScoreModel(BaseModel):
-    """One class's output for one coalition state."""
-
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     class_name: str
@@ -151,8 +137,6 @@ class MulticlassStateModel(BaseModel):
 
 
 class AvailabilityRuleResult(BaseModel):
-    """One exam's eight-state game under one availability rule."""
-
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     availability_rule: AvailabilityRule
@@ -194,15 +178,12 @@ class AvailabilityRuleResult(BaseModel):
         return self
 
 
-DECISION_THRESHOLD = 0.5
-
-
 class ClassVerdict(NamedTuple):
     """One class's verdict under one availability rule.
 
     ``contributions`` and ``winner`` are ``None`` when the eight-state game is
-    undefined for the class. ``correct`` conditions the intact probability on
-    :data:`DECISION_THRESHOLD`.
+    undefined for the class. ``correct`` is the intact positive call at the
+    checkpoint's val-tuned threshold for the class.
     """
 
     intact_probability: float | None
@@ -211,12 +192,14 @@ class ClassVerdict(NamedTuple):
     winner: str | None
 
 
-def class_verdict(rule_result: AvailabilityRuleResult, class_name: str) -> ClassVerdict:
+def class_verdict(
+    rule_result: AvailabilityRuleResult, class_name: str, threshold: float
+) -> ClassVerdict:
     """Read one class's winner and correctness off one availability-rule result."""
     shapley = next(entry for entry in rule_result.shapley if entry.class_name == class_name)
     intact_state = next(state for state in rule_result.states if state.structural.state == "intact")
     intact = next(score for score in intact_state.class_scores if score.class_name == class_name)
-    correct = intact.probability is not None and intact.probability >= DECISION_THRESHOLD
+    correct = intact.logit is not None and bool(positive_calls(intact.logit, threshold))
     if shapley.logit is None:
         return ClassVerdict(intact.probability, correct, None, None)
     contributions = dict(shapley.logit.contributions)
@@ -225,8 +208,6 @@ def class_verdict(rule_result: AvailabilityRuleResult, class_name: str) -> Class
 
 
 class ProminenceShapleyExamResult(BaseModel):
-    """All availability rules for one exam."""
-
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     exam_index: Annotated[int, Field(ge=0)]
@@ -247,60 +228,27 @@ class ProminenceShapleyExamResult(BaseModel):
         return self
 
     def rule_result(self, rule: AvailabilityRule) -> AvailabilityRuleResult:
-        """Return this exam's result under one availability rule."""
         return next(result for result in self.rules if result.availability_rule is rule)
 
 
 class ProminenceAvailabilityShapleyReport(BaseModel):
-    """One seed's all-exam Prominence Shapley report under both rules."""
-
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    producer: Literal[ReportProducer.PROMINENCE_AVAILABILITY_SHAPLEY]
     seed: Annotated[int, Field(ge=0)]
     checkpoint_path: str
-    checkpoint_sha256: str
-    training_preset_path: str
-    training_preset_sha256: str
-    dataset: DatasetBinding
-    dataset_hdf5_sha256: str
-    delineation_qc_report: ArtifactPathBinding
-    delineation_qc_report_sha256: str
-    representation: RepresentationBinding
     class_order: list[str]
+    decision_thresholds: dict[str, Annotated[float, Field(ge=0, le=1)]]
     target_classes: list[str]
     availability_rule_order: list[AvailabilityRule]
     state_order: list[str]
-    game: Literal[SharedReportValue.EXACT_EIGHT_STATE_DELETION]
-    effect_definition: Literal[SharedReportValue.SCORE_DROP]
-    primary_scale: Literal["logit"]
-    selected_prominence_candidate: Annotated[str, Field(min_length=1)]
-    selected_prominence_parameters: ProminenceParameters
-    support_definition: Literal["selected_prominence_landmarks_per_availability_rule"]
-    no_imputation_policy: Literal["units_outside_each_rule_support_remain_intact"]
-    availability_bias_note: Literal[
-        "beat_complete_dilutes_all_regions_of_unmarked_beats_per_region_deletes_t_from_fewer_beats"
-    ]
     n_dataset_exams: Annotated[int, Field(gt=0)]
     label_defined_cohorts: LabelDefinedCohorts
     exams: list[ProminenceShapleyExamResult]
 
-    @field_validator(
-        "checkpoint_sha256",
-        "training_preset_sha256",
-        "dataset_hdf5_sha256",
-        "delineation_qc_report_sha256",
-    )
-    @classmethod
-    def _sha256_digest(cls, value: str) -> str:
-        if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
-            raise ValueError("source digests must be lowercase SHA-256")
-        return value
-
     @model_validator(mode="after")
     def _consistent_report(self) -> Self:
-        if self.class_order != self.dataset.fingerprint.class_names:
-            raise ValueError("class_order must match the dataset fingerprint")
+        if list(self.decision_thresholds) != self.class_order:
+            raise ValueError("decision_thresholds must map every class in class_order, in order")
         if self.target_classes != list(MORPHOLOGY_CLASSES):
             raise ValueError("target classes must be the canonical morphology classes")
         if self.availability_rule_order != list(AVAILABILITY_RULE_ORDER):
@@ -317,18 +265,12 @@ def _prominence_records_by_exam(
     h5: h5py.File,
     report: DelineationQCReport,
 ) -> tuple[np.ndarray, dict[int, list[DelineationRecord]]]:
-    """Validate and index the selected Prominence records over every exam."""
     if report.exam_scope != "all_exams":
         raise ValueError("availability Shapley requires the all-exam delineation QC")
     hdf5_path = str(Path(h5.filename).resolve())
     if hdf5_path != report.dataset.path:
         raise ValueError("open HDF5 differs from the delineation QC dataset")
-    candidate = report.config.selected_prominence_candidate
-    records = [
-        record
-        for record in report.records
-        if record.method is DelineationMethod.PROMINENCE and record.candidate == candidate
-    ]
+    records = report.records
     graph_exam = np.asarray(h5["graph_exam_index"][:], dtype=np.int64)
     graph_indices = [record.graph_idx for record in records]
     if len(graph_indices) != len(set(graph_indices)) or set(graph_indices) != set(
@@ -347,13 +289,9 @@ def analyze_prominence_availability_seed(
     h5: h5py.File,
     delineation_report: DelineationQCReport,
     *,
-    delineation_qc_path: Path,
-    delineation_qc_report_sha256: str,
     checkpoint_path: Path,
-    checkpoint_sha256: str,
     checkpoint_state: dict[str, Any],
     dataset_meta: HDF5Meta,
-    dataset_hdf5_sha256: str,
     seed: int,
     device: torch.device,
     show_progress: bool = False,
@@ -361,30 +299,16 @@ def analyze_prominence_availability_seed(
     """Evaluate both availability rules over every exam for one checkpoint."""
     if seed < 0:
         raise ValueError("seed must be non-negative")
-    delineation_qc_path = delineation_qc_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
-    dataset_path = Path(delineation_report.dataset.path)
-    training_preset_path = checkpoint_path.parent / "preset.json"
-    expected_sources = {
-        delineation_qc_path: delineation_qc_report_sha256,
-        checkpoint_path: checkpoint_sha256,
-        dataset_path: dataset_hdf5_sha256,
-    }
-    for path, expected_digest in expected_sources.items():
-        if sha256_file(path) != expected_digest:
-            raise ValueError(f"source bytes changed before availability analysis: {path}")
-    training_preset_sha256 = sha256_file(training_preset_path)
-    training_preset = load_train_preset(training_preset_path)
-    if training_preset.optim.seed != seed:
-        raise ValueError(
-            f"declared seed {seed} differs from training preset seed {training_preset.optim.seed}"
-        )
-    fingerprint = DatasetFingerprintModel(**asdict(dataset_meta.fingerprint))
-    if delineation_report.dataset.fingerprint != fingerprint:
+    training_seed = read_preset_snapshot_seed(checkpoint_path.parent / "preset.json")
+    if training_seed != seed:
+        raise ValueError(f"declared seed {seed} differs from training preset seed {training_seed}")
+    if delineation_report.dataset.fingerprint != dataset_meta.fingerprint:
         raise ValueError("checkpoint-compatible dataset differs from delineation QC")
     class_names = list(dataset_meta.class_names)
     if class_names != [str(name) for name in h5.attrs["exam_label_names"]]:
         raise ValueError("HDF5 class order differs from validated dataset metadata")
+    thresholds = require_checkpoint_thresholds(checkpoint_state, num_classes=len(class_names))
     cohorts = delineation_report.dataset.label_defined_cohorts
     if cohorts is None:
         raise ValueError("all-exam delineation QC must bind label-defined cohorts")
@@ -393,7 +317,6 @@ def analyze_prominence_availability_seed(
     labels = np.asarray(h5["exam_labels"][:], dtype=np.int64)
     exam_ids = h5["exam_id"][:]
     sampling_rate = int(h5.attrs["sampling_rate"])
-    candidate = delineation_report.config.selected_prominence_candidate
     class_indices = tuple(class_names.index(name) for name in MORPHOLOGY_CLASSES)
 
     total_exams = int(labels.shape[0])
@@ -417,7 +340,6 @@ def analyze_prominence_availability_seed(
                 graph_indices=graph_indices,
                 beat_r_peak_t=timing.beat_r_peak_t,
                 sampling_rate=sampling_rate,
-                selected_prominence_candidate=candidate,
                 availability_rule=rule,
             )
             masks = graph_local_region_masks(timing.node_t, timing.node_beat, intervals)
@@ -494,37 +416,16 @@ def analyze_prominence_availability_seed(
             )
         )
 
-    representation = RepresentationBinding(
-        subgraph_representation=resolve_subgraph_representation(checkpoint_state),
-        symmetrize_edges=resolve_symmetrize_edges(checkpoint_state),
-    )
     return ProminenceAvailabilityShapleyReport(
-        producer=ReportProducer.PROMINENCE_AVAILABILITY_SHAPLEY,
         seed=seed,
         checkpoint_path=str(checkpoint_path),
-        checkpoint_sha256=checkpoint_sha256,
-        training_preset_path=str(training_preset_path.resolve()),
-        training_preset_sha256=training_preset_sha256,
-        dataset=DatasetBinding(path=str(dataset_path), fingerprint=fingerprint),
-        dataset_hdf5_sha256=dataset_hdf5_sha256,
-        delineation_qc_report=ArtifactPathBinding(path=str(delineation_qc_path)),
-        delineation_qc_report_sha256=delineation_qc_report_sha256,
-        representation=representation,
         class_order=class_names,
+        decision_thresholds={
+            name: float(value) for name, value in zip(class_names, thresholds, strict=True)
+        },
         target_classes=list(MORPHOLOGY_CLASSES),
         availability_rule_order=list(AVAILABILITY_RULE_ORDER),
         state_order=list(EIGHT_STATE_ORDER),
-        game=SharedReportValue.EXACT_EIGHT_STATE_DELETION,
-        effect_definition=SharedReportValue.SCORE_DROP,
-        primary_scale="logit",
-        selected_prominence_candidate=candidate,
-        selected_prominence_parameters=delineation_report.config.selected_prominence_kwargs,
-        support_definition="selected_prominence_landmarks_per_availability_rule",
-        no_imputation_policy="units_outside_each_rule_support_remain_intact",
-        availability_bias_note=(
-            "beat_complete_dilutes_all_regions_of_unmarked_beats_"
-            "per_region_deletes_t_from_fewer_beats"
-        ),
         n_dataset_exams=total_exams,
         label_defined_cohorts=cohorts,
         exams=exams,

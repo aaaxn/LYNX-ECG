@@ -1,7 +1,7 @@
 """Structural deletion (occlusion) for *causal* importance tests.
 
-A feature-baseline perturbation "removes" a node by overwriting its features
-with the Integrated-Gradients baseline while keeping its edges. That
+Faithfulness (:mod:`explain.faithfulness`) "removes" a node by overwriting its
+features with the Integrated-Gradients baseline while keeping its edges. That
 perturbation scales with the node's feature magnitude, so a near-isoelectric
 node (tiny amplitude) is barely perturbed no matter how much the model relies on
 it. For a causal region test -- "does the 1dAVb logit depend on the PR-interval
@@ -28,6 +28,8 @@ This module deletes *structurally* instead, at two granularities:
 - :func:`delete_nodes_with_cascade` composes those two operations for region
   coalitions: any fully emptied lead-beat subgraph is removed deliberately,
   then partial node deletion is applied to the surviving subgraphs.
+  :func:`lead_occlusion_curve` builds a whole-lead deletion/insertion curve
+  from the subgraph primitive.
 
 A node's (or subgraph's) presence in the graph does not depend on its
 amplitude, so both interventions are amplitude-independent -- exactly what a
@@ -82,7 +84,6 @@ class CascadingNodeDeletionResult:
     inputs: dict[str, Any]
     removed_nodes: int
     removed_subgraphs: int
-    removed_subgraph_ids: torch.Tensor
 
 
 def _validated_node_remove_mask(
@@ -90,7 +91,6 @@ def _validated_node_remove_mask(
     inputs: dict[str, Any],
     remove_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Validate a node-removal request and move its mask to the graph device."""
     validate_input_keys(inputs)
     x: torch.Tensor = inputs["x"]
     if remove_mask.shape != (x.shape[0],):
@@ -108,7 +108,6 @@ def _emptied_subgraph_ids(
     keep_nodes: torch.Tensor,
     num_subgraphs: int,
 ) -> torch.Tensor:
-    """Return subgraph ids with no nodes selected by ``keep_nodes``."""
     kept_per_subgraph = torch.bincount(subgraph_node_batch[keep_nodes], minlength=num_subgraphs)
     return (kept_per_subgraph == 0).nonzero(as_tuple=False).flatten()
 
@@ -237,7 +236,8 @@ def delete_subgraphs(
     forbids leaving any subgraph with zero nodes -- exactly the operation this
     function performs on purpose. Use :func:`delete_nodes` to remove some nodes
     from within one or more subgraphs while every subgraph survives; use this
-    function to remove whole subgraphs (e.g. every beat of a lead).
+    function to remove whole subgraphs (e.g. every beat of a lead, for
+    :func:`lead_occlusion_curve`).
 
     Raises :class:`EmptyExamError` if the deletion would leave any exam with
     zero surviving subgraphs.
@@ -319,9 +319,6 @@ def delete_nodes_with_cascade(
     removed via :func:`delete_nodes`. The operation raises
     :class:`EmptyExamError` if the cascade would remove every subgraph of any
     exam.
-
-    ``removed_subgraph_ids`` contains the original pre-deletion subgraph ids,
-    preserving an audit trail across relabelling.
     """
     remove = _validated_node_remove_mask(model, inputs, remove_mask)
     sgnb: torch.Tensor = inputs["subgraph_node_batch"]
@@ -343,7 +340,6 @@ def delete_nodes_with_cascade(
         inputs=deleted_inputs,
         removed_nodes=int(remove.sum().item()),
         removed_subgraphs=int(emptied_ids.numel()),
-        removed_subgraph_ids=emptied_ids,
     )
 
 

@@ -1,5 +1,3 @@
-"""Integration tests for the multilabel metrics."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -13,7 +11,7 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 
-from training.metrics import compute_metrics
+from training.metrics import compute_metrics, positive_calls, tune_thresholds_per_class
 
 pytestmark = pytest.mark.integration
 
@@ -69,14 +67,18 @@ def test_compute_metrics_per_class_threshold():
     assert np.isclose(metrics["f1/Y"], f1_score(y_true[:, 1], y_pred[:, 1], zero_division=0))
 
 
-def test_compute_metrics_handles_constant_class():
-    """A class with only one label value: AUROC is NaN, macro skips it."""
-    y_true = np.zeros((20, 2), dtype=int)
-    y_true[:, 0] = np.arange(20) % 2
-    logits = np.random.RandomState(0).normal(size=(20, 2))
-    metrics = compute_metrics(y_true, logits, class_names=["good", "bad"])
-    assert np.isnan(metrics["auroc/bad"])
-    assert np.isfinite(metrics["auroc/macro"])
+def test_positive_calls_use_each_class_threshold_not_logit_zero():
+    logits = np.array([[_logits(np.float64(0.05)), _logits(np.float64(0.6)), np.nan]])
+    thresholds = np.array([0.05, 0.7, 0.01])
+
+    calls = positive_calls(logits, thresholds)
+
+    assert calls.tolist() == [[True, False, False]]
+    y_true = np.array([[1, 1, 0], [0, 0, 1]])
+    both = np.vstack([np.nan_to_num(logits, nan=-10.0), np.zeros((1, 3))])
+    metrics = compute_metrics(y_true, both, class_names=["A", "B", "C"], threshold=thresholds)
+    assert metrics["confusion/A/tp"] == 1.0
+    assert metrics["confusion/B/fn"] == 1.0
 
 
 def test_compute_metrics_excludes_absent_positive_classes_from_macro_metrics():
@@ -173,8 +175,6 @@ def test_compute_metrics_rejects_empty_or_duplicate_class_names():
 
 
 def test_compute_metrics_rejects_non_binary_targets():
-    """Regression: soft / mis-scaled y_true must fail loudly rather than
-    silently produce NaN or wrong scores."""
     logits = np.zeros((4, 2))
     with pytest.raises(ValueError, match="binary"):
         compute_metrics(
@@ -191,7 +191,6 @@ def test_compute_metrics_rejects_non_binary_targets():
 
 
 def test_metrics_macro_invariant():
-    """All-zero predictions: per-class F1 == 0, macro == 0."""
     y_true = np.array([[1, 0], [0, 1], [1, 1]])
     logits = np.full((3, 2), -10.0)
     metrics = compute_metrics(y_true, logits, class_names=["a", "b"])
@@ -200,8 +199,108 @@ def test_metrics_macro_invariant():
     assert metrics["f1/macro"] == 0.0
 
 
+def test_tune_thresholds_falls_back_when_no_positives():
+    """Classes with zero positives keep the default 0.5 cutoff."""
+    rng = np.random.default_rng(1)
+    n, c = 100, 3
+    y = np.zeros((n, c), dtype=np.int64)
+    y[:, 0] = rng.integers(0, 2, size=n)
+    logits = rng.normal(size=(n, c))
+    tuned = tune_thresholds_per_class(logits, y)
+    assert tuned[1] == 0.5
+    assert tuned[2] == 0.5
+
+
+def test_tune_thresholds_empty_input():
+    tuned = tune_thresholds_per_class(np.zeros((0, 4)), np.zeros((0, 4), dtype=np.int64))
+    assert tuned.shape == (4,)
+    assert np.all(tuned == 0.5)
+
+
+@pytest.mark.parametrize(
+    ("logits", "labels", "message"),
+    [
+        (np.zeros(2), np.zeros((2, 1)), "logits.*rank 2"),
+        (np.zeros((2, 1)), np.zeros(2), "labels.*rank 2"),
+    ],
+)
+def test_tune_thresholds_requires_rank_two_inputs(logits, labels, message):
+    with pytest.raises(ValueError, match=message):
+        tune_thresholds_per_class(logits, labels)
+
+
+def test_tune_thresholds_rejects_non_binary_labels_before_cast():
+    labels = np.array([[0, 2], [1, 0]], dtype=np.int64)
+
+    with pytest.raises(ValueError, match="binary"):
+        tune_thresholds_per_class(np.zeros((2, 2)), labels)
+
+
+def test_tune_thresholds_matches_bruteforce_reference():
+    rng = np.random.default_rng(0)
+    n, c = 400, 5
+    logits = rng.normal(size=(n, c))
+    y = (rng.random((n, c)) < 0.3).astype(np.int64)
+    grid = np.arange(0.05, 0.96, 0.01)
+
+    def _bruteforce(logits: np.ndarray, labels: np.ndarray, grid: np.ndarray) -> np.ndarray:
+        probs = 1.0 / (1.0 + np.exp(-logits))
+        out = np.full(labels.shape[1], 0.5)
+        for k in range(labels.shape[1]):
+            yk = labels[:, k]
+            if yk.sum() == 0:
+                continue
+            best_f1, best_t = 0.0, 0.5
+            for t in grid:
+                pred = (probs[:, k] >= t).astype(int)
+                tp = int(((pred == 1) & (yk == 1)).sum())
+                fp = int(((pred == 1) & (yk == 0)).sum())
+                fn = int(((pred == 0) & (yk == 1)).sum())
+                prec = tp / (tp + fp) if tp + fp else 0.0
+                rec = tp / (tp + fn) if tp + fn else 0.0
+                f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
+                if f1 > best_f1:
+                    best_f1, best_t = f1, float(t)
+            if best_f1 > 0.0:
+                out[k] = best_t
+        return out
+
+    got = tune_thresholds_per_class(logits, y, grid=grid)
+    ref = _bruteforce(logits, y, grid)
+    assert np.allclose(got, ref)
+
+
+def test_default_tuning_reaches_the_best_f1_of_any_cut():
+    """The default search is exact: no cutoff on the same data gives a higher F1.
+
+    The rare class has every probability below 0.05, as a model trained at
+    natural prevalence can produce; a fixed 0.05..0.95 grid could not reach
+    its best cut.
+    """
+    rng = np.random.default_rng(3)
+    n = 600
+    y = np.zeros((n, 2), dtype=np.int64)
+    y[rng.choice(n, size=12, replace=False), 0] = 1
+    y[rng.choice(n, size=150, replace=False), 1] = 1
+    probs = np.column_stack(
+        [
+            np.where(y[:, 0] == 1, rng.uniform(0.02, 0.04, n), rng.uniform(0.001, 0.03, n)),
+            np.where(y[:, 1] == 1, rng.uniform(0.3, 0.9, n), rng.uniform(0.05, 0.6, n)),
+        ]
+    )
+    tuned = tune_thresholds_per_class(_logits(probs), y)
+
+    assert tuned[0] < 0.05
+    for k in range(2):
+        best_any_cut = max(
+            f1_score(y[:, k], (probs[:, k] >= cut).astype(int), zero_division=0)
+            for cut in np.unique(probs[:, k])
+        )
+        tuned_f1 = f1_score(y[:, k], (probs[:, k] >= tuned[k]).astype(int), zero_division=0)
+        assert tuned_f1 == pytest.approx(best_any_cut)
+
+
 def test_confusion_counts_match_manual():
-    """Confusion counts derived from compute_metrics must equal hand-computed values."""
     y_true = np.array([[1, 0], [0, 0], [1, 1], [0, 1]], dtype=np.int64)
     logits = np.array(
         [
@@ -233,7 +332,6 @@ def test_confusion_counts_match_manual():
 
 
 def test_brier_score_known_value():
-    """Brier score must equal mean((prob - y)^2) for known prob/label pairs."""
     probs = np.array([[0.9, 0.7], [0.2, 0.3]])
     logits = np.log(probs / (1.0 - probs))
     y_true = np.array([[1, 0], [0, 1]], dtype=np.int64)

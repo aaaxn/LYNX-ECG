@@ -41,14 +41,16 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
-from torch_geometric.loader import DataLoader as PyGDataLoader
+from torch.utils.data import DataLoader
 
 from config.train_models import TrainPreset, load_train_preset
 from training.hdf5_meta import read_hdf5_meta
 from training.inference import batch_to_forward_kwargs, bf16_autocast, forward_batch
 from training.loaders import build_datasets, build_loaders_from_datasets
+from training.loss_builder import build_train_criterion
 from training.splits import resolve_splits
 from training.train import build_optimizer, configure_matmul_precision, run_training_step
 
@@ -158,7 +160,7 @@ def _train_step(
     run_training_step(model, optimizer, batch, device, loss_fn, grad_clip_norm)
 
 
-def _fetch_batch_pool(loader: PyGDataLoader, pool_size: int) -> list[Any]:
+def _fetch_batch_pool(loader: DataLoader, pool_size: int) -> list[Any]:
     pool = list(itertools.islice(iter(loader), pool_size))
     if len(pool) < pool_size:
         raise RuntimeError(
@@ -201,48 +203,39 @@ class _LoaderFactory:
         self.num_workers = num_workers
         splits = resolve_splits(preset, meta)
         self.train_idx = splits.train_idx
-        self.exam_labels = meta.exam_labels
         self.train_ds, self.val_ds, self.test_ds = build_datasets(
             dataset_path=Path(preset.dataset_path),
             num_leads=meta.num_leads,
             train_idx=splits.train_idx,
             val_idx=splits.val_idx,
             test_idx=splits.test_idx,
-            test_dataset_path=(
-                Path(preset.test_dataset_path) if preset.test_dataset_path else None
-            ),
+            test_dataset_path=Path(preset.test_dataset_path),
             symmetrize_edges=preset.symmetrize_edges,
+            subgraph_representation=preset.subgraph_representation,
         )
 
-    def train_loader(self, batch_size: int, *, epoch: int) -> PyGDataLoader:
-        train_loader, _, _ = build_loaders_from_datasets(
+    def _loaders(self, batch_size: int) -> tuple[DataLoader, DataLoader, DataLoader]:
+        return build_loaders_from_datasets(
             train_ds=self.train_ds,
             val_ds=self.val_ds,
             test_ds=self.test_ds,
-            train_idx=self.train_idx,
-            exam_labels=self.exam_labels,
-            sampling=self.preset.sampling,
             batch_size=batch_size,
             num_workers=self.num_workers,
             distributed=False,
             seed=self.preset.optim.seed,
             device=self.device,
             shuffle_block_exams=self.preset.optim.shuffle_block_exams,
+            sampling=self.preset.sampling,
         )
+
+    def train_loader(self, batch_size: int, *, epoch: int) -> DataLoader:
+        train_loader = self._loaders(batch_size)[0]
         if hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
             train_loader.sampler.set_epoch(epoch)
         return train_loader
 
-    def val_loader(self, batch_size: int) -> PyGDataLoader:
-        kwargs: dict[str, Any] = {
-            "batch_size": batch_size,
-            "num_workers": self.num_workers,
-            "pin_memory": self.device.type == "cuda",
-            "shuffle": False,
-        }
-        if self.num_workers > 0:
-            kwargs.update({"persistent_workers": True, "prefetch_factor": 4})
-        return PyGDataLoader(self.val_ds, **kwargs)
+    def val_loader(self, batch_size: int) -> DataLoader:
+        return self._loaders(batch_size)[1]
 
 
 def bench_loader(factory: _LoaderFactory, batch_size: int, n_batches: int) -> dict[str, Any]:
@@ -293,7 +286,12 @@ def bench_step(
     if use_compile:
         model = torch.compile(model, dynamic=True)
     optimizer = _build_optimizer(model, preset, device)
-    loss_fn = nn.BCEWithLogitsLoss()
+    loss_fn = build_train_criterion(
+        loss_cfg=preset.loss,
+        train_pos_counts=meta.exam_labels[factory.train_idx].sum(axis=0).astype(np.int64),
+        train_total=int(factory.train_idx.size),
+        device=device,
+    )
     model.train()
 
     cycle = itertools.cycle(pool)
@@ -331,7 +329,12 @@ def bench_e2e(
     if use_compile:
         model = torch.compile(model, dynamic=True)
     optimizer = _build_optimizer(model, preset, device)
-    loss_fn = nn.BCEWithLogitsLoss()
+    loss_fn = build_train_criterion(
+        loss_cfg=preset.loss,
+        train_pos_counts=meta.exam_labels[factory.train_idx].sum(axis=0).astype(np.int64),
+        train_total=int(factory.train_idx.size),
+        device=device,
+    )
     model.train()
 
     loader = factory.train_loader(batch_size, epoch=2)
@@ -411,7 +414,6 @@ def bench_parity(
     device: torch.device,
     n_batches: int = 4,
 ) -> dict[str, Any]:
-    """Compare eager vs compiled logits on identical weights and inputs."""
     eager = _build_model(preset, meta.num_classes, meta.num_leads, device)
     compiled_base = _build_model(preset, meta.num_classes, meta.num_leads, device)
     compiled_base.load_state_dict(eager.state_dict())

@@ -8,8 +8,8 @@ Conventions:
 - The first beat starts at sample 0; the last beat ends at the final sample
   of the signal. Both are tagged with non-zero ``boundary_type``.
 - ``r_peak_local_idx`` is the position of the R-peak inside the beat
-  (``r_peak_sample - start_sample``); ``reduce_turning_points`` always keeps
-  it as a node.
+  (``r_peak_sample - start_sample``); used directly as the anchor index by
+  ``reduce_pip_anchored``.
 - Per-beat QC (``validate_beat_signal``, ``validate_beat_anchor``) is applied
   separately by the caller; this module does only the geometric segmentation.
 

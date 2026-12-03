@@ -11,7 +11,7 @@ layout (e.g. a multi-exam batch) can lay those out themselves on top of it.
 4 ring subgraphs, wired into a single connected supergraph.
 
 ``tiny_hier_model`` is the smallest ``HierGNNModel`` configuration that is
-structurally valid for both builders above (5 classes, 1 GINE layer, 1 GATv2
+structurally valid for both builders above (5 classes, 1 GIN layer, 1 GATv2
 layer with 2 heads).
 """
 
@@ -63,7 +63,6 @@ def single_exam_ring_inputs(k_nodes: int = 4) -> dict:
 
 
 def tiny_hier_model(num_leads: int = 2) -> HierGNNModel:
-    """Smallest structurally-valid ``HierGNNModel``: 5 classes, hidden=16."""
     return HierGNNModel(
         num_classes=5,
         num_leads=num_leads,

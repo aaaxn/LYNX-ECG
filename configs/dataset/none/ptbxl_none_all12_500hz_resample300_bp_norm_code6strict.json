@@ -4,6 +4,7 @@
   "sampling_rate": 500,
   "resample_to_hz": 300,
   "graph_leads": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+  "ptbxl_label_mapping": "code6_strict",
   "signal_filter": {
     "method": "bandpass_butterworth_zero_phase",
     "highpass_hz": 0.5,

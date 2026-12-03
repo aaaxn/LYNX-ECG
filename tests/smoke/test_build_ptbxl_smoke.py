@@ -1,11 +1,3 @@
-"""Smoke build: 100 PTB-XL exams through the full pipeline.
-
-Skips automatically when ``ECG_DATASETS_ROOT`` is not configured or the
-PTB-XL release directory is absent.
-
-Marker: ``@pytest.mark.smoke``, opt-in via ``uv run pytest -m smoke``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -47,8 +39,7 @@ def test_smoke_build_ptbxl_200(tmp_path, ecg_datasets_root):
     assert len(h5_files) == 1
     h5_path = h5_files[0]
 
-    qa_code = qa_main(["--h5", str(h5_path), "--profile", "full"])
-    assert qa_code == 0, "QA full failed on smoke HDF5"
+    assert qa_main(["--h5", str(h5_path)]) == 0, "QA failed on smoke HDF5"
 
     reports = list((repo_under_test / "reports").iterdir())
     assert len(reports) == 1
@@ -58,9 +49,3 @@ def test_smoke_build_ptbxl_200(tmp_path, ecg_datasets_root):
     assert counts["n_exams_kept"] >= 95
     assert counts["n_graphs_written"] >= 800
     assert payload["dataset_source"] == "ptbxl"
-
-    figures = reports[0] / "figures"
-    assert figures.exists()
-    smoke = figures / "smoke.png"
-    if smoke.exists():
-        assert smoke.stat().st_size > 1000

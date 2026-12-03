@@ -1,0 +1,51 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+.venv/
+.venv-*/
+
+build/
+dist/
+*.whl
+
+# Generated dataset outputs (per project policy: never commit)
+graph_datasets/
+reports/
+
+# Generated training artifacts (per project policy: never commit)
+results/
+
+# Split files that you write list restricted exam IDs (never commit)
+/splits/*
+!/splits/code_v2/
+
+# Raw datasets (never commit; live under $ECG_DATASETS_ROOT)
+/datasets/
+data_ptbxl/
+data_code15/
+ecg_datasets/
+
+/figures/
+
+# Local figure outputs (regenerate a package with its owning workflow under scripts/)
+*.png
+!/assets/*.png
+*.pdf
+/samples/
+*.artifact-package.lock
+
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+.cache/
+tmp/
+*.log
+*.db

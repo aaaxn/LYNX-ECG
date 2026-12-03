@@ -1,5 +1,3 @@
-"""Tests for anti-aliased signal resampling."""
-
 from __future__ import annotations
 
 import numpy as np

@@ -59,13 +59,21 @@ def shutdown_distributed() -> None:
         dist.destroy_process_group()
 
 
-def wrap_model(model: torch.nn.Module, *, static_graph: bool = True) -> torch.nn.Module:
+def wrap_model(
+    model: torch.nn.Module,
+    *,
+    find_unused_parameters: bool = False,
+    static_graph: bool | None = None,
+) -> torch.nn.Module:
     """Wrap ``model`` in DDP on the current CUDA device; no-op single-process.
 
     The model must already be on its target device (call ``.to(device)``
     first). DDP broadcasts the wrapped parameters from rank 0 as-is.
-    ``find_unused_parameters`` stays ``False``: the model uses every parameter
-    on every step.
+
+    Pass ``find_unused_parameters=True`` for models that can leave some
+    parameters out of the autograd graph on a given step.
+    The default ``False`` is cheaper and correct for models that exercise every
+    parameter on every step.
 
     Reducer tuning applied here:
 
@@ -73,23 +81,28 @@ def wrap_model(model: torch.nn.Module, *, static_graph: bool = True) -> torch.nn
       buckets directly instead of being copied into them each backward.
       Semantics are unchanged for our optimizer path (fused/foreach AdamW and
       ``clip_grad_norm_`` both operate on ``param.grad`` in place).
-    - ``static_graph=True`` (default): a static reducer requires the set of
+    - ``static_graph``: ``None`` (default) resolves to
+      ``not find_unused_parameters``. A static reducer requires the set of
       parameters receiving gradients to be identical on every iteration, which
       is exactly the contract ``find_unused_parameters=False`` already imposes
       (a parameter that skips one backward errors out either way), so this
       adds no new failure mode while letting DDP skip per-step graph
-      bookkeeping. Callers that ``torch.compile`` the wrapped model pass
-      ``static_graph=False``: dynamo's DDPOptimizer path is developed and
-      tested against the default (non-static) reducer, and the static
-      reducer's bookkeeping wins are subsumed by compilation anyway.
+      bookkeeping. A model whose autograd graph varies per batch must pass
+      ``find_unused_parameters=True`` and keep a dynamic reducer. Callers that
+      ``torch.compile`` the wrapped model pass ``static_graph=False``
+      explicitly: dynamo's DDPOptimizer path is developed and tested against
+      the default (non-static) reducer, and the static reducer's bookkeeping
+      wins are subsumed by compilation anyway.
     """
     if not is_distributed():
         return model
+    if static_graph is None:
+        static_graph = not find_unused_parameters
     local_rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
     return torch.nn.parallel.DistributedDataParallel(
         model,
         device_ids=[local_rank] if local_rank is not None else None,
-        find_unused_parameters=False,
+        find_unused_parameters=find_unused_parameters,
         gradient_as_bucket_view=True,
         static_graph=static_graph,
     )
@@ -98,6 +111,7 @@ def wrap_model(model: torch.nn.Module, *, static_graph: bool = True) -> torch.nn
 def wrap_and_compile_model(
     base_model: torch.nn.Module,
     *,
+    find_unused_parameters: bool = False,
     use_compile: bool,
 ) -> torch.nn.Module:
     """Wrap ``base_model`` in DDP via :func:`wrap_model`, then optionally
@@ -112,7 +126,11 @@ def wrap_and_compile_model(
     tested against the default (non-static) reducer, and the static reducer's
     bookkeeping wins are subsumed by compilation anyway.
     """
-    model = wrap_model(base_model, static_graph=not use_compile)
+    model = wrap_model(
+        base_model,
+        find_unused_parameters=find_unused_parameters,
+        static_graph=False if use_compile else None,
+    )
     if use_compile:
         model = torch.compile(model, dynamic=True)
     return model
@@ -208,7 +226,6 @@ def all_gather_concat(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def all_reduce_sum(tensor: torch.Tensor) -> torch.Tensor:
-    """Sum ``tensor`` across ranks in-place; no-op for single-process runs."""
     if is_distributed():
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
     return tensor

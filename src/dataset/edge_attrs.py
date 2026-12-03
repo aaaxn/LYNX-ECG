@@ -1,7 +1,7 @@
 """Edge-attribute derivation from stored node arrays.
 
 The dataset contract does not store ``edge_attr``; every consumer (training
-Dataset, QA, visualization) derives it from ``node_t`` / ``node_x`` through
+Dataset, visualization, analysis scripts) derives it from ``node_t`` / ``node_x`` through
 this module.
 
 Invariants:
@@ -37,9 +37,9 @@ def compute_edge_attrs(
     the ``src < dst`` storage invariant.
 
     ``validate=False`` skips the O(E) ``src < dst`` scan. The invariant is
-    enforced by the HDF5 writer and verified by full dataset QA, so hot-path
+    enforced by the HDF5 writer and checked by dataset QA, so hot-path
     callers (the training dataset) may disable the re-check after
-    validating their first item; QA and verification keep the default.
+    validating their first item.
     """
     if edge_index.ndim != 2 or edge_index.shape[0] != 2:
         raise ValueError(f"edge_index must have shape [2, E], got {edge_index.shape}")

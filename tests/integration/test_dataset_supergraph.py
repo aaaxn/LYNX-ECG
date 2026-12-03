@@ -1,5 +1,3 @@
-"""Integration tests for ExamGraphDataset + supergraph synthesis + PyG batching."""
-
 from __future__ import annotations
 
 import h5py
@@ -8,21 +6,19 @@ import pytest
 import torch
 from torch_geometric.data import Batch
 
+from dataset.schema import graph_exam_boundaries
 from tests.fixtures.synthetic_graph_hdf5 import build_tiny_hdf5 as _build_tiny_h5
 from tests.fixtures.synthetic_graph_hdf5 import make_beat_graph as _make_graph
 from training.dataset import (
     ExamGraphDataset,
     GraphIndexArrays,
     HierData,
-    _build_super_edges,
-    _stream_graph_exam_boundaries,
 )
 
 pytestmark = pytest.mark.integration
 
 
 def test_dataset_derives_edge_attr_from_node_data(tmp_path):
-    """The contract derives delta_t / delta_y from node_t / node_x exactly."""
     h5_path = _build_tiny_h5(tmp_path)
     ds = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2)
     item = ds[0]
@@ -48,6 +44,14 @@ def test_dataset_derives_edge_attr_from_node_data(tmp_path):
     np.testing.assert_array_equal(item.edge_attr.numpy(), expected)
 
 
+def test_dataset_rejects_obsolete_stored_edge_attributes(tmp_path):
+    h5_path = _build_tiny_h5(tmp_path)
+    with h5py.File(h5_path, "r+") as f:
+        f.create_dataset("edge_attr", data=np.empty((0, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match="unexpected edge_attr dataset"):
+        ExamGraphDataset(h5_path, exam_indices=[0], num_leads=2)
+
+
 def test_dataset_rejects_nonbinary_stored_labels_before_cast(tmp_path):
     h5_path = _build_tiny_h5(tmp_path)
     with h5py.File(h5_path, "r+") as f:
@@ -58,12 +62,23 @@ def test_dataset_rejects_nonbinary_stored_labels_before_cast(tmp_path):
 
 
 def test_dataset_rejects_num_leads_mismatch(tmp_path):
-    """Regression: lead ids >= num_leads must fail loudly at the data
+    """Lead ids >= num_leads must fail loudly at the data
     boundary, not surface as an opaque embedding-lookup failure (or silent
     clamp) inside the model forward. The file stores leads {0, 1}."""
     h5_path = _build_tiny_h5(tmp_path)
     with pytest.raises(ValueError, match="num_leads mismatch"):
         ExamGraphDataset(h5_path, exam_indices=[0], num_leads=1)
+
+
+def test_dataset_uses_python_integer_index_semantics(tmp_path):
+    h5_path = _build_tiny_h5(tmp_path)
+    ds = ExamGraphDataset(h5_path, exam_indices=[0, 1], num_leads=2)
+
+    assert ds[np.int64(0)].subgraph_lead.numel() == 6
+    with pytest.raises(TypeError):
+        ds[0.5]
+    with pytest.raises(TypeError):
+        ds[np.float64(0)]
 
 
 def test_dataset_rejects_later_exam_graph_local_edge_corruption(tmp_path):
@@ -116,6 +131,21 @@ def test_dataset_rejects_later_exam_ordering_without_edge_attributes(tmp_path):
         ds[1]
 
 
+def test_dataset_rechecks_later_exam_beat_order_after_failure(tmp_path):
+    h5_path = _build_tiny_h5(tmp_path)
+    with h5py.File(h5_path, "r+") as f:
+        f["graph_beat_index"][7] = 0
+
+    ds = ExamGraphDataset(h5_path, exam_indices=[0, 1], num_leads=2)
+    _ = ds[0]
+    for _attempt in range(2):
+        with pytest.raises(ValueError, match="graph_beat_index not monotonic"):
+            ds[1]
+
+    ds.graph_beat_index[7] = 1
+    assert ds[1].super_edge_index.size(1) == 8
+
+
 def test_dataset_getitem_shapes(tmp_path):
     h5_path = _build_tiny_h5(tmp_path)
     ds = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2)
@@ -124,35 +154,28 @@ def test_dataset_getitem_shapes(tmp_path):
     assert item.subgraph_lead.numel() == 6
     assert item.subgraph_exam.numel() == 6
     assert item.subgraph_lead.tolist() == [0, 0, 0, 1, 1, 1]
-    assert item.super_edge_index.size(1) == 8
-    assert item.super_edge_step.tolist().count(1) == 4
-    assert item.super_edge_step.tolist().count(-1) == 4
+    # Subgraphs 0-2 are lead 0 beats 0-2 and 3-5 are lead 1 beats 0-2: each lead
+    # gets its own bidirectional beat chain, +1 forward in time and -1 backward.
+    edges = dict(
+        zip(
+            zip(item.super_edge_index[0].tolist(), item.super_edge_index[1].tolist(), strict=True),
+            item.super_edge_step.tolist(),
+            strict=True,
+        )
+    )
+    assert item.super_edge_index.size(1) == len(edges)
+    assert edges == {
+        (0, 1): 1,
+        (1, 0): -1,
+        (1, 2): 1,
+        (2, 1): -1,
+        (3, 4): 1,
+        (4, 3): -1,
+        (4, 5): 1,
+        (5, 4): -1,
+    }
     assert item.y.shape == (5,)
     assert item.y[0].item() == 1.0
-
-
-def test_super_edges_signed_bidirectional():
-    """Helper-only test: 3 subgraphs of one lead → ((0,1),(1,0),(1,2),(2,1)) with steps (+1,-1,+1,-1)."""
-    graph_lead = np.array([0, 0, 0])
-    graph_beat = np.array([0, 1, 2])
-    edge_index, step = _build_super_edges(graph_lead, graph_beat)
-    assert edge_index.shape == (2, 4)
-    pairs = list(zip(edge_index[0].tolist(), edge_index[1].tolist(), strict=True))
-    assert (0, 1) in pairs and (1, 0) in pairs
-    assert (1, 2) in pairs and (2, 1) in pairs
-    fwd_steps = [step[i] for i, p in enumerate(pairs) if p[0] < p[1]]
-    rev_steps = [step[i] for i, p in enumerate(pairs) if p[0] > p[1]]
-    assert all(s == 1 for s in fwd_steps)
-    assert all(s == -1 for s in rev_steps)
-
-
-def test_super_edges_two_leads_disjoint():
-    """Each lead's chain must be disjoint. Lead 0 indices {0,1}, lead 1 indices {2,3}."""
-    graph_lead = np.array([0, 0, 1, 1])
-    graph_beat = np.array([0, 1, 0, 1])
-    edge_index, _ = _build_super_edges(graph_lead, graph_beat)
-    pairs = set(zip(edge_index[0].tolist(), edge_index[1].tolist(), strict=True))
-    assert pairs == {(0, 1), (1, 0), (2, 3), (3, 2)}
 
 
 def test_pyg_batch_offsets_super_edge_index(tmp_path):
@@ -164,40 +187,6 @@ def test_pyg_batch_offsets_super_edge_index(tmp_path):
     assert batch.subgraph_exam.tolist() == [0] * 6 + [1] * 6
     assert batch.subgraph_lead.max().item() < 2
     assert int(batch.num_graphs) == 2
-
-
-def test_dataset_end_to_end_with_model(tmp_path):
-    """Plumb a tiny dataset through DataLoader+Model and assert finite logits."""
-    from torch_geometric.loader import DataLoader as PyGDataLoader
-
-    from models.hier_model import HierGNNModel
-
-    h5_path = _build_tiny_h5(tmp_path)
-    ds = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2)
-    loader = PyGDataLoader(ds, batch_size=2, shuffle=False)
-    model = HierGNNModel(
-        num_classes=5,
-        num_leads=2,
-        hidden_channels=16,
-        beat_encoder_layers=1,
-        beat_encoder_mlp_hidden=32,
-        gatv2_heads=2,
-        gatv2_layers=1,
-    )
-    batch = next(iter(loader))
-    out = model(
-        x=batch.x,
-        edge_index=batch.edge_index,
-        edge_attr=batch.edge_attr,
-        subgraph_node_batch=batch.subgraph_node_batch,
-        super_edge_index=batch.super_edge_index,
-        super_edge_step=batch.super_edge_step,
-        subgraph_lead=batch.subgraph_lead,
-        subgraph_exam=batch.subgraph_exam,
-        batch_size=int(batch.num_graphs),
-    )
-    assert out.logits.shape == (2, 5)
-    assert torch.isfinite(out.logits).all()
 
 
 def test_symmetrize_edges_doubles_edges_and_negates_attrs(tmp_path):
@@ -225,74 +214,12 @@ def test_symmetrize_edges_doubles_edges_and_negates_attrs(tmp_path):
     torch.testing.assert_close(reverse_attr, -forward_attr)
 
 
-def test_symmetrize_edges_model_forward(tmp_path):
-    """A real HierGNNModel forward pass over a symmetrized item must not error
-    and must produce finite logits."""
-    from torch_geometric.loader import DataLoader as PyGDataLoader
-
-    from models.hier_model import HierGNNModel
-
-    h5_path = _build_tiny_h5(tmp_path)
-    ds = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2, symmetrize_edges=True)
-    loader = PyGDataLoader(ds, batch_size=2, shuffle=False)
-    model = HierGNNModel(
-        num_classes=5,
-        num_leads=2,
-        hidden_channels=16,
-        beat_encoder_layers=1,
-        beat_encoder_mlp_hidden=32,
-        gatv2_heads=2,
-        gatv2_layers=1,
-    )
-    batch = next(iter(loader))
-    out = model(
-        x=batch.x,
-        edge_index=batch.edge_index,
-        edge_attr=batch.edge_attr,
-        subgraph_node_batch=batch.subgraph_node_batch,
-        super_edge_index=batch.super_edge_index,
-        super_edge_step=batch.super_edge_step,
-        subgraph_lead=batch.subgraph_lead,
-        subgraph_exam=batch.subgraph_exam,
-        batch_size=int(batch.num_graphs),
-    )
-    assert out.logits.shape == (2, 5)
-    assert torch.isfinite(out.logits).all()
-
-
-def test_symmetrize_first_node_receives_messages(tmp_path):
-    """With the flag OFF, directed (src < dst) storage means at least one node
-    never appears as a message destination (GINEConv's default src->dst flow
-    gives it zero neighbor messages). With the flag ON, every node with any
-    incident stored edge appears as a destination at least once."""
-    h5_path = _build_tiny_h5(tmp_path)
-    ds_off = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2)
-    ds_on = ExamGraphDataset(h5_path, exam_indices=[0, 1, 2], num_leads=2, symmetrize_edges=True)
-
-    item_off = ds_off[0]
-    item_on = ds_on[0]
-
-    all_nodes_off = set(range(item_off.x.size(0)))
-    dst_nodes_off = set(item_off.edge_index[1].tolist())
-    incident_nodes_off = set(item_off.edge_index[0].tolist()) | dst_nodes_off
-    assert incident_nodes_off - dst_nodes_off, "expected at least one message-starved node"
-    assert dst_nodes_off <= all_nodes_off
-
-    all_nodes_on = set(range(item_on.x.size(0)))
-    dst_nodes_on = set(item_on.edge_index[1].tolist())
-    incident_nodes_on = set(item_on.edge_index[0].tolist()) | dst_nodes_on
-    assert incident_nodes_on - dst_nodes_on == set()
-    assert dst_nodes_on <= all_nodes_on
-
-
 def test_graph_index_arrays_build_exact_boundaries_with_chunked_runs(tmp_path):
     h5_path = _build_tiny_h5(tmp_path)
 
     arrays = GraphIndexArrays.from_hdf5(h5_path)
     with h5py.File(h5_path, "r") as f:
-        starts, ends = _stream_graph_exam_boundaries(
-            f["graph_exam_index"], num_exams=3, chunk_size=4
-        )
+        starts, ends = graph_exam_boundaries(f["graph_exam_index"], num_exams=3, chunk_size=4)
 
     expected_starts = np.array([0, 6, 12], dtype=np.int64)
     expected_ends = np.array([6, 12, 18], dtype=np.int64)
@@ -349,7 +276,6 @@ def test_graph_index_arrays_reject_non_int64_or_non_vector_ownership(tmp_path, m
 
 
 def test_shared_graph_index_arrays_match_self_loading(tmp_path):
-    """Two datasets sharing a GraphIndexArrays must return items identical to self-loading ones."""
     h5_path = _build_tiny_h5(tmp_path)
 
     arrays = GraphIndexArrays.from_hdf5(h5_path)

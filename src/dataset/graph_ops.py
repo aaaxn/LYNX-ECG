@@ -14,23 +14,44 @@ derived at load time by :mod:`dataset.edge_attrs`.
 from __future__ import annotations
 
 import numpy as np
-from ts2vg import NaturalVG
+from ts2vg import HorizontalVG, NaturalVG
 
 _KEY_STRIDE: int = 2**32
 _MAX_SAFE_INDEX: int = 2**31 - 1
 
 
-def build_visibility_graph(y: np.ndarray) -> np.ndarray:
-    """Build a natural visibility graph and return ``edge_index`` shape ``[2, E]``.
+def build_visibility_graph(
+    y: np.ndarray, graph_type: str = "natural", x: np.ndarray | None = None
+) -> np.ndarray:
+    """Build a visibility graph and return ``edge_index`` shape ``[2, E]``.
 
-    Nodes sit at uniform x-coordinates ``0, 1, 2, ...`` (node order), also
-    after node reduction.
+    ``x`` gives the node x-coordinates for the visibility criterion. ``None``
+    means uniform spacing (ts2vg default: ``0, 1, 2, ...``); pass the nodes'
+    real times when they are non-uniformly spaced (e.g. after node reduction)
+    so the line-of-sight geometry matches the actual series. ``x`` must be
+    strictly increasing and the same length as ``y``. Only ``"natural"``
+    graphs are sensitive to ``x``; the horizontal criterion depends on node
+    order alone.
 
     The output is sorted lexicographically by ``(src, dst)``, with
     ``src < dst`` and no duplicates.
     """
-    vg = NaturalVG()
-    vg.build(np.ascontiguousarray(np.asarray(y, dtype=np.float64).reshape(-1)))
+    if graph_type == "natural":
+        vg = NaturalVG()
+    elif graph_type == "horizontal":
+        vg = HorizontalVG()
+    else:
+        raise ValueError(f"Unknown graph_type={graph_type!r}; expected 'natural' or 'horizontal'")
+    sig = np.ascontiguousarray(np.asarray(y, dtype=np.float64).reshape(-1))
+    if x is None:
+        vg.build(sig)
+    else:
+        xs = np.ascontiguousarray(np.asarray(x, dtype=np.float64).reshape(-1))
+        if xs.size != sig.size:
+            raise ValueError(f"x has {xs.size} entries but y has {sig.size}")
+        if xs.size > 1 and not np.all(np.diff(xs) > 0):
+            raise ValueError("x must be strictly increasing")
+        vg.build(sig, xs=xs)
     edges = vg.edges or []
     if not edges:
         return np.empty((2, 0), dtype=np.int64)

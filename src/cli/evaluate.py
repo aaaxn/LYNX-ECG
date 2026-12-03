@@ -2,20 +2,39 @@
 
 Exit codes:
 - ``0``: evaluation completed successfully.
-- ``2``: execution / usage error (missing file, unreadable checkpoint,
-  dataset-checkpoint incompatibility).
-
-``1`` is deliberately not used so that the CLI exit code is unambiguous:
-``2`` always means "something went wrong before inference", never a
-classifier-performance outcome.
+- ``2``: invalid command-line arguments.
+- Any other failure (missing file, unreadable checkpoint, dataset-checkpoint
+  incompatibility, missing per-class thresholds) raises with its traceback.
 
 Usage examples::
 
-    # Threshold 0.5 for every class (default):
+    # Per-class thresholds tuned on the val split and stored in the checkpoint
+    # (default mode, the paper protocol):
     uv run evaluate --ckpt results/my_run/best_f1_val.pt --dataset path/to/data.h5
+
+    # One fixed threshold for every class:
+    uv run evaluate --ckpt ... --dataset ... --threshold-mode fixed --threshold 0.5
+
+    # Oracle sweep (optimistic upper bound, NOT valid for model selection):
+    uv run evaluate --ckpt ... --dataset ... --threshold-mode sweep
+
+    # The test part of the split of the checkpoint (the test rows of its split
+    # file, or the 10% test draw of split_normal), on the training HDF5 of the
+    # checkpoint:
+    uv run evaluate --ckpt ... --dataset path/to/train.h5 --test-part
+
+    # Only the exams listed in a file (one exam_id per line), e.g. a subset of
+    # the held-out exams of the training HDF5:
+    uv run evaluate --ckpt ... --dataset ... --exam-ids test_ids.txt
 
     # Write metrics to JSON:
     uv run evaluate --ckpt ... --dataset ... --output metrics.json
+
+    # Checkpoint that stores its thresholds as a NumPy array:
+    uv run evaluate --ckpt ... --dataset ... --allow-legacy-numpy-thresholds
+
+A checkpoint does not score a train or val exam of its own split. On its
+training HDF5, use --test-part or an exam ID list of held-out exams.
 """
 
 from __future__ import annotations
@@ -29,17 +48,16 @@ from pathlib import Path
 import numpy as np
 from rich.console import Console
 from rich.table import Table
-from torch_geometric.loader import DataLoader as PyGDataLoader
 
-from training.checkpoint import (
-    reconstruct_model_from_ckpt,
-    resolve_subgraph_representation,
-    resolve_symmetrize_edges,
+from training.checkpoint import require_checkpoint_thresholds, resolve_split_record
+from training.evaluate import (
+    ThresholdPolicy,
+    evaluate_loader,
+    require_checkpoint_epoch,
+    require_final_metrics,
 )
-from training.dataset import ExamGraphDataset
-from training.evaluate import evaluate_loader, require_checkpoint_epoch, require_final_metrics
-from training.hdf5_meta import require_compatible_dataset
-from training.loaders import select_device
+from training.inference import load_checkpoint_and_dataset, resolve_device
+from training.loaders import exam_loader
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -64,10 +82,24 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="Path to the HDF5 dataset to score against.",
     )
     parser.add_argument(
+        "--threshold-mode",
+        choices=("fixed", "per_class_val", "sweep"),
+        default="per_class_val",
+        help=(
+            "How to determine per-class classification thresholds. "
+            "'per_class_val' (default, the paper protocol): use the per-class "
+            "thresholds stored in the checkpoint (tuned on the validation split "
+            "during training); exits 2 if the checkpoint contains none. "
+            "'fixed': apply the scalar --threshold to all classes. "
+            "'sweep': compute oracle F1-optimal thresholds on THIS dataset via a "
+            "grid search. Clearly optimistic and NOT valid for model selection."
+        ),
+    )
+    parser.add_argument(
         "--threshold",
         type=float,
         default=0.5,
-        help="Probability threshold applied to every class (default 0.5).",
+        help="Scalar threshold used when --threshold-mode is 'fixed' (default 0.5).",
     )
     parser.add_argument(
         "--batch-size",
@@ -87,11 +119,38 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default="auto",
         help="Compute device ('auto' selects CUDA when available, default 'auto').",
     )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--exam-ids",
+        type=Path,
+        default=None,
+        help=(
+            "Text file with one exam_id per line. Score only these exams of --dataset, "
+            "for a split inside a larger file. Every listed exam must be in --dataset."
+        ),
+    )
+    selection.add_argument(
+        "--test-part",
+        action="store_true",
+        help=(
+            "Score the test part of the split of the checkpoint: the test rows of its "
+            "split file, or the 10%% test draw of split_normal. --dataset must be the "
+            "file the checkpoint trained on."
+        ),
+    )
     parser.add_argument(
         "--output",
         type=Path,
         default=None,
         help="Optional path to write a JSON report.",
+    )
+    parser.add_argument(
+        "--allow-legacy-numpy-thresholds",
+        action="store_true",
+        help=(
+            "Load a checkpoint that stores its thresholds as a NumPy array "
+            "(the checkpoints trained before dataset fingerprints)."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -99,91 +158,68 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``evaluate`` CLI.
 
-    Composes :func:`reconstruct_model_from_ckpt` and :func:`evaluate_loader`
-    in a single-process forward pass, with no DDP init required.
+    Loads the checkpoint and the dataset with
+    :func:`training.inference.load_checkpoint_and_dataset`, then scores the
+    selected exams in a single-process forward pass, with no DDP init required.
 
-    Returns 0 on success, 2 on any execution or compatibility error.
+    Returns 0 on success.
     """
     args = _parse_args(argv)
     console = Console()
 
-    device = select_device(args.device)
+    device = resolve_device(args.device)
 
-    try:
-        model, state = reconstruct_model_from_ckpt(args.ckpt, device=device)
-    except FileNotFoundError:
-        console.print(f"[red]evaluate error:[/red] checkpoint not found: {args.ckpt}")
-        return 2
-    except ValueError as exc:
-        console.print(f"[red]evaluate error:[/red] {exc}")
-        return 2
-    except Exception as exc:  # pragma: no cover
-        console.print(f"[red]evaluate error:[/red] unexpected error loading checkpoint: {exc}")
-        return 2
-
-    try:
+    with load_checkpoint_and_dataset(
+        args.ckpt,
+        args.dataset,
+        device,
+        allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
+        exam_ids=args.exam_ids.read_text().split() if args.exam_ids is not None else None,
+        test_part=args.test_part,
+    ) as bundle:
+        model, state, meta = bundle.model, bundle.state, bundle.meta
+        split_record = resolve_split_record(state)
+        if args.test_part:
+            assert split_record is not None
+            console.print(
+                f"[bold]test part[/bold] of {split_record.name}: {len(bundle.dataset)} exams"
+            )
         checkpoint_epoch = require_checkpoint_epoch(state, label=f"checkpoint {args.ckpt}")
-    except ValueError as exc:
-        console.print(f"[red]evaluate error:[/red] {exc}")
-        return 2
+        policy: ThresholdPolicy
+        if args.threshold_mode == "fixed":
+            policy = float(args.threshold)
+        elif args.threshold_mode == "per_class_val":
+            policy = require_checkpoint_thresholds(state, num_classes=model.num_classes)
+        else:
+            console.print(
+                "[yellow]sweep mode:[/yellow] computing oracle per-class thresholds on this "
+                "dataset. These are optimistic and NOT valid for model selection."
+            )
+            policy = "tune_f1"
 
-    try:
-        meta = require_compatible_dataset(state, args.dataset, allow_symmetrized=True)
-    except FileNotFoundError:
-        console.print(f"[red]evaluate error:[/red] dataset not found: {args.dataset}")
-        return 2
-    except ValueError as exc:
-        console.print(f"[red]evaluate error:[/red] {exc}")
-        return 2
-    except Exception as exc:  # pragma: no cover
-        console.print(f"[red]evaluate error:[/red] unexpected error reading dataset: {exc}")
-        return 2
-
-    symmetrize_edges = resolve_symmetrize_edges(state)
-    try:
-        representation = resolve_subgraph_representation(state)
-        ds = ExamGraphDataset(
-            args.dataset,
-            np.arange(meta.total_exams),
-            num_leads=model.num_leads,
-            symmetrize_edges=symmetrize_edges,
-            subgraph_representation=representation,
+        loader = exam_loader(
+            bundle.dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
         )
-    except ValueError as exc:
-        console.print(f"[red]evaluate error:[/red] {exc}")
-        return 2
-    loader = PyGDataLoader(
-        ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-    )
-    try:
         eval_report = evaluate_loader(
-            model,
-            loader,
-            device,
-            class_names=meta.class_names,
-            threshold=args.threshold,
-            desc="evaluate",
+            model, loader, device, class_names=meta.class_names, thresholds=policy, desc="evaluate"
         )
         metrics = require_final_metrics(eval_report.metrics)
-    except ValueError as exc:
-        console.print(f"[red]evaluate error:[/red] {exc}")
-        return 2
-    finally:
-        ds.close()
+        num_exams = len(bundle.dataset)
 
     epoch_str = str(checkpoint_epoch)
     console.print(
         f"\n[bold]Checkpoint:[/bold] {args.ckpt}  "
         f"[bold]epoch:[/bold] {epoch_str}  "
         f"[bold]avg_loss:[/bold] {eval_report.avg_loss:.4f}  "
-        f"[bold]threshold:[/bold] {args.threshold}"
+        f"[bold]threshold_mode:[/bold] {args.threshold_mode}"
     )
 
     table = Table(show_header=True, header_style="bold cyan")
     table.add_column("Class", style="dim")
+    table.add_column("Threshold", justify="right")
     table.add_column("F1", justify="right")
     table.add_column("AUROC", justify="right")
     table.add_column("Precision", justify="right")
@@ -195,12 +231,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     table.add_column("FN", justify="right")
     table.add_column("TN", justify="right")
 
+    display_thresholds = list(eval_report.thresholds)
+
     def _fmt(v: float) -> str:
         return "NaN" if not np.isfinite(v) else f"{v:.4f}"
 
-    for cls_name in meta.class_names:
+    for cls_name, thr in zip(meta.class_names, display_thresholds, strict=True):
         table.add_row(
             cls_name,
+            f"{thr:.3f}",
             _fmt(metrics[f"f1/{cls_name}"]),
             _fmt(metrics[f"auroc/{cls_name}"]),
             _fmt(metrics[f"precision/{cls_name}"]),
@@ -216,6 +255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     table.add_section()
     table.add_row(
         "[bold]macro[/bold]",
+        "n/a",
         _fmt(metrics["f1/macro"]),
         _fmt(metrics["auroc/macro"]),
         _fmt(metrics["precision/macro"]),
@@ -234,7 +274,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = {
             "ckpt_path": str(args.ckpt),
             "dataset": str(args.dataset),
-            "threshold": args.threshold,
+            "exam_ids": str(args.exam_ids) if args.exam_ids is not None else None,
+            "split": split_record.name if split_record is not None else None,
+            "test_part": args.test_part,
+            "num_exams": num_exams,
+            "threshold_mode": args.threshold_mode,
+            "threshold": eval_report.thresholds.tolist(),
             "epoch_at_save": checkpoint_epoch,
             "metrics": metrics,
         }
@@ -245,5 +290,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":  # pragma: no cover
+if __name__ == "__main__":
     sys.exit(main())

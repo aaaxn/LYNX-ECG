@@ -20,10 +20,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from models.hier_model import ModelOutput
+from training.splits import PART_TRAIN, SplitRecord, exam_ids_sha256
+
+OTHER_FILE_SPLIT_RECORD = SplitRecord(
+    name="split_paper",
+    exam_ids_sha256=exam_ids_sha256(np.array(["exam of another file"])),
+    part=np.array([PART_TRAIN], dtype=np.uint8),
+)
+"""Split record of a training file that no test HDF5 matches, so a test file is scored whole."""
 
 
 @dataclass
@@ -66,9 +75,7 @@ class MinimalModel(nn.Module):
     """Minimal stub model for unit tests.
 
     Returns all-zero logits (shape ``[batch_size, 2]``) for every batch.
-    Logits are intentionally zero rather than a non-trivial constant (the
-    original ``FakeModel`` in ``test_inference`` returned ``0.5``).  Zero
-    logits are sufficient for every call site: no test asserts on a specific
+    Zero logits are sufficient for every call site: no test asserts on a specific
     logit value, and BCE with mixed labels (e.g. ``[1, 0]`` vs ``[0, 1]``)
     still produces a positive average loss, so assertions such as
     ``avg_loss > 0.0`` remain valid.

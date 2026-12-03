@@ -58,10 +58,12 @@ def main() -> None:
     loaded = [load_paired_prediction_cohort(path) for path in args.cohort]
     cohort = combine_paired_prediction_cohorts(loaded)
     scores = cohort.scores_by_model()
-    point_summary = summarize_model_metrics(cohort.y_true, scores, seeds=cohort.seeds)
+    thresholds = cohort.thresholds_by_model()
+    point_summary = summarize_model_metrics(cohort.y_true, scores, thresholds, seeds=cohort.seeds)
     intervals = paired_model_bootstrap(
         cohort.y_true,
         scores,
+        thresholds,
         reference_model=args.reference,
         n_boot=args.n_bootstrap,
         alpha=args.alpha,

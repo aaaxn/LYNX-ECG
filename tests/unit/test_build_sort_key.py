@@ -1,5 +1,3 @@
-"""Unit tests for cli.build._exam_sort_key (numeric-aware exam ordering)."""
-
 from __future__ import annotations
 
 import pytest

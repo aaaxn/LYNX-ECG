@@ -2,18 +2,13 @@
 
 Format:
 
-    <source>__<method>__<reducer>__<variant>[__code6strict][__bp<lo>-<hi>hz-o<order>]
-    [__resample-<hz>hz][__norm-p95med]__natural__leads-X-Y-Z[__limit-N].h5
+    <source>__<method>__k<K|all>__<variant>__<graph>__leads-X-Y-Z[__limit-N].h5
 
 Tokens are joined by ``__`` (double underscore) so they can be parsed back
 unambiguously from filenames. Lead lists are flattened to a single token
 ``leads-<i>-<j>-<k>`` with sorted unique leads. ``limit_exams`` appears only
 when the config sets a non-null limit, marking smoke / debug builds as
 distinct from full builds.
-
-``code6strict`` (PTB-XL label mapping) and ``natural`` (graph type) are
-constant tokens: each names the only choice the code supports, and the paper's
-dataset file names contain them.
 """
 
 from __future__ import annotations
@@ -47,6 +42,17 @@ def _normalization_token(config: DatasetConfig) -> str | None:
     return f"norm-{method_tokens[norm.method]}"
 
 
+def _label_mapping_token(config: DatasetConfig) -> str | None:
+    tokens = {"code6_strict": "code6strict"}
+    return tokens.get(config.ptbxl_label_mapping)
+
+
+def _graph_token(config: DatasetConfig) -> str:
+    if config.graph.x_axis == "time":
+        return f"{config.graph.type}-xtime"
+    return config.graph.type
+
+
 def _leads_token(config: DatasetConfig) -> str:
     leads = sorted({int(lead) for lead in config.graph_leads})
     body = "-".join(str(lead) for lead in leads)
@@ -67,8 +73,9 @@ def derive_dataset_filename(config: DatasetConfig) -> str:
         _reducer_token(config),
         config.source_variant,
     ]
-    if config.dataset_source == "ptbxl":
-        tokens.append("code6strict")
+    label_map_token = _label_mapping_token(config)
+    if label_map_token is not None:
+        tokens.append(label_map_token)
     sf_token = _signal_filter_token(config)
     if sf_token is not None:
         tokens.append(sf_token)
@@ -78,7 +85,7 @@ def derive_dataset_filename(config: DatasetConfig) -> str:
     if norm_token is not None:
         tokens.append(norm_token)
     tokens += [
-        "natural",
+        _graph_token(config),
         _leads_token(config),
     ]
     limit = _limit_token(config)
@@ -88,17 +95,11 @@ def derive_dataset_filename(config: DatasetConfig) -> str:
 
 
 def derive_dataset_filename_base(config: DatasetConfig) -> str:
-    """Filename without the ``.h5`` extension, used for report directory names."""
     name = derive_dataset_filename(config)
     return name[:-3] if name.endswith(".h5") else name
 
 
 def derive_output_path(config: DatasetConfig, *, repo_root: Path) -> Path:
-    """Return the repo-relative path for the build's HDF5 output.
-
-    Layout: ``graph_datasets/<source>/<filename>``.
-    Honors an explicit ``config.output_path`` override.
-    """
     if config.output_path is not None:
         return Path(config.output_path)
     return (
@@ -107,5 +108,4 @@ def derive_output_path(config: DatasetConfig, *, repo_root: Path) -> Path:
 
 
 def derive_reports_dir(config: DatasetConfig, *, repo_root: Path) -> Path:
-    """Return ``<repo>/<reports_dir>/<filename_base>``."""
     return Path(repo_root) / config.reporting.reports_dir / derive_dataset_filename_base(config)

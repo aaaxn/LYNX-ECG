@@ -1,11 +1,9 @@
-"""Tests for the packed worker→writer graph contract."""
-
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from dataset.records import GraphRecord, pack_graphs
+from dataset.records import GraphRecord, pack_graphs, unpack_graphs
 from dataset.schema import GRAPH_SCALAR_SPECS
 
 pytestmark = pytest.mark.unit
@@ -49,26 +47,31 @@ def _graph_list() -> list[GraphRecord]:
     ]
 
 
-def test_pack_keeps_every_graph_value_in_order():
+def test_pack_unpack_round_trip():
     graphs = _graph_list()
     packed = pack_graphs(graphs)
+    restored = unpack_graphs(packed, exam_id="e1")
 
     assert packed.n_graphs == len(graphs)
-    np.testing.assert_array_equal(packed.node_x, np.concatenate([g.node_x for g in graphs]))
-    np.testing.assert_array_equal(packed.node_t, np.concatenate([g.node_t for g in graphs]))
-    np.testing.assert_array_equal(
-        packed.node_original_sample, np.concatenate([g.node_original_sample for g in graphs])
-    )
-    np.testing.assert_array_equal(
-        packed.edge_index, np.concatenate([g.edge_index for g in graphs], axis=1)
-    )
-    np.testing.assert_array_equal(packed.node_counts, [g.reduced_num_nodes for g in graphs])
-    np.testing.assert_array_equal(packed.edge_counts, [g.num_edges for g in graphs])
-    for spec in GRAPH_SCALAR_SPECS:
-        assert spec.graph_field is not None
-        np.testing.assert_array_equal(
-            packed.scalars[spec.name], [getattr(g, spec.graph_field) for g in graphs]
-        )
+    assert len(restored) == len(graphs)
+    for orig, back in zip(graphs, restored, strict=True):
+        for f in (
+            "exam_id",
+            "lead",
+            "beat_index",
+            "boundary_type",
+            "start_sample",
+            "end_sample",
+            "r_peak_sample",
+            "rpeak_polarity",
+            "original_num_nodes",
+        ):
+            assert getattr(orig, f) == getattr(back, f), f
+        np.testing.assert_array_equal(orig.node_x, back.node_x)
+        np.testing.assert_array_equal(orig.node_t, back.node_t)
+        np.testing.assert_array_equal(orig.node_original_sample, back.node_original_sample)
+        np.testing.assert_array_equal(orig.edge_index, back.edge_index)
+        assert back.edge_index.dtype == np.int64
 
 
 def test_pack_layout_and_dtypes():
@@ -139,9 +142,10 @@ def test_pack_rejects_negative_endpoint():
     "edge_index",
     [
         np.array([[0], [-40_000]], dtype=np.int64),
+        np.array([[0], [40_000]], dtype=np.int64),
         np.array([[0.5], [1.5]], dtype=np.float64),
     ],
-    ids=["int16-underflow", "fractional-endpoints"],
+    ids=["int16-underflow", "int16-overflow", "fractional-endpoints"],
 )
 def test_pack_rejects_unsafe_edge_values(edge_index: np.ndarray):
     g = _graph(lead=0, beat_index=0, n_nodes=4, n_edges=1, seed=0)
@@ -173,18 +177,6 @@ def test_pack_rejects_non_increasing_edge(edge_index: np.ndarray):
         }
     )
     with pytest.raises(ValueError, match=r"src < dst"):
-        pack_graphs([bad])
-
-
-def test_pack_rejects_edge_values_outside_int16():
-    g = _graph(lead=0, beat_index=0, n_nodes=4, n_edges=1, seed=0)
-    bad = GraphRecord(
-        **{
-            **{f: getattr(g, f) for f in g.__dataclass_fields__},
-            "edge_index": np.array([[0], [40_000]], dtype=np.int64),
-        }
-    )
-    with pytest.raises(ValueError, match="int16 range"):
         pack_graphs([bad])
 
 

@@ -16,12 +16,13 @@ The raw CODE waveforms store the **8 physically-recorded leads**
 deriving the four augmented limb leads as exact linear combinations of DI and
 DII (see :func:`derive_twelve_lead`).
 
-CODE-100 is natively mixed-rate (predominantly 300 Hz with a ~2.7% 600 Hz
-minority). The dataset HDF5 stores a single file-level ``sampling_rate``, so
-this loader keeps only records whose header rate equals the configured
-``sampling_rate`` and skips records at any other rate, yielding a genuinely
-homogeneous dataset. Annotated exams whose ``_N1`` record is missing on disk
-are likewise skipped. Both skip counts are logged at end of iteration.
+CODE-100 is natively mixed-rate: most ``_N1`` records are 300 Hz, about 1.4%
+are 600 Hz, and a few are 500 Hz. With ``sampling_rate=None`` (variant
+``wfdb``) the loader yields every record at its own header rate, and the
+build resamples it to the config's ``resample_to_hz``. With an integer
+``sampling_rate`` (variant ``wfdb_300hz``) it keeps only records at that
+rate and skips the others. Annotated exams whose ``_N1`` record is missing on
+disk are skipped. Both skip counts are logged at end of iteration.
 
 Label taxonomy: ``code100_6class`` (same six classes and order as CODE-15).
 """
@@ -114,11 +115,11 @@ class Code100Loader:
     def __init__(
         self,
         root_dir: Path,
-        sampling_rate: int,
+        sampling_rate: int | None,
         limit_exams: int | None = None,
     ) -> None:
         self.root_dir = Path(root_dir)
-        self.sampling_rate = int(sampling_rate)
+        self.sampling_rate = sampling_rate
         self.limit_exams = limit_exams
         self._annotations_path = self.root_dir / "annotations.csv"
         self._df = None
@@ -172,7 +173,7 @@ class Code100Loader:
 
             record = wfdb.rdrecord(str(record_path))
             fs = round(float(record.fs))
-            if fs != self.sampling_rate:
+            if self.sampling_rate is not None and fs != self.sampling_rate:
                 n_off_rate += 1
                 continue
 
@@ -198,7 +199,7 @@ class Code100Loader:
         if n_missing or n_off_rate or n_bad_leads:
             logger.warning(
                 "CODE-100: skipped %d/%d annotated exams "
-                "(%d missing _N1 record, %d off-rate (!= %d Hz), %d unexpected lead set)",
+                "(%d missing _N1 record, %d off-rate (!= %s Hz), %d unexpected lead set)",
                 n_missing + n_off_rate + n_bad_leads,
                 len(df),
                 n_missing,

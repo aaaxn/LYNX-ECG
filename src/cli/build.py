@@ -48,6 +48,7 @@ from dataset.labels import (
     validate_label_definition,
     validate_label_vector,
 )
+from dataset.limb_leads import LeadOrderError, require_limb_lead_identities
 from dataset.loaders import get_loader
 from dataset.prefetch import prefetch_iter
 from dataset.qa import validate_dataset
@@ -98,7 +99,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 
 def _apply_overrides(config: DatasetConfig, args: argparse.Namespace) -> DatasetConfig:
-    """Apply CLI overrides on top of the config's defaults."""
     updates: dict = {}
     if args.limit_exams is not None:
         updates["limit_exams"] = int(args.limit_exams)
@@ -125,8 +125,6 @@ def _apply_overrides(config: DatasetConfig, args: argparse.Namespace) -> Dataset
 
 @contextlib.contextmanager
 def _joblib_progress(advance: Callable[[int], None] | None):
-    """Patch joblib so each completed task advances the active progress display."""
-
     class _Callback(joblib.parallel.BatchCompletionCallBack):
         def __call__(self, *args, **kwargs):
             if advance is not None:
@@ -147,7 +145,6 @@ def _process_with_jobs(
     *,
     advance: Callable[[int], None] | None = None,
 ):
-    """Yield process_exam results over samples, sequential or parallel as configured."""
     jobs = int(config.build.jobs)
     if jobs == 1:
         for sample in samples:
@@ -182,7 +179,6 @@ def _validate_label_chunk(
     expected_taxonomy: str | None = None,
     chunk_context: str,
 ) -> tuple[tuple[str, ...], str]:
-    """Validate one loader chunk against one exact label contract."""
     if not samples:
         raise LabelContractError(f"{chunk_context}: loader yielded an empty exam chunk")
 
@@ -193,7 +189,7 @@ def _validate_label_chunk(
             context=f"{chunk_context} exam {samples[0].exam_id}",
         )
     else:
-        if expected_taxonomy is None:  # pragma: no cover
+        if expected_taxonomy is None:
             raise LabelContractError(f"{chunk_context}: expected taxonomy is missing")
         contract_names = expected_names
         contract_taxonomy = expected_taxonomy
@@ -230,8 +226,6 @@ def _exam_sort_key(exam_id: str) -> tuple[int, object]:
 
 
 class _BuildNotPublishError(Exception):
-    """Abort a build transaction without publishing its staged artifact."""
-
     def __init__(self, return_code: int) -> None:
         super().__init__(return_code)
         self.return_code = return_code
@@ -274,6 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config.dataset_source,
             config.source_variant,
             limit_exams=config.limit_exams,
+            ptbxl_label_mapping=config.ptbxl_label_mapping,
         )
     except FileNotFoundError as exc:
         console.print(f"[red]Loader error:[/red] {exc}")
@@ -400,6 +395,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                             expected_taxonomy=label_taxonomy,
                             chunk_context=f"source chunk {chunk_index}",
                         )
+                        require_limb_lead_identities(
+                            (sample.signal for sample in chunk),
+                            context=f"source chunk {chunk_index}",
+                        )
                         if advance_load is not None:
                             advance_load(len(chunk))
                         _process_chunk(chunk)
@@ -419,18 +418,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 raise _BuildNotPublishError(1)
 
-            qa_result = validate_dataset(staged_path, profile="quick")
-            if not qa_result.success:
-                console.print(
-                    "[red]Build aborted:[/red] quick-profile QA failed on partial output:"
-                )
-                for issue in qa_result.errors():
-                    console.print(f"  [{issue.code}] {issue.message}")
-                raise _BuildNotPublishError(1)
+            jobs = config.build.jobs
+            try:
+                validate_dataset(staged_path, workers=jobs if jobs > 0 else joblib.cpu_count())
+            except ValueError as exc:
+                console.print(f"[red]Build aborted:[/red] QA failed on staged output: {exc}")
+                raise _BuildNotPublishError(1) from exc
     except _BuildNotPublishError as exc:
         return exc.return_code
     except LabelContractError as exc:
         console.print(f"[red]Label contract error:[/red] {exc}")
+        return 2
+    except LeadOrderError as exc:
+        console.print(f"[red]Lead order error:[/red] {exc}")
         return 2
     except FileExistsError:
         console.print(
@@ -468,11 +468,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             plt.close(fig)
             console.print(f"  smoke:       {smoke_path}")
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:
             console.print(f"[yellow]![/yellow] smoke figure not generated: {exc}")
 
     return 0
 
 
-if __name__ == "__main__":  # pragma: no cover
+if __name__ == "__main__":
     sys.exit(main())

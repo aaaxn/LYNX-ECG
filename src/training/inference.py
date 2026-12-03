@@ -25,6 +25,7 @@ Public surface:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,17 +34,19 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch_geometric.data import Batch
-from torch_geometric.loader import DataLoader as PyGDataLoader
 from tqdm.auto import tqdm
 
 from training import ddp
 from training.checkpoint import (
     reconstruct_model_from_ckpt_with_sha256,
+    resolve_split_record,
     resolve_subgraph_representation,
     resolve_symmetrize_edges,
 )
 from training.dataset import ExamGraphDataset
 from training.hdf5_meta import require_compatible_dataset
+from training.loaders import exam_loader
+from training.splits import scorable_exams
 
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader
@@ -80,8 +83,6 @@ def resolve_device(spec: str = "auto") -> torch.device:
 
     ``"auto"`` selects CUDA when available, else CPU. Any other value is passed
     to ``torch.device`` verbatim (e.g. ``"cpu"``, ``"cuda"``, ``"cuda:1"``).
-    The naive ``"cuda" if auto and is_available() else spec`` idiom is wrong: on
-    a CPU-only host it yields ``torch.device("auto")``, which raises.
     """
     if spec == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -97,8 +98,6 @@ def batch_to_forward_kwargs(batch: Any) -> dict[str, Any]:
     one edit.
 
     The batch must already be on the desired device before calling this function.
-    ``subgraph_beat`` is passed as ``None`` when the batch lacks it; the model
-    forward accepts that.
     """
     return {
         "x": batch.x,
@@ -163,7 +162,7 @@ def collect_local_predictions(
                 with bf16_autocast(device):
                     out = forward_batch(model, batch, device)
                     logits = out.logits
-                    target = batch.y.view(logits.shape).float().to(device)
+                    target = batch.y.view(logits.shape).float().to(device, non_blocking=True)
                     loss = loss_fn(logits, target)
                 total_loss += loss.detach().double()
                 total_elements += logits.numel()
@@ -243,7 +242,7 @@ class CheckpointPredictions:
     ``(meta, predictions)``, of :func:`predict_on_dataset`).
 
     ``state`` is the full raw checkpoint payload (see
-    :mod:`training.checkpoint`), with ``class_names``, ``epoch``,
+    :mod:`training.checkpoint`), with ``thresholds``, ``class_names``, ``epoch``,
     and ``dataset_fingerprint``, so callers do not need a second checkpoint read.
     ``meta`` is the validated HDF5 metadata of the dataset that was scored
     (``meta.class_names`` is the dataset's class order, which
@@ -262,8 +261,8 @@ def _validate_and_open_dataset(
     model: nn.Module,
     ckpt_state: dict[str, Any],
     dataset_path: Path,
-    *,
-    allow_symmetrized: bool,
+    exam_ids: Sequence[str] | None = None,
+    test_part: bool = False,
 ) -> tuple[HDF5Meta, ExamGraphDataset]:
     """Validate ``dataset_path`` against ``ckpt_state``, then open it.
 
@@ -272,11 +271,25 @@ def _validate_and_open_dataset(
     :func:`load_checkpoint_and_dataset` (which hands the open dataset to the
     caller). Kept in one place so the two never drift on how the dataset is
     built from a validated checkpoint/dataset pair.
+
+    ``exam_ids`` restricts the dataset to those exams, in file order, for a split
+    that lives inside a larger HDF5. Every listed exam must be in the file, and
+    none may repeat. ``test_part`` restricts it to the test part of the split
+    of the checkpoint. :func:`training.splits.scorable_exams` selects the exams
+    and raises when the selection holds an exam that the training of the
+    checkpoint saw.
     """
-    meta = require_compatible_dataset(ckpt_state, dataset_path, allow_symmetrized=allow_symmetrized)
+    meta = require_compatible_dataset(ckpt_state, dataset_path)
+    indices = scorable_exams(
+        resolve_split_record(ckpt_state),
+        meta,
+        dataset_path=dataset_path,
+        exam_ids=exam_ids,
+        test_part=test_part,
+    )
     dataset = ExamGraphDataset(
         dataset_path,
-        np.arange(meta.total_exams),
+        indices,
         num_leads=model.num_leads,
         symmetrize_edges=resolve_symmetrize_edges(ckpt_state),
         subgraph_representation=resolve_subgraph_representation(ckpt_state),
@@ -292,18 +305,19 @@ def predict_on_dataset(
     *,
     batch_size: int = 32,
     num_workers: int = 4,
-    allow_symmetrized: bool = False,
     desc: str = "eval",
 ) -> tuple[HDF5Meta, GatheredPredictions]:
     """Validate ``dataset_path`` against ``ckpt_state``, then score it.
 
     Builds a fresh :class:`~training.dataset.ExamGraphDataset` over every exam
-    in the file, wraps it in a non-shuffling ``PyGDataLoader``, and runs
-    :func:`gather_predictions`. The dataset is opened and closed within this
-    call (``finally: dataset.close()``); callers that need the dataset itself
-    afterward (e.g. per-exam explanation scripts that re-run single exams
-    through the model) should call :func:`load_checkpoint_and_dataset` instead,
-    which hands back the same kind of dataset left open.
+    in the file, wraps it in a non-shuffling loader, and runs
+    :func:`gather_predictions`. On the training HDF5 of the checkpoint this
+    raises ``ValueError``, because the file holds train and val exams. The
+    dataset is opened and closed within this call (``finally: dataset.close()``);
+    callers that need the dataset itself afterward (e.g. per-exam explanation
+    scripts that re-run single exams through the model) should call
+    :func:`load_checkpoint_and_dataset` instead, which hands back the same kind
+    of dataset left open.
 
     Use this directly, passing an already-loaded ``model``/``ckpt_state``,
     when the same checkpoint is scored against multiple datasets (e.g. an
@@ -311,21 +325,10 @@ def predict_on_dataset(
     would re-read and re-construct the model weights for no reason. For the
     common case of exactly one (checkpoint, dataset) pair, use
     :func:`load_checkpoint_and_predict` instead.
-
-    ``allow_symmetrized`` is forwarded to
-    :func:`~training.hdf5_meta.require_compatible_dataset` and also decides
-    whether the dataset is built with edge symmetrization: passing ``True``
-    without also handling a ``symmetrize_edges=True`` checkpoint the way the
-    ``evaluate`` CLI does is a caller bug, since the resulting metrics would
-    silently be computed on directed graphs the model was not trained with.
     """
-    meta, dataset = _validate_and_open_dataset(
-        model, ckpt_state, dataset_path, allow_symmetrized=allow_symmetrized
-    )
+    meta, dataset = _validate_and_open_dataset(model, ckpt_state, dataset_path)
     try:
-        loader = PyGDataLoader(
-            dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers
-        )
+        loader = exam_loader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
         preds = gather_predictions(model, loader, device, num_classes=model.num_classes, desc=desc)
     finally:
         dataset.close()
@@ -339,20 +342,23 @@ def load_checkpoint_and_predict(
     *,
     batch_size: int = 32,
     num_workers: int = 4,
-    allow_symmetrized: bool = False,
+    allow_legacy_numpy_thresholds: bool = False,
     desc: str = "eval",
 ) -> CheckpointPredictions:
     """Load a checkpoint and score one dataset, the common one-shot case.
 
     Composes :func:`~training.checkpoint.reconstruct_model_from_ckpt` and
     :func:`predict_on_dataset` for scripts that evaluate exactly one
-    (checkpoint, dataset) pair (bootstrap CIs, error analyses). Scripts that reuse one loaded model
+    (checkpoint, dataset) pair (bootstrap CIs, threshold sweeps, error
+    analyses, the ``evaluate`` CLI). Scripts that reuse one loaded model
     across several datasets should call ``reconstruct_model_from_ckpt`` once
     and :func:`predict_on_dataset` per dataset instead, to avoid reloading the
     checkpoint's weights redundantly.
     """
     model, state, checkpoint_sha256 = reconstruct_model_from_ckpt_with_sha256(
-        ckpt_path, device=device
+        ckpt_path,
+        device=device,
+        allow_legacy_numpy_thresholds=allow_legacy_numpy_thresholds,
     )
     meta, preds = predict_on_dataset(
         model,
@@ -361,7 +367,6 @@ def load_checkpoint_and_predict(
         device,
         batch_size=batch_size,
         num_workers=num_workers,
-        allow_symmetrized=allow_symmetrized,
         desc=desc,
     )
     return CheckpointPredictions(
@@ -385,8 +390,7 @@ class CheckpointDatasetBundle:
     The caller owns ``dataset``'s lifecycle from here on. This class is a
     context manager purely as a convenience for that ownership: entering
     returns ``self`` unchanged; exiting (normally or via exception) calls
-    ``dataset.close()``, exactly like a ``try/finally: dataset.close()``
-    block::
+    ``dataset.close()``, like a ``try/finally: dataset.close()`` block::
 
         with load_checkpoint_and_dataset(ckpt_path, dataset_path, device) as bundle:
             ...  # use bundle.model, bundle.dataset, ...
@@ -416,35 +420,42 @@ def load_checkpoint_and_dataset(
     dataset_path: Path,
     device: torch.device,
     *,
-    allow_symmetrized: bool = False,
+    allow_legacy_numpy_thresholds: bool = False,
+    exam_ids: Sequence[str] | None = None,
+    test_part: bool = False,
 ) -> CheckpointDatasetBundle:
     """Load a checkpoint and open an ``ExamGraphDataset`` over one HDF5 file.
 
-    Per-exam explanation and evaluation scripts (the clinical-alignment gate,
-    the Prominence workflows, the rhythm-lead audit, the efficiency report) use
-    this instead of :func:`predict_on_dataset` /
-    :func:`load_checkpoint_and_predict`, because those close the dataset before
-    returning, exactly the opposite of what per-exam re-inference needs.
+    Per-exam workflows (Integrated Gradients, region deletion, latency timing)
+    need the dataset after the checkpoint loads. They cannot use
+    :func:`predict_on_dataset` or :func:`load_checkpoint_and_predict`, which
+    close the dataset before they return.
 
-    Reconstructs the model, puts it in eval mode (single-exam inference,
-    meaning IG, occlusion, and latency timing, must not run through the model
-    in train mode), validates the dataset against the checkpoint via
-    :func:`~training.hdf5_meta.require_compatible_dataset` (raises
-    ``ValueError``, NOT caught here, on any incompatibility), then opens an
-    ``ExamGraphDataset`` over every exam in the file.
+    Reconstructs the model, puts it in eval mode (single-exam inference must
+    not run through the model in train mode), validates the dataset against
+    the checkpoint via :func:`~training.hdf5_meta.require_compatible_dataset`
+    (raises ``ValueError`` on any incompatibility; this function does not
+    catch it, so a caller that wants a clean CLI error wraps the call in
+    ``try/except ValueError``), then opens an ``ExamGraphDataset`` over the exams
+    that :func:`training.splits.scorable_exams` selects: every exam of the file,
+    the listed ``exam_ids``, or the test part of the split of the checkpoint
+    (``test_part``).
 
     The returned dataset is left OPEN. See :class:`CheckpointDatasetBundle`
-    for the lifecycle contract. ``allow_symmetrized`` is forwarded to
-    ``require_compatible_dataset`` and also decides whether the dataset is
-    built with edge symmetrization, exactly as in :func:`predict_on_dataset`.
+    for the lifecycle contract. The dataset is built with the checkpoint's own
+    ``symmetrize_edges``, exactly as in :func:`predict_on_dataset`.
+
+    ``allow_legacy_numpy_thresholds`` is the same explicit opt-in
+    :func:`~training.checkpoint.reconstruct_model_from_ckpt_with_sha256` takes:
+    default ``False`` keeps the safe ``weights_only=True`` load. A caller that
+    must re-infer from a checkpoint whose ``thresholds`` were persisted as a
+    NumPy array passes ``True``. There is no implicit fallback.
     """
     model, state, checkpoint_sha256 = reconstruct_model_from_ckpt_with_sha256(
-        ckpt_path, device=device
+        ckpt_path, device=device, allow_legacy_numpy_thresholds=allow_legacy_numpy_thresholds
     )
     model.eval()
-    meta, dataset = _validate_and_open_dataset(
-        model, state, dataset_path, allow_symmetrized=allow_symmetrized
-    )
+    meta, dataset = _validate_and_open_dataset(model, state, dataset_path, exam_ids, test_part)
     return CheckpointDatasetBundle(
         model=model,
         state=state,

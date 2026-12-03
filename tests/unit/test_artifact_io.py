@@ -1,8 +1,7 @@
-"""Atomic-publish and hashing primitives (ecg_artifact_io)."""
-
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 from pathlib import Path
 
@@ -12,10 +11,29 @@ from ecg_artifact_io import (
     preflight_artifact_package,
     publish_artifact_package,
     sha256_file,
+    sha256_stream,
     staged_artifact,
 )
 
 pytestmark = pytest.mark.unit
+
+
+def test_sha256_stream_uses_bounded_reads() -> None:
+    payload = b"x" * (3 * 1024 * 1024 + 17)
+
+    class RecordingStream(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.read_sizes: list[int] = []
+
+        def read(self, size: int = -1) -> bytes:
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    stream = RecordingStream(payload)
+    assert sha256_stream(stream) == hashlib.sha256(payload).hexdigest()
+    assert stream.read_sizes
+    assert all(0 < size <= 1024 * 1024 for size in stream.read_sizes)
 
 
 def test_sha256_file_matches_hashlib(tmp_path) -> None:
@@ -97,7 +115,7 @@ def test_artifact_package_preflight_rejects_non_directory_output(tmp_path) -> No
         preflight_artifact_package(output, ("a",))
 
 
-def test_artifact_package_rejects_symlinked_output_directory(tmp_path) -> None:
+def test_exact_artifact_package_rejects_symlinked_output_directory(tmp_path) -> None:
     target = tmp_path / "target"
     target.mkdir()
     protected = target / "protected"
@@ -109,9 +127,20 @@ def test_artifact_package_rejects_symlinked_output_directory(tmp_path) -> None:
     (staged / "current").write_text("new")
 
     with pytest.raises(ValueError, match="not a directory"):
-        preflight_artifact_package(output, ("current",), overwrite=True)
+        preflight_artifact_package(
+            output,
+            ("current",),
+            overwrite=True,
+            exact=True,
+        )
     with pytest.raises(ValueError, match="not a directory"):
-        publish_artifact_package(staged, output, ("current",), overwrite=True)
+        publish_artifact_package(
+            staged,
+            output,
+            ("current",),
+            overwrite=True,
+            exact=True,
+        )
 
     assert protected.read_text() == "keep"
     assert not (target / "current").exists()
@@ -151,6 +180,59 @@ def test_artifact_package_overwrite_replaces_every_file(tmp_path) -> None:
         "new-b",
         "new-c",
     ]
+
+
+def test_exact_artifact_package_overwrite_removes_obsolete_files(tmp_path) -> None:
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "current").write_text("new")
+    (output / "current").write_text("old")
+    (output / "obsolete").write_text("stale")
+
+    publish_artifact_package(
+        staged,
+        output,
+        ("current",),
+        overwrite=True,
+        exact=True,
+    )
+
+    assert (output / "current").read_text() == "new"
+    assert not (output / "obsolete").exists()
+
+
+def test_exact_artifact_package_failure_restores_removed_files(tmp_path, monkeypatch) -> None:
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "current").write_text("new")
+    (output / "current").write_text("old")
+    (output / "obsolete-a").write_text("stale-a")
+    (output / "obsolete-b").write_text("stale-b")
+    real_unlink = Path.unlink
+
+    def fail_on_second_obsolete(path, *args, **kwargs):
+        if path.name == "obsolete-b":
+            raise OSError("simulated removal failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_on_second_obsolete)
+
+    with pytest.raises(OSError, match="simulated removal failure"):
+        publish_artifact_package(
+            staged,
+            output,
+            ("current",),
+            overwrite=True,
+            exact=True,
+        )
+
+    assert (output / "current").read_text() == "old"
+    assert (output / "obsolete-a").read_text() == "stale-a"
+    assert (output / "obsolete-b").read_text() == "stale-b"
 
 
 def test_artifact_package_overwrite_failure_restores_every_file(tmp_path, monkeypatch) -> None:

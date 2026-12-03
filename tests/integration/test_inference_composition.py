@@ -1,13 +1,3 @@
-"""Integration tests for training.inference's composed checkpoint-eval
-helpers: :func:`predict_on_dataset` and :func:`load_checkpoint_and_predict`.
-
-These exercise the real collaborators end-to-end: a real HierGNNModel
-checkpoint scored against a real (tiny, synthetic) current-contract HDF5. That is
-the seam
-the module-level mocks in tests/unit/test_inference.py deliberately avoid.
-Fixture pattern mirrors tests/integration/test_cli_evaluate.py.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -15,24 +5,26 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 from config.models import DatasetConfig
 from config.train_models import SubgraphRepresentationConfig
 from dataset.hdf5_writer import DatasetWriter
 from dataset.records import ExamMetadata, GraphRecord
 from models.hier_model import HierGNNModel
-from tests.fixtures.synthetic_graph_hdf5 import write_exam
+from tests.unit.fixtures import OTHER_FILE_SPLIT_RECORD
 from training.checkpoint import save_checkpoint
 from training.hdf5_meta import read_hdf5_meta
 from training.inference import (
     CheckpointPredictions,
     load_checkpoint_and_dataset,
     load_checkpoint_and_predict,
+    predict_on_dataset,
 )
 
 pytestmark = pytest.mark.integration
 
-_CLASS_NAMES = ("1dAVb", "RBBB", "LBBB")
+_CLASS_NAMES = ("NORM", "MI", "STTC")
 _NUM_LEADS = 2
 _NUM_CLASSES = 3
 _IN_CHANNELS = 2
@@ -48,7 +40,7 @@ def _build_dataset(path: Path, *, n_exams: int = 6) -> Path:
             "source_variant": "500hz",
             "sampling_rate": 500,
             "graph_leads": [0, 1],
-            "node_reduction": {"method": "uniform", "uniform": {"target_nodes": 12}},
+            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 12}},
         }
     )
     writer = DatasetWriter(
@@ -96,8 +88,7 @@ def _build_dataset(path: Path, *, n_exams: int = 6) -> Path:
                         edge_index=ei,
                     )
                 )
-        write_exam(
-            writer,
+        writer.add_exam(
             ExamMetadata(
                 exam_id=exam_id,
                 patient_id=f"p{exam_id}",
@@ -105,6 +96,7 @@ def _build_dataset(path: Path, *, n_exams: int = 6) -> Path:
                 labels=labels,
                 label_names=_CLASS_NAMES,
                 label_taxonomy="synthetic_v1",
+                source_sampling_rate=500,
             ),
             graphs,
         )
@@ -122,11 +114,16 @@ def _build_checkpoint(ckpt_path: Path, h5_path: Path, *, seed: int = 0) -> HierG
         hidden_channels=16,
         beat_encoder_layers=1,
     )
+    optimizer = torch.optim.AdamW(model.parameters())
+    scheduler = ReduceLROnPlateau(optimizer, mode="max")
     save_checkpoint(
         ckpt_path,
         model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
         epoch=1,
         metric_dict={"f1/macro": 0.5},
+        thresholds=np.full(_NUM_CLASSES, 0.5, dtype=np.float64),
         class_names=list(_CLASS_NAMES),
         dataset_fingerprint=read_hdf5_meta(h5_path).fingerprint,
         symmetrize_edges=False,
@@ -134,6 +131,7 @@ def _build_checkpoint(ckpt_path: Path, h5_path: Path, *, seed: int = 0) -> HierG
             adjacency="temporal_chain",
             edge_attributes="zero",
         ),
+        split_record=OTHER_FILE_SPLIT_RECORD,
     )
     return model
 
@@ -149,25 +147,39 @@ def test_load_checkpoint_and_predict_shapes(tmp_path):
     assert result.meta.total_exams == 6
     assert list(result.meta.class_names) == list(_CLASS_NAMES)
     assert result.predictions.logits.shape == (6, _NUM_CLASSES)
-    assert result.predictions.labels.shape == (6, _NUM_CLASSES)
+    # _build_dataset gives exam i the single positive class i % 3, in file order.
+    np.testing.assert_array_equal(
+        result.predictions.labels, np.eye(_NUM_CLASSES)[np.arange(6) % _NUM_CLASSES]
+    )
     assert np.isfinite(result.predictions.logits).all()
     assert result.state["class_names"] == list(_CLASS_NAMES)
+    np.testing.assert_allclose(np.asarray(result.state["thresholds"]), [0.5] * _NUM_CLASSES)
     assert result.state["subgraph_representation"] == {
         "adjacency": "temporal_chain",
         "edge_attributes": "zero",
     }
 
 
-def test_load_checkpoint_and_predict_deterministic_given_same_inputs(tmp_path):
-    h5 = _build_dataset(tmp_path / "data.h5", n_exams=5)
+def test_predict_on_dataset_reuses_loaded_model_across_calls(tmp_path):
+    from training.checkpoint import reconstruct_model_from_ckpt
+
+    h5_a = _build_dataset(tmp_path / "a.h5", n_exams=4)
+    h5_b = _build_dataset(tmp_path / "b.h5", n_exams=5)
     ckpt = tmp_path / "ckpt.pt"
-    _build_checkpoint(ckpt, h5)
+    _build_checkpoint(ckpt, h5_a)
 
-    r1 = load_checkpoint_and_predict(ckpt, h5, torch.device("cpu"), batch_size=4, num_workers=0)
-    r2 = load_checkpoint_and_predict(ckpt, h5, torch.device("cpu"), batch_size=4, num_workers=0)
+    device = torch.device("cpu")
+    model, state = reconstruct_model_from_ckpt(ckpt, device=device)
 
-    np.testing.assert_array_equal(r1.predictions.labels, r2.predictions.labels)
-    np.testing.assert_allclose(r1.predictions.logits, r2.predictions.logits, atol=1e-6)
+    meta_a, preds_a = predict_on_dataset(model, state, h5_a, device, batch_size=4, num_workers=0)
+    meta_b, preds_b = predict_on_dataset(model, state, h5_b, device, batch_size=4, num_workers=0)
+
+    assert meta_a.total_exams == 4
+    assert meta_b.total_exams == 5
+    assert preds_a.logits.shape == (4, _NUM_CLASSES)
+    assert preds_b.logits.shape == (5, _NUM_CLASSES)
+
+    np.testing.assert_allclose(preds_a.logits, preds_b.logits[:4], atol=1e-5)
 
 
 def test_load_checkpoint_and_dataset_reconstructs_real_nondefault_representation(tmp_path):

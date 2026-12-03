@@ -17,6 +17,7 @@ from torch.nn import functional as nn_func
 from torch_geometric.nn.aggr import AttentionalAggregation
 from torch_geometric.utils import softmax as group_softmax
 
+from config.vocabulary import BeatEncoder
 from models.heads import ClassificationHead
 from models.subgraph_encoder import SubgraphEncoder
 from models.supergraph_encoder import SupergraphEncoder
@@ -29,7 +30,7 @@ class AttentionMaps:
     These are the attention/gate weights the model *actually used* to pool its
     hierarchy for the given batch, not a post-hoc attribution. Per-class node
     importance (which turning points drive a *specific* diagnosis) is a separate
-    concern handled by gradient attribution, because the GINE subgraph encoder
+    concern handled by gradient attribution, because the GIN subgraph encoder
     has no attention and the pooling weights below do not depend on the class.
 
     Fields (``B`` exams, ``L`` leads, ``N`` subgraphs = beats across leads):
@@ -87,12 +88,15 @@ class HierGNNModel(nn.Module):
         in_channels: int = 2,
         edge_dim: int = 2,
         hidden_channels: int = 128,
+        beat_encoder: BeatEncoder = "gine",
         beat_encoder_layers: int = 3,
         beat_encoder_mlp_hidden: int = 256,
+        beat_encoder_heads: int = 4,
         dropout: float = 0.10,
         gatv2_heads: int = 4,
         gatv2_layers: int = 2,
         gatv2_max_edge_step: int = 1,
+        gatv2_edge_step_mode: str = "signed",
         head_hidden_multiplier: float = 0.5,
         head_dropout: float = 0.04,
     ) -> None:
@@ -110,12 +114,15 @@ class HierGNNModel(nn.Module):
             num_layers=beat_encoder_layers,
             edge_dim=edge_dim,
             dropout=dropout,
+            encoder=beat_encoder,
+            num_heads=beat_encoder_heads,
         )
         self.supergraph_encoder = SupergraphEncoder(
             hidden_channels=hidden_channels,
             num_heads=gatv2_heads,
             num_layers=gatv2_layers,
             max_edge_step=gatv2_max_edge_step,
+            edge_step_mode=gatv2_edge_step_mode,
             num_leads=num_leads,
             dropout=dropout,
         )

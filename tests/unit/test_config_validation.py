@@ -1,12 +1,6 @@
-"""Unit tests for the pydantic dataset and training configuration contracts.
-
-Covers the cross-field rules (source_variant <-> sampling_rate registry,
-resampling, Nyquist limits, filter bands, reducer sub-configs, QC ranges,
-graph_leads, node_features) and checks that every shipped preset validates.
-"""
-
 from __future__ import annotations
 
+import json
 import warnings
 from pathlib import Path
 
@@ -16,38 +10,41 @@ from pydantic import ValidationError
 from config.models import (
     BuildConfig,
     DatasetConfig,
+    GraphConfig,
     NodeReductionConfig,
     QCConfig,
     load_config,
 )
-from config.train_models import load_train_preset
+from config.train_models import TrainPreset, load_train_preset
 
 pytestmark = pytest.mark.unit
 
-_TP = {"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}}
-
 
 def _minimal_dataset_dict(**overrides):
-    """A minimal ptbxl/turning_points config that validates."""
     base = {
         "dataset_source": "ptbxl",
         "source_variant": "500hz",
         "sampling_rate": 500,
         "graph_leads": [1],
-        "node_reduction": _TP,
+        "node_reduction": {
+            "method": "pip_anchored",
+            "pip_anchored": {"target_nodes": 30},
+        },
     }
     base.update(overrides)
     return base
 
 
 def _codetest_tp_dict(**overrides):
-    """A codetest/turning_points config (the resampling use case)."""
     base = {
         "dataset_source": "codetest",
         "source_variant": "raw_400hz",
         "sampling_rate": 400,
         "graph_leads": [0, 1],
-        "node_reduction": _TP,
+        "node_reduction": {
+            "method": "turning_points",
+            "turning_points": {"cutoff_hz": 40.0},
+        },
     }
     base.update(overrides)
     return base
@@ -62,6 +59,7 @@ def test_resample_to_hz_sets_effective_rate():
 
 def test_effective_rate_defaults_to_sampling_rate_without_resample():
     cfg = DatasetConfig.model_validate(_codetest_tp_dict())
+    assert cfg.resample_to_hz is None
     assert cfg.effective_sampling_rate == 400
 
 
@@ -72,14 +70,10 @@ def test_resample_to_same_rate_is_rejected():
 
 def test_cutoff_validated_against_effective_nyquist():
     with pytest.raises(ValidationError, match="Nyquist"):
-        DatasetConfig.model_validate(_codetest_tp_dict(resample_to_hz=60))
-
-
-def test_turning_points_cutoff_at_source_nyquist_fails():
-    with pytest.raises(ValidationError, match="Nyquist"):
         DatasetConfig.model_validate(
-            _minimal_dataset_dict(
-                node_reduction={"method": "turning_points", "turning_points": {"cutoff_hz": 250.0}}
+            _codetest_tp_dict(
+                resample_to_hz=60,
+                node_reduction={"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}},
             )
         )
 
@@ -98,21 +92,66 @@ def test_signal_filter_lowpass_validated_against_source_nyquist():
         )
 
 
-def test_turning_points_missing_subconfig_fails():
-    with pytest.raises(ValidationError, match="requires a 'turning_points' sub-config"):
+def test_minimal_none_validates():
+    cfg = DatasetConfig.model_validate(_minimal_dataset_dict(node_reduction={"method": "none"}))
+    assert cfg.node_reduction.pip_anchored is None
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        ("qc", "partial_beats", "keep_with_flags"),
+        ("reporting", "enabled", True),
+        ("visualization", "seed", 42),
+    ],
+)
+def test_persisted_contract_fields_stay_accepted(section: str, field: str, value: object) -> None:
+    """Every built HDF5 stores these fields in its config_json contract.
+
+    They drive no runtime branch, so they look dead. Removing one makes
+    `require_dataset_contract` reject every dataset built before the removal.
+    """
+    config = DatasetConfig.model_validate(_minimal_dataset_dict(**{section: {field: value}}))
+    assert getattr(getattr(config, section), field) == value
+
+
+def test_pip_anchored_missing_subconfig_fails():
+    with pytest.raises(ValidationError):
         DatasetConfig.model_validate(
-            _minimal_dataset_dict(node_reduction={"method": "turning_points"})
+            _minimal_dataset_dict(node_reduction={"method": "pip_anchored"})
         )
 
 
+def test_pip_anchored_target_below_anchors_fails():
+    with pytest.raises(ValidationError) as exc:
+        DatasetConfig.model_validate(
+            _minimal_dataset_dict(
+                node_reduction={"method": "pip_anchored", "pip_anchored": {"target_nodes": 2}}
+            )
+        )
+    assert "anchors" in str(exc.value).lower()
+
+
+def test_pip_anchored_target_equals_anchors_passes():
+    cfg = DatasetConfig.model_validate(
+        _minimal_dataset_dict(
+            node_reduction={
+                "method": "pip_anchored",
+                "pip_anchored": {"target_nodes": 3},
+            }
+        )
+    )
+    assert cfg.node_reduction.pip_anchored.target_nodes == 3
+
+
 def test_wrong_subconfig_for_method_fails():
-    with pytest.raises(ValidationError, match="does not accept 'uniform'"):
+    with pytest.raises(ValidationError, match="does not accept 'pip_anchored'"):
         DatasetConfig.model_validate(
             _minimal_dataset_dict(
                 node_reduction={
                     "method": "turning_points",
                     "turning_points": {},
-                    "uniform": {"target_nodes": 30},
+                    "pip_anchored": {"target_nodes": 30},
                 }
             )
         )
@@ -121,8 +160,38 @@ def test_wrong_subconfig_for_method_fails():
 def test_none_with_subconfig_warns():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        NodeReductionConfig.model_validate({"method": "none", "uniform": {"target_nodes": 30}})
+        NodeReductionConfig.model_validate({"method": "none", "pip_anchored": {"target_nodes": 30}})
     assert any("ignored" in str(w.message) for w in caught)
+
+
+def test_turning_points_cutoff_above_nyquist_fails():
+    with pytest.raises(ValidationError) as exc:
+        DatasetConfig.model_validate(
+            _minimal_dataset_dict(
+                sampling_rate=100,
+                source_variant="100hz",
+                node_reduction={
+                    "method": "turning_points",
+                    "turning_points": {"cutoff_hz": 50.0},
+                },
+            )
+        )
+    assert "nyquist" in str(exc.value).lower()
+
+
+def test_temporal_edges_nonempty_rejected():
+    for value in ([1], [-2], [0, 2], [2]):
+        with pytest.raises(ValidationError) as exc:
+            GraphConfig.model_validate({"temporal_edges": value})
+        assert "temporal_edges" in str(exc.value)
+
+
+def test_include_edge_type_true_rejected():
+    with pytest.raises(ValidationError) as exc:
+        GraphConfig.model_validate({"include_edge_type": True})
+    assert "include_edge_type" in str(exc.value)
+    with pytest.raises(ValidationError):
+        GraphConfig.model_validate({"include_edge_type": True, "temporal_edges": [2]})
 
 
 def test_qc_rpeak_hr_range_inverted_fails():
@@ -158,10 +227,19 @@ def test_unknown_source_variant_fails():
 
 
 def test_sampling_rate_mismatch_fails():
-    bad = _minimal_dataset_dict(sampling_rate=400)
+    bad = _minimal_dataset_dict(source_variant="100hz", sampling_rate=500)
     with pytest.raises(ValidationError) as exc:
         DatasetConfig.model_validate(bad)
     assert "sampling_rate" in str(exc.value).lower()
+
+
+def test_code15_filtered_400hz_validates():
+    cfg = DatasetConfig.model_validate(
+        _minimal_dataset_dict(
+            dataset_source="code15", source_variant="filtered_400hz", sampling_rate=400
+        )
+    )
+    assert cfg.dataset_source == "code15"
 
 
 def test_graph_leads_empty_fails():
@@ -194,6 +272,11 @@ def test_node_features_amplitude_not_first_fails():
         DatasetConfig.model_validate(bad)
 
 
+def test_node_features_only_amplitude_passes():
+    cfg = DatasetConfig.model_validate(_minimal_dataset_dict(node_features=["amplitude"]))
+    assert cfg.node_features == ["amplitude"]
+
+
 def test_limit_exams_zero_fails():
     bad = _minimal_dataset_dict(limit_exams=0)
     with pytest.raises(ValidationError):
@@ -218,13 +301,10 @@ def test_shipped_preset_validates(subdir: str, preset: str) -> None:
     path = repo_root / "configs" / "dataset" / subdir / f"{preset}.json"
     assert path.exists(), f"missing preset: {path}"
     load_config(path)
+    assert "config_schema_version" not in json.loads(path.read_text())
 
 
 TRAIN_PRESET_PATHS = sorted((_repo_root() / "configs" / "train").rglob("*.json"))
-
-
-def test_train_presets_discovered() -> None:
-    assert TRAIN_PRESET_PATHS, "no training presets found under configs/train"
 
 
 @pytest.mark.parametrize("path", TRAIN_PRESET_PATHS, ids=lambda p: str(p.relative_to(_repo_root())))
@@ -233,3 +313,26 @@ def test_shipped_train_preset_validates(path: Path) -> None:
     assert cfg.results_dir == "results"
     assert not Path(cfg.dataset_path).is_absolute()
     assert cfg.test_dataset_path is None or not Path(cfg.test_dataset_path).is_absolute()
+
+
+@pytest.mark.parametrize(
+    ("split", "split_paths"),
+    [
+        ("split_patient_free", {"split_paper": "splits/code100.csv"}),
+        ("split_paper", {}),
+        ("split_code_v2", {"split_paper": "splits/code100.csv"}),
+        ("split_normal", {"split_normal": "splits/code100.csv"}),
+        (None, {"split_paper": "splits/code100.csv"}),
+    ],
+)
+def test_train_preset_rejects_a_split_it_cannot_resolve(split, split_paths) -> None:
+    payload = {
+        "run_name": "r",
+        "dataset_path": "graph_datasets/x.h5",
+        "test_dataset_path": None,
+        "split_paths": split_paths,
+    }
+    if split is not None:
+        payload["split"] = split
+    with pytest.raises(ValidationError):
+        TrainPreset.model_validate(payload)

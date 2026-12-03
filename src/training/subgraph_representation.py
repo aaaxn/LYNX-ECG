@@ -1,6 +1,6 @@
 """Materialize one checkpointed beat-graph representation at load time.
 
-Dataset HDF5 files store canonical turning-point nodes and visibility edges.
+HDF5 files store canonical turning-point nodes and visibility edges.
 This module is the single seam that may replace those edges with a graph-local
 consecutive temporal chain and independently derive or zero the fixed-width
 edge attributes. Common symmetrization is deliberately the final operation.
@@ -91,6 +91,17 @@ def _validate_graph_local_edges(
         )
 
 
+def validate_stored_graphs(
+    stored_edge_index: np.ndarray,
+    local_node_ptr: np.ndarray,
+    local_edge_ptr: np.ndarray | None,
+    num_nodes: int,
+) -> None:
+    """Raise when the stored beat graphs of one exam break the dataset contract."""
+    _validate_node_ptr(local_node_ptr, num_nodes)
+    _validate_graph_local_edges(stored_edge_index, local_node_ptr, local_edge_ptr)
+
+
 def _temporal_chain_edge_index(local_node_ptr: np.ndarray) -> np.ndarray:
     num_nodes = int(local_node_ptr[-1])
     if num_nodes <= 1:
@@ -132,7 +143,7 @@ def materialize_subgraph_representation(
     endpoints or replaced by float32 zeros. Only after both factors are resolved
     may the common reverse-edge transform run.
 
-    On the default ``stored_visibility + derived`` path with no
+    On the historical ``stored_visibility + derived`` path with no
     symmetrization, ``stored_edge_index`` itself is returned rather than copied.
     """
     local_node_ptr = np.asarray(local_node_ptr, dtype=np.int64)
@@ -140,8 +151,7 @@ def materialize_subgraph_representation(
     if node_x.shape[0] != num_nodes:
         raise ValueError(f"node_t has {num_nodes} rows but node_x has {node_x.shape[0]} rows")
     if validate:
-        _validate_node_ptr(local_node_ptr, num_nodes)
-        _validate_graph_local_edges(stored_edge_index, local_node_ptr, local_edge_ptr)
+        validate_stored_graphs(stored_edge_index, local_node_ptr, local_edge_ptr, num_nodes)
 
     if representation.adjacency == "stored_visibility":
         edge_index = stored_edge_index

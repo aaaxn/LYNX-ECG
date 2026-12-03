@@ -1,22 +1,34 @@
 {
   "run_name": "ptbxl_tp_smoke",
   "dataset_path": "graph_datasets/ptbxl/ptbxl__turning_points__40hz-original-mgap80ms__500hz__code6strict__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11__limit-200.h5",
-  "test_dataset_path": "graph_datasets/ptbxl/ptbxl__turning_points__40hz-original-mgap80ms__500hz__code6strict__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11__limit-200.h5",
+  "test_dataset_path": null,
+  "split": "split_paper",
+  "split_paths": {
+    "split_paper": "splits/ptbxl_smoke.csv"
+  },
   "results_dir": "results",
   "model": {
     "hidden_channels": 128,
     "in_channels": 2,
     "edge_dim": 2,
     "beat_encoder": {
+      "method": "gine",
       "layers": 3,
-      "mlp_hidden": 256
+      "gine": {
+        "mlp_hidden": 256
+      }
     },
     "dropout": 0.012,
     "gatv2_heads": 4,
     "gatv2_layers": 2,
     "gatv2_max_edge_step": 1,
+    "gatv2_edge_step_mode": "signed",
     "head_hidden_multiplier": 0.5,
     "head_dropout": 0.118
+  },
+  "loss": {
+    "type": "bce",
+    "pos_weight": "none"
   },
   "optim": {
     "epochs": 2,
@@ -38,16 +50,5 @@
   "ddp": {
     "launcher": "single",
     "gpus": 1
-  },
-  "threshold": {
-    "value": 0.5
-  },
-  "split": {
-    "strategy": "patient_hash",
-    "val_fraction": 0.2,
-    "seed": 42
-  },
-  "sampling": {
-    "n_neg": 40
   }
 }

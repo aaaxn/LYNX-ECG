@@ -1,5 +1,3 @@
-"""Literal tests for signed PR-QRS-T singleton and pair effects."""
-
 from __future__ import annotations
 
 import math
@@ -25,8 +23,6 @@ pytestmark = pytest.mark.unit
 
 
 class _SumNodeModel(nn.Module):
-    """Analytic model whose target logit is the sum of retained node weights."""
-
     num_classes = 1
 
     def forward(self, **inputs) -> ModelOutput:
@@ -223,8 +219,8 @@ def test_analytic_model_evaluates_triple_state_for_exact_shapley():
         _SumNodeModel(), _analytic_inputs(), masks, target_class=0
     )
 
-    assert tuple(evaluation.by_state) == EIGHT_STATE_ORDER
-    triple = evaluation.by_state["pr+qrs+t"]
+    assert tuple(state.state for state in evaluation.states) == EIGHT_STATE_ORDER
+    triple = evaluation.states[-1]
     assert triple.score is not None
     assert triple.score.logit == pytest.approx(0.25)
     assert triple.removed_nodes == 3
@@ -246,7 +242,8 @@ def test_triple_coalition_cascades_an_emptied_subgraph_but_keeps_exam_valid():
 
     evaluation = evaluate_eight_state_coalitions(_SumNodeModel(), inputs, masks, target_class=0)
 
-    triple = evaluation.by_state["pr+qrs+t"]
+    triple = evaluation.states[-1]
+    assert triple.state == "pr+qrs+t"
     assert triple.failure is None
     assert triple.removed_subgraphs == 1
     assert triple.score is not None
@@ -270,14 +267,13 @@ def test_triple_that_empties_the_whole_exam_is_invalid_for_shapley():
 
     evaluation = evaluate_eight_state_coalitions(_SumNodeModel(), inputs, masks, target_class=0)
 
-    assert evaluation.by_state["pr+qrs+t"].failure == "empty_exam"
+    assert evaluation.states[-1].state == "pr+qrs+t"
+    assert evaluation.states[-1].failure == "empty_exam"
     with pytest.raises(ValueError, match="empty_exam"):
         evaluation.score_values("logit")
 
 
 class _ThreeClassSumModel(nn.Module):
-    """Analytic model with three class logits derived from one retained sum."""
-
     num_classes = 3
 
     def forward(self, **inputs) -> ModelOutput:

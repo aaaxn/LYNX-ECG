@@ -18,15 +18,11 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="delineation-qc",
         description=(
-            "Compare NeuroKit DWT and prominence delineation on stored graph R anchors "
-            "without reading model outputs. DWT keeps the original signal; prominence "
-            "uses the configured negative-polarity inversion and preselected parameters."
+            "Run NeuroKit prominence delineation on stored graph R anchors without "
+            "reading model outputs. Prominence uses the configured negative-polarity "
+            "inversion and the selected parameters."
         ),
-        epilog=(
-            "Common support is the set of lead-beat units with complete PR/QRS/T "
-            "delineation from both DWT and the selected prominence method. Outputs are "
-            "a strict QC JSON and a secondary review PDF."
-        ),
+        epilog="Outputs are a strict QC JSON and a secondary review PDF.",
     )
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
@@ -35,7 +31,7 @@ def _parser() -> argparse.ArgumentParser:
         "--review-pdf",
         type=Path,
         required=True,
-        help="labeled 12-lead protocol and prominence-candidate comparison package",
+        help="labeled 12-lead fixed-protocol and selected-Prominence comparison package",
     )
     parser.add_argument(
         "--exam-scope",
@@ -80,14 +76,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"scope: {report.exam_scope}")
     print(f"report: {args.output}")
     print(f"review package: {args.review_pdf} ({pages} pages)")
-    for summary in report.method_summaries:
-        print(
-            f"{summary.method.value}/{summary.candidate}: "
-            f"{summary.overall.n_complete}/{summary.overall.n_units} "
-            f"({summary.overall.completeness_rate:.2%})"
-        )
-    support = report.common_support.overall
-    print(f"common support: {support.n_common}/{support.n_units} ({support.common_rate:.2%})")
+    overall = report.summary.overall
+    print(
+        f"prominence/{report.config.selected_prominence_candidate}: "
+        f"{overall.n_complete}/{overall.n_units} ({overall.completeness_rate:.2%})"
+    )
     return 0
 
 

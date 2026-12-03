@@ -6,6 +6,7 @@ Layout (dual: per-exam table + per-graph indirection):
     exam_patient_id      str   [E]
     exam_strat_fold      i8    [E]
     exam_labels          u8    [E, C]
+    exam_source_sampling_rate i16 [E]   # native rate before resampling
 
     graph_exam_index     i64   [G]
     graph_lead           i16   [G]
@@ -34,6 +35,10 @@ enforces this per graph and fails loudly otherwise.
 attributes loaders must derive from ``node_t`` / ``node_x`` (see
 :mod:`dataset.edge_attrs`).
 
+The current contract does not emit ``edge_type``: temporal edges are out of scope and
+the corresponding config keys (``graph.temporal_edges``,
+``graph.include_edge_type``) are forbidden by ``GraphConfig``.
+
 Pointer arrays are CSR-style: graph ``g`` owns nodes
 ``[graph_node_ptr[g], graph_node_ptr[g+1])`` and edges
 ``[graph_edge_ptr[g], graph_edge_ptr[g+1])``.
@@ -45,8 +50,8 @@ self-checks the attr contract at finalize.
 Workflow::
 
     writer = DatasetWriter(path, config=cfg, label_taxonomy=..., label_names=...)
-    for exam_batches in stream_of_packed_results:
-        writer.add_packed_exam_batch(exam_batches)
+    for exam_metadata, graphs in stream_of_results:
+        writer.add_exam(exam_metadata, graphs)
     writer.finalize(summary=build_summary)
 """
 
@@ -63,7 +68,7 @@ import numpy as np
 
 from config.models import DatasetConfig
 from dataset.labels import validate_label_definition, validate_label_vector
-from dataset.records import ExamMetadata, PackedGraphBatch
+from dataset.records import ExamMetadata, GraphRecord, PackedGraphBatch, pack_graphs
 from dataset.schema import (
     DATASET_SPECS,
     EDGE_ORDERING,
@@ -123,7 +128,9 @@ class DatasetWriter:
             "node_feature_dim": self._node_feature_dim,
         }
         self._h5 = h5py.File(self.path, "w")
-        bulk_kwargs: dict[str, Any] = {"compression": "lzf", "shuffle": True}
+        bulk_kwargs: dict[str, Any] = {}
+        if config.build.compression == "lzf":
+            bulk_kwargs = {"compression": "lzf", "shuffle": True}
         for spec in DATASET_SPECS:
             if spec.kind == "graph_ptr":
                 continue
@@ -180,14 +187,32 @@ class DatasetWriter:
     def n_edges(self) -> int:
         return self._n_edges
 
+    def add_exam(self, metadata: ExamMetadata, graphs: list[GraphRecord]) -> None:
+        self.add_exam_batch([(metadata, graphs)])
+
+    def add_exam_batch(self, exam_graphs) -> None:
+        """Append ``(metadata, list[GraphRecord])`` pairs.
+
+        Convenience wrapper over :meth:`add_packed_exam_batch`: each exam's
+        graphs are packed here (validation included; see
+        :func:`dataset.records.pack_graphs`). The build pipeline packs inside
+        its workers and calls the packed method directly.
+        """
+        items: list[tuple[ExamMetadata, PackedGraphBatch]] = []
+        for metadata, graphs in exam_graphs:
+            graphs = list(graphs)
+            if not graphs:
+                raise ValueError(f"add_exam called with zero graphs (exam_id={metadata.exam_id!r})")
+            items.append((metadata, pack_graphs(graphs)))
+        self.add_packed_exam_batch(items)
+
     def add_packed_exam_batch(
         self, exam_batches: list[tuple[ExamMetadata, PackedGraphBatch]]
     ) -> None:
         """Append multiple exams with one resize/write batch per dataset.
 
-        Each exam's graphs arrive pre-packed (and pre-validated, see
-        :func:`dataset.records.pack_graphs`) in write order; the writer only
-        concatenates across exams and appends.
+        Each exam's graphs arrive pre-packed (and pre-validated) in write
+        order; the writer only concatenates across exams and appends.
         """
         items = list(exam_batches)
         if not items:
@@ -200,7 +225,7 @@ class DatasetWriter:
                 raise ValueError(f"Duplicate exam_id={metadata.exam_id!r} in writer")
             seen_in_batch.add(metadata.exam_id)
             if packed.n_graphs <= 0:
-                raise ValueError(f"exam_id={metadata.exam_id!r} has zero graphs")
+                raise ValueError(f"add_exam called with zero graphs (exam_id={metadata.exam_id!r})")
 
             context = f"writer exam {metadata.exam_id!r}"
             names, _taxonomy = validate_label_definition(
@@ -232,6 +257,12 @@ class DatasetWriter:
             np.asarray([metadata.strat_fold for metadata, _packed in items], dtype=np.int8),
         )
         self._append_2d(self._h5["exam_labels"], np.stack(labels_batch, axis=0))
+        self._append_1d(
+            self._h5["exam_source_sampling_rate"],
+            np.asarray(
+                [metadata.source_sampling_rate for metadata, _packed in items], dtype=np.int16
+            ),
+        )
 
         for offset, (metadata, _packed) in enumerate(items):
             self._exam_id_to_index[metadata.exam_id] = start_exam_idx + offset
@@ -287,7 +318,8 @@ class DatasetWriter:
         attrs["dataset_source"] = self.config.dataset_source
         attrs["source_variant"] = self.config.source_variant
         attrs["sampling_rate"] = int(self.config.effective_sampling_rate)
-        attrs["source_sampling_rate"] = int(self.config.sampling_rate)
+        if self.config.sampling_rate is not None:
+            attrs["source_sampling_rate"] = int(self.config.sampling_rate)
 
         if self.config.signal_filter is not None:
             sf = self.config.signal_filter
@@ -305,6 +337,8 @@ class DatasetWriter:
         _sub = getattr(self.config.node_reduction, _method, None) if _method != "none" else None
         if _sub is not None and hasattr(_sub, "target_nodes"):
             attrs["target_nodes"] = int(_sub.target_nodes)
+        attrs["graph_type"] = self.config.graph.type
+        attrs["graph_x_axis"] = self.config.graph.x_axis
         attrs["graph_leads"] = np.asarray(self.config.graph_leads, dtype=np.int16)
 
         attrs["node_feature_names"] = list(self._node_feature_names)
@@ -314,6 +348,7 @@ class DatasetWriter:
         attrs["exam_label_taxonomy"] = self.label_taxonomy
         attrs["exam_label_names"] = list(self.label_names)
 
+        attrs["rpeak_detection_method"] = self.config.rpeak_detection.method
         attrs["rpeak_polarity_mode"] = self.config.rpeak_detection.polarity_mode
 
         attrs["config_json"] = self.config.model_dump_json()
@@ -362,7 +397,7 @@ class DatasetWriter:
             ds[ds.shape[0] - data.shape[0] :] = data
         elif axis == 1:
             ds[:, ds.shape[1] - data.shape[1] :] = data
-        else:  # pragma: no cover
+        else:
             raise ValueError(f"Unsupported axis: {axis}")
 
     def __enter__(self) -> DatasetWriter:

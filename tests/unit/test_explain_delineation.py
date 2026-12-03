@@ -1,5 +1,3 @@
-"""Public delineation contracts for complete PR-QRS-T triplets."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -8,7 +6,6 @@ import pytest
 from explain.delineation import (
     BeatDelineation,
     DelineationFailureReason,
-    DelineationMethod,
     MorphologyLandmarks,
     adapt_neurokit_waves,
     ordering_violations,
@@ -34,27 +31,19 @@ def test_adapt_neurokit_waves_returns_complete_ordered_triplets():
         r_peak_samples=np.array([100, 200]),
         signal_length=300,
         sampling_rate=100,
-        method=DelineationMethod.DWT,
-        candidate="dwt",
         polarity=-1,
-        polarity_corrected=False,
     )
 
     assert result.r_peak_samples == (100, 200)
     assert result.polarity == -1
-    assert result.polarity_corrected is False
-    assert result.complete_mask == (True, True)
-    assert result.beats[0].triplet is not None
-    assert result.beats[0].triplet.p_onset_sample == 60
-    assert result.beats[0].triplet.qrs_onset_sample == 80
-    assert result.beats[0].triplet.qrs_offset_sample == 120
-    assert result.beats[0].triplet.t_onset_sample == 140
-    assert result.beats[0].triplet.t_offset_sample == 170
-    assert result.beats[0].triplet.durations_ms(sampling_rate=100) == {
-        "pr": 200.0,
-        "qrs": 400.0,
-        "t": 300.0,
-    }
+    assert result.polarity_corrected is True
+    assert [beat.complete for beat in result.beats] == [True, True]
+    landmarks = result.beats[0].landmarks
+    assert landmarks.p_onset_sample == 60
+    assert landmarks.qrs_onset_sample == 80
+    assert landmarks.qrs_offset_sample == 120
+    assert landmarks.t_onset_sample == 140
+    assert landmarks.t_offset_sample == 170
 
 
 def test_adapt_neurokit_waves_reports_missing_and_ordering_reasons_without_imputation():
@@ -67,16 +56,11 @@ def test_adapt_neurokit_waves_reports_missing_and_ordering_reasons_without_imput
         r_peak_samples=np.array([100, 200]),
         signal_length=300,
         sampling_rate=100,
-        method=DelineationMethod.PROMINENCE,
-        candidate="default",
         polarity=1,
-        polarity_corrected=False,
     )
 
-    assert result.complete_mask == (False, False)
-    assert result.beats[0].triplet is None
+    assert [beat.complete for beat in result.beats] == [False, False]
     assert result.beats[0].reasons == (DelineationFailureReason.MISSING_P_ONSET,)
-    assert result.beats[1].triplet is None
     assert DelineationFailureReason.QRS_OFFSET_NOT_AFTER_R_PEAK in result.beats[1].reasons
 
 
@@ -90,47 +74,26 @@ def test_adapt_neurokit_waves_rejects_missing_keys_and_output_length_mismatch_pe
         r_peak_samples=np.array([100, 200]),
         signal_length=300,
         sampling_rate=100,
-        method=DelineationMethod.DWT,
-        candidate="dwt",
         polarity=1,
-        polarity_corrected=False,
     )
 
     for beat in result.beats:
         assert DelineationFailureReason.MISSING_T_ONSET_OUTPUT in beat.reasons
         assert DelineationFailureReason.P_ONSET_OUTPUT_LENGTH_MISMATCH in beat.reasons
-        assert beat.triplet is None
+        assert not beat.complete
 
 
-def test_adapt_neurokit_waves_rejects_inconsistent_polarity_metadata():
-    with pytest.raises(ValueError, match="polarity_corrected disagrees"):
-        adapt_neurokit_waves(
-            _REQUIRED_WAVES,
-            r_peak_samples=np.array([100, 200]),
-            signal_length=300,
-            sampling_rate=100,
-            method=DelineationMethod.DWT,
-            candidate="dwt",
-            polarity=-1,
-            polarity_corrected=True,
-        )
-
-
-def test_prepare_delineation_signal_applies_polarity_only_to_prominence():
+def test_prepare_delineation_signal_inverts_only_negative_polarity():
     signal = np.array([1.0, -2.0, 3.0])
     original = signal.copy()
 
-    dwt_signal, dwt_corrected = prepare_delineation_signal(
-        signal, method=DelineationMethod.DWT, polarity=-1
-    )
-    prominence_signal, prominence_corrected = prepare_delineation_signal(
-        signal, method=DelineationMethod.PROMINENCE, polarity=-1
-    )
+    positive_signal, positive_corrected = prepare_delineation_signal(signal, polarity=1)
+    negative_signal, negative_corrected = prepare_delineation_signal(signal, polarity=-1)
 
-    assert np.array_equal(dwt_signal, original)
-    assert dwt_corrected is False
-    assert np.array_equal(prominence_signal, -original)
-    assert prominence_corrected is True
+    assert np.array_equal(positive_signal, original)
+    assert positive_corrected is False
+    assert np.array_equal(negative_signal, -original)
+    assert negative_corrected is True
     assert np.array_equal(signal, original)
 
 

@@ -1,5 +1,3 @@
-"""Integration tests for the per-graph HDF5 read used by the visualization module."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +10,7 @@ from config.models import DatasetConfig
 from dataset.hdf5_writer import DatasetWriter
 from dataset.records import ExamMetadata, GraphRecord
 from dataset.schema import GraphSlice
-from tests.fixtures.synthetic_graph_hdf5 import write_exam
+from dataset.visualize import render_beat_figure
 
 pytestmark = pytest.mark.integration
 
@@ -49,21 +47,25 @@ def _make_graph(*, exam_id, lead, beat_index, start, end, rpeak, n_nodes=20):
     )
 
 
-def _build(path: Path) -> Path:
+def _build(path: Path, *, method: str = "pip_anchored") -> Path:
     cfg = DatasetConfig.model_validate(
         {
             "dataset_source": "ptbxl",
             "source_variant": "500hz",
             "sampling_rate": 500,
             "graph_leads": [0, 1],
-            "node_reduction": {"method": "uniform", "uniform": {"target_nodes": 20}},
+            "node_reduction": (
+                {"method": method, method: {"target_nodes": 20}}
+                if method != "none"
+                else {"method": "none"}
+            ),
         }
     )
     w = DatasetWriter(
         path,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
     for exam_id in ("e1", "e2"):
@@ -79,15 +81,15 @@ def _build(path: Path) -> Path:
             for lead in (0, 1)
             for b in range(3)
         ]
-        write_exam(
-            w,
+        w.add_exam(
             ExamMetadata(
                 exam_id=exam_id,
                 patient_id=f"p_{exam_id}",
                 strat_fold=1,
                 labels=np.array([1, 0, 0, 0, 0], dtype=np.uint8),
-                label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
-                label_taxonomy="synthetic_test_labels",
+                label_names=("NORM", "MI", "STTC", "CD", "HYP"),
+                label_taxonomy="ptbxl_superclass_v1.0.3",
+                source_sampling_rate=500,
             ),
             graphs,
         )
@@ -105,3 +107,19 @@ def test_graph_slice_returns_arrays(tmp_path):
     assert g.edge_index.shape[0] == 2
     assert g.edge_attr is not None
     assert g.edge_attr.shape == (g.edge_index.shape[1], 2)
+
+
+def test_graph_slice_requires_edge_attribute_schema_metadata(tmp_path):
+    path = _build(tmp_path / "missing_edge_attrs.h5")
+    with h5py.File(path, "r+") as h5:
+        del h5.attrs["edge_attr_names"]
+    with h5py.File(path, "r") as h5, pytest.raises(KeyError, match="edge_attr_names"):
+        GraphSlice.from_hdf5(h5, 0)
+
+
+def test_render_beat_figure_requires_node_reduction_method_metadata(tmp_path):
+    path = _build(tmp_path / "missing_method.h5")
+    with h5py.File(path, "r+") as h5:
+        del h5.attrs["node_reduction_method"]
+    with h5py.File(path, "r") as h5, pytest.raises(KeyError, match="node_reduction_method"):
+        render_beat_figure(h5, graph_idx=0)

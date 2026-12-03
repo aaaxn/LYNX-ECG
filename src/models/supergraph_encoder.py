@@ -1,11 +1,3 @@
-"""GATv2 encoder for the supergraph of subgraph embeddings.
-
-Receives pre-computed edge attributes (assembled upstream by HierGNNModel)
-and runs GATv2Conv message passing.  Lead identity is added to each node
-via a learned embedding.
-
-"""
-
 from __future__ import annotations
 
 import torch
@@ -15,14 +7,13 @@ from torch_geometric.nn import GATv2Conv
 
 
 class SupergraphEncoder(nn.Module):
-    """Stack of GATv2Conv layers over the supergraph with edge step bias."""
-
     def __init__(
         self,
         hidden_channels: int = 128,
         num_heads: int = 4,
         num_layers: int = 2,
         max_edge_step: int = 1,
+        edge_step_mode: str = "signed",
         num_leads: int = 12,
         dropout: float = 0.10,
     ) -> None:
@@ -33,14 +24,20 @@ class SupergraphEncoder(nn.Module):
             )
         if max_edge_step < 1:
             raise ValueError(f"max_edge_step must be >= 1, got {max_edge_step}")
+        mode = edge_step_mode.strip().lower()
+        if mode not in {"signed", "unsigned"}:
+            raise ValueError(
+                f"edge_step_mode must be 'signed' or 'unsigned', got {edge_step_mode!r}"
+            )
 
         self.hidden_channels = hidden_channels
         self.num_heads = num_heads
         self.max_edge_step = max_edge_step
+        self.edge_step_mode = mode
         self.num_leads = num_leads
 
         self.lead_embedding = nn.Embedding(num_leads, hidden_channels)
-        self.step_embedding = nn.Embedding(2 * max_edge_step + 3, hidden_channels)
+        self.step_embedding = nn.Embedding(self._num_step_buckets(), hidden_channels)
 
         self.convs = nn.ModuleList()
         self.norms = nn.ModuleList()
@@ -60,25 +57,28 @@ class SupergraphEncoder(nn.Module):
             self.norms.append(nn.LayerNorm(hidden_channels))
         self.dropout = nn.Dropout(dropout)
 
+    def _num_step_buckets(self) -> int:
+        k = self.max_edge_step
+        return 2 * k + 3 if self.edge_step_mode == "signed" else k + 2
+
     def _bucketize(self, edge_step: torch.Tensor) -> torch.Tensor:
-        """Map signed step values to embedding bucket ids.
+        """Map signed/unsigned step values to embedding bucket ids.
 
-        Bucket layout: ``0=underflow``, ``1..(2K+1)`` for ``[-K..K]``,
-        ``2K+2=overflow``.
+        Bucket layout (signed): ``0=underflow``, ``1..(2K+1)`` for ``[-K..K]``,
+        ``2K+2=overflow``. Unsigned: ``0..K`` for ``[0..K]``, ``K+1=overflow``.
+
+        The mapping is one clamp. Boolean-mask indexing has a data-dependent
+        shape: it splits the compiled graph and makes the CPU wait for the GPU
+        in the middle of every forward pass.
         """
-        if edge_step.numel() == 0:
-            return edge_step.new_zeros((0,), dtype=torch.long)
-
         step = edge_step.to(dtype=torch.long)
         k = self.max_edge_step
-        bucket = torch.full_like(step, fill_value=2 * k + 2)
-        in_range = (step >= -k) & (step <= k)
-        bucket[step < -k] = 0
-        bucket[in_range] = step[in_range] + k + 1
-        return bucket
+        if self.edge_step_mode == "signed":
+            return (step + (k + 1)).clamp(min=0, max=2 * k + 2)
+        return step.clamp(min=0, max=k + 1)
 
     def embed_step(self, edge_step: torch.Tensor) -> torch.Tensor:
-        """Map raw signed step values to learned embeddings ``[E, H]``."""
+        """Map raw signed/unsigned step values to learned embeddings ``[E, H]``."""
         return self.step_embedding(self._bucketize(edge_step))
 
     def forward(

@@ -34,7 +34,7 @@ from sklearn.metrics import (
 
 from dataset.labels import validate_label_matrix, validate_label_names
 
-__all__ = ["PRIMARY_METRIC_KEYS", "compute_metrics"]
+__all__ = ["PRIMARY_METRIC_KEYS", "compute_metrics", "positive_calls", "tune_thresholds_per_class"]
 
 PRIMARY_METRIC_KEYS: tuple[str, ...] = ("f1/macro", "auroc/macro", "pr_auc/macro")
 
@@ -102,6 +102,17 @@ def _nan_without_positive_support(values: np.ndarray, positive_support: np.ndarr
     out = values.astype(np.float64, copy=True)
     out[~positive_support] = np.nan
     return out
+
+
+def positive_calls(logits: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    """Call a class positive when its sigmoid probability reaches its threshold.
+
+    This is the decision rule of :func:`compute_metrics`. ``thresholds`` holds
+    probability cutoffs and broadcasts against ``logits``, usually on the
+    trailing class axis. A NaN logit is never a positive call.
+    """
+    probs = 1.0 / (1.0 + np.exp(-np.asarray(logits, dtype=np.float64)))
+    return probs >= thresholds
 
 
 def compute_metrics(
@@ -194,7 +205,7 @@ def compute_metrics(
         raise ValueError("threshold values must be finite")
     if not np.all((thresholds >= 0.0) & (thresholds <= 1.0)):
         raise ValueError("threshold values must be in [0, 1]")
-    y_pred = (probs >= thresholds[None, :]).astype(np.int64)
+    y_pred = positive_calls(logits, thresholds[None, :]).astype(np.int64)
 
     auroc_per_class = _per_class(y_true, probs, roc_auc_score)
     pr_auc_per_class = _per_class(y_true, probs, average_precision_score)
@@ -254,3 +265,88 @@ def compute_metrics(
     metrics["ece/macro"] = _macro(ece_per_class)
 
     return metrics
+
+
+def tune_thresholds_per_class(
+    logits: np.ndarray,
+    labels: np.ndarray,
+    *,
+    grid: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pick the per-class probability cutoff that maximizes F1 on ``(logits, labels)``.
+
+    Training calls this on the validation split only; test data never reaches it.
+
+    Args:
+        logits: ``[N, C]`` raw logits (sigmoid is applied internally).
+        labels: ``[N, C]`` 0/1 multi-hot targets.
+        grid: candidate cutoffs shared by every class. By default each class
+            searches every distinct cut of its own probabilities exactly: the
+            candidates are the midpoints between consecutive distinct
+            probabilities (and half the smallest one). A fixed grid would put a
+            floor under the threshold, and at natural class prevalence the
+            F1-optimal cutoff of a rare class can fall below any such floor.
+
+    Returns:
+        ``[C]`` float array. When several cutoffs reach the same best F1, the
+        lowest one wins. Classes with zero positives in ``labels`` (or whose
+        candidates all give F1 = 0) fall back to ``0.5``; the split resolver
+        rejects a validation split that has a class with no positive.
+    """
+    try:
+        logits = np.asarray(logits)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("logits must be a rank-2 array") from exc
+    try:
+        labels = np.asarray(labels)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("labels must be a rank-2 array") from exc
+    if logits.ndim != 2:
+        raise ValueError(f"logits must be rank 2, got shape {logits.shape}")
+    if labels.ndim != 2:
+        raise ValueError(f"labels must be rank 2, got shape {labels.shape}")
+    if logits.shape != labels.shape:
+        raise ValueError(
+            f"logits and labels must share shape, got {logits.shape} vs {labels.shape}"
+        )
+    labels = validate_label_matrix(
+        labels,
+        num_exams=labels.shape[0],
+        num_classes=labels.shape[1],
+        context="tune_thresholds_per_class labels",
+    )
+    shared_grid = None if grid is None else np.asarray(grid, dtype=np.float64)
+    num_classes = logits.shape[1]
+    best = np.full(num_classes, 0.5, dtype=np.float64)
+    if logits.shape[0] == 0:
+        return best
+    probs = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    for c in range(num_classes):
+        y = labels[:, c].astype(np.int64)
+        total_pos = int(y.sum())
+        if total_pos == 0:
+            continue
+        p = probs[:, c]
+        order = np.argsort(p, kind="stable")
+        p_sorted = p[order]
+        y_sorted = y[order]
+        cum_pos_below = np.concatenate([[0], np.cumsum(y_sorted)])
+        n = p.shape[0]
+        if shared_grid is None:
+            distinct = np.unique(p_sorted)
+            grid = 0.5 * (distinct + np.concatenate([[0.0], distinct[:-1]]))
+        else:
+            grid = shared_grid
+        idx = np.searchsorted(p_sorted, grid, side="left")
+        pred_pos = n - idx
+        tp = (total_pos - cum_pos_below[idx]).astype(np.float64)
+        fp = (pred_pos - tp).astype(np.float64)
+        fn = (total_pos - tp).astype(np.float64)
+        precision = np.where(tp + fp > 0, tp / np.maximum(tp + fp, 1.0), 0.0)
+        recall = np.where(tp + fn > 0, tp / np.maximum(tp + fn, 1.0), 0.0)
+        denom = precision + recall
+        f1 = np.where(denom > 0, 2.0 * precision * recall / np.maximum(denom, 1e-12), 0.0)
+        best_idx = int(np.argmax(f1))
+        if f1[best_idx] > 0.0:
+            best[c] = float(grid[best_idx])
+    return best

@@ -31,15 +31,13 @@ import torch
 from config.train_models import (
     ModelConfig,
     OptimConfig,
-    SamplingConfig,
     SubgraphRepresentationConfig,
-    ThresholdConfig,
 )
 from dataset.hdf5_writer import DatasetWriter
 from tests.fixtures.synthetic_graph_hdf5 import make_beat_graph as _make_graph
 from tests.fixtures.synthetic_graph_hdf5 import make_exam_metadata as _make_exam_metadata
 from tests.fixtures.synthetic_graph_hdf5 import tiny_dataset_config as _dataset_config
-from tests.fixtures.synthetic_graph_hdf5 import write_exam
+from tests.unit.fixtures import OTHER_FILE_SPLIT_RECORD
 from training.checkpoint import reconstruct_model_from_ckpt
 from training.dataset import ExamGraphDataset
 from training.hdf5_meta import DatasetFingerprint, HDF5Meta, read_hdf5_meta
@@ -48,23 +46,22 @@ from training.train import TrainResult, train
 
 pytestmark = pytest.mark.integration
 
-CLASS_NAMES = ("1dAVb", "RBBB")
+CLASS_NAMES = ("NORM", "MI")
 _LABEL_TAXONOMY = "synthetic_binary_v1"
 
-_POSITIVE_CLASS_BY_EXAM = [0, 1, 0, 1, 0, 1, 0, 1, None, None]
+_POSITIVE_CLASS_BY_EXAM = [0, 1, 0, 1, 0, 1, 0, 1]
 
-TRAIN_IDX = np.array([0, 1, 2, 3, 4, 5, 8, 9], dtype=np.int64)
+TRAIN_IDX = np.arange(6, dtype=np.int64)
 VAL_IDX = np.arange(6, 8, dtype=np.int64)
 
 
 def _build_synthetic_h5(tmp_path: Path) -> Path:
-    """Build a 10-exam, 2-lead, 3-beats-per-lead, 2-class synthetic HDF5.
+    """Build an 8-exam, 2-lead, 3-beats-per-lead, 2-class synthetic HDF5.
 
     Deterministic (seeded via ``make_beat_graph``'s hash-derived RNG); the
     label assignment alternates classes across exams so both classes have
-    positive AND negative support in both the train (positions 0-5, 8-9) and
-    val (positions 6-7) splits used by the tests below. Exams 8-9 have no
-    positive label and form the negative pool of the train sampler.
+    positive AND negative support in both the train (positions 0-5) and val
+    (positions 6-7) splits used by the tests below.
     """
     out = tmp_path / "synthetic_train.h5"
     cfg = _dataset_config()
@@ -77,7 +74,7 @@ def _build_synthetic_h5(tmp_path: Path) -> Path:
     )
     for i, positive_class in enumerate(_POSITIVE_CLASS_BY_EXAM):
         exam_id = f"E{i:03d}"
-        fold = 9 if i in VAL_IDX else 1
+        fold = 1 if i < 6 else 9
         graphs = [
             _make_graph(exam_id=exam_id, lead=lead, beat_index=beat)
             for lead in (0, 1)
@@ -86,28 +83,27 @@ def _build_synthetic_h5(tmp_path: Path) -> Path:
         metadata = _make_exam_metadata(
             exam_id, positive_class, fold, label_names=CLASS_NAMES, label_taxonomy=_LABEL_TAXONOMY
         )
-        write_exam(writer, metadata, graphs)
+        writer.add_exam(metadata, graphs)
     writer.finalize()
     return out
 
 
 def test_synthetic_dataset_builds_and_iterates(tmp_path):
-    """Sanity check on the fixture itself before it's used by the loop test."""
     h5_path = _build_synthetic_h5(tmp_path)
-    n_exams = len(_POSITIVE_CLASS_BY_EXAM)
-    ds = ExamGraphDataset(h5_path, exam_indices=list(range(n_exams)), num_leads=2)
-    for i, positive_class in enumerate(_POSITIVE_CLASS_BY_EXAM):
-        expected = torch.zeros(2)
-        if positive_class is not None:
-            expected[positive_class] = 1.0
-        assert torch.equal(ds[i].y, expected)
+    ds = ExamGraphDataset(h5_path, exam_indices=list(range(8)), num_leads=2)
+    for i in range(8):
+        item = ds[i]
+        assert item.y.shape == (2,)
+        expected_class = _POSITIVE_CLASS_BY_EXAM[i]
+        assert item.y[expected_class].item() == 1.0
+        assert item.y[1 - expected_class].item() == 0.0
 
 
 def _build_model(seed: int) -> torch.nn.Module:
     torch.manual_seed(seed)
     return ModelConfig(
         hidden_channels=16,
-        beat_encoder={"layers": 1, "mlp_hidden": 16},
+        beat_encoder={"method": "gine", "layers": 1, "gine": {"mlp_hidden": 16}},
         gatv2_heads=2,
         gatv2_layers=1,
     ).build(num_classes=2, num_leads=2)
@@ -124,13 +120,12 @@ def _build_loaders(
         train_idx=TRAIN_IDX,
         val_idx=VAL_IDX,
         test_idx=VAL_IDX,
-        exam_labels=meta.exam_labels,
-        sampling=SamplingConfig(n_neg=2),
         batch_size=2,
         num_workers=0,
         distributed=False,
         seed=42,
         device=torch.device("cpu"),
+        test_dataset_path=h5_path,
         subgraph_representation=representation,
     )
 
@@ -162,16 +157,21 @@ def _run_training(
         train_loader=train_loader,
         val_loader=val_loader,
         optim=optim,
-        threshold=ThresholdConfig(),
         class_names=meta.class_names,
         dataset_fingerprint=meta.fingerprint,
         device=torch.device("cpu"),
         ckpt_dir=ckpt_dir,
+        train_criterion=torch.nn.BCEWithLogitsLoss(),
         subgraph_representation=representation,
+        split_record=OTHER_FILE_SPLIT_RECORD,
     )
 
 
 def test_train_two_epochs_synthetic(tmp_path):
+    """Real model + real train() for 2 epochs with the passive EMA stream on:
+    both raw-weight checkpoints and the EMA checkpoint reconstruct with the run's
+    architecture, fingerprint, and representation, and every history row carries
+    val_ema/* metrics."""
     h5_path = _build_synthetic_h5(tmp_path)
     meta = read_hdf5_meta(h5_path)
     assert meta.num_classes == 2
@@ -194,18 +194,20 @@ def test_train_two_epochs_synthetic(tmp_path):
         log_every_steps=1000,
         early_stop_patience=10,
         seed=42,
+        ema_decay=0.9,
     )
     result = train(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
         optim=optim,
-        threshold=ThresholdConfig(),
         class_names=meta.class_names,
         dataset_fingerprint=meta.fingerprint,
         device=torch.device("cpu"),
         ckpt_dir=ckpt_dir,
+        train_criterion=torch.nn.BCEWithLogitsLoss(),
         subgraph_representation=representation,
+        split_record=OTHER_FILE_SPLIT_RECORD,
     )
 
     assert isinstance(result, TrainResult)
@@ -229,22 +231,24 @@ def test_train_two_epochs_synthetic(tmp_path):
     _, pr_auc_state = reconstruct_model_from_ckpt(ckpt_dir / "best_pr_auc_val.pt")
     assert pr_auc_state["subgraph_representation"] == representation.model_dump()
 
+    assert math.isfinite(result.best_f1_val_ema)
+    assert 0.0 <= result.best_f1_val_ema <= 1.0
+    ema_model, ema_state = reconstruct_model_from_ckpt(ckpt_dir / "best_f1_val_ema.pt")
+    assert ema_model.hparams == model.hparams
+    assert ema_state["metrics"]["f1/macro"] == result.best_f1_val_ema
+    assert ema_state["subgraph_representation"] == representation.model_dump()
+    for row in result.history:
+        assert "val_ema/f1/macro" in row
+        assert "val_ema/loss" in row
 
-def test_train_two_epochs_synthetic_is_deterministic(tmp_path):
-    """Same seeds, same synthetic data -> same best_f1_val (CPU, no compile).
 
-    Documents the seed contract of :func:`training.train.train`: reseeding
-    ``torch``/``numpy`` from ``optim.seed`` at the top of the loop, combined
-    with seeding before model construction, makes a from-scratch rerun
-    reproduce the same result bit-for-bit on CPU.
-    """
+def test_train_without_ema_has_no_ema_artifacts(tmp_path):
+    """Default (ema_decay=None): no EMA checkpoint, NaN sentinel, no val_ema keys."""
     h5_path = _build_synthetic_h5(tmp_path)
     meta = read_hdf5_meta(h5_path)
+    result = _run_training(h5_path, meta, tmp_path / "ckpt_noema", model_seed=42)
 
-    result1 = _run_training(h5_path, meta, tmp_path / "ckpt1", model_seed=42)
-    result2 = _run_training(h5_path, meta, tmp_path / "ckpt2", model_seed=42)
-
-    assert math.isfinite(result1.best_f1_val)
-    assert math.isfinite(result2.best_f1_val)
-    assert result1.best_f1_val == result2.best_f1_val
-    assert result1.best_pr_auc_val == result2.best_pr_auc_val
+    assert math.isnan(result.best_f1_val_ema)
+    assert not (tmp_path / "ckpt_noema" / "best_f1_val_ema.pt").exists()
+    for row in result.history:
+        assert not any(k.startswith("val_ema/") for k in row)

@@ -9,20 +9,16 @@ Measures and reports five groups of metrics:
 
 Usage:
     uv run python scripts/evaluation/efficiency_eval.py \\
-        --ckpt results/code100_tp_s55555/best_f1_val.pt \\
+        --ckpt results/code100_tp_split_paper_s55555/best_f1_val.pt \\
         --dataset graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
-from explain.report import (
-    build_analysis_report,
-    capture_report_provenance,
-    write_analysis_report,
-)
 from training.efficiency import (
     count_parameters,
     format_params_human,
@@ -32,8 +28,6 @@ from training.efficiency import (
     measure_peak_memory,
 )
 from training.inference import load_checkpoint_and_dataset, resolve_device
-
-SCRIPT_NAME = "efficiency_eval"
 
 
 def _divider(title: str = "", width: int = 72) -> str:
@@ -109,13 +103,6 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"incompatible checkpoint/dataset: {exc}") from exc
     model, meta = bundle.model, bundle.meta
-    provenance = capture_report_provenance(
-        args.ckpt,
-        args.dataset,
-        checkpoint_state=bundle.state,
-        checkpoint_sha256=bundle.checkpoint_sha256,
-        dataset_meta=meta,
-    )
     class_names = list(meta.class_names)
     n_exams_total = meta.total_exams
 
@@ -138,7 +125,7 @@ def main() -> None:
         print(f"\n{_divider('1. PARAMETERS')}")
         param_stats = count_parameters(model)
         total = int(param_stats["total"])
-        submodules: dict[str, int] = param_stats["submodules"]  # type: ignore[assignment]
+        submodules: dict[str, int] = param_stats["submodules"]
         print(f"  {'total':<28}  {format_params_human(total):>8}  ({total:,})")
         for name, count in submodules.items():
             pct = 100.0 * count / total if total > 0 else 0.0
@@ -147,16 +134,16 @@ def main() -> None:
 
         print(f"\n{_divider('2. GRAPH REDUCTION')}")
         red_stats = graph_reduction_stats(dataset)
-        n_graphs = int(red_stats["n_graphs"])  # type: ignore[arg-type]
-        target_sr = int(red_stats["target_sampling_rate_hz"])  # type: ignore[arg-type]
-        source_sr = int(red_stats["source_sampling_rate_hz"])  # type: ignore[arg-type]
+        n_graphs = int(red_stats["n_graphs"])
+        target_sr = int(red_stats["target_sampling_rate_hz"])
+        source_sr = int(red_stats["source_sampling_rate_hz"])
         print(f"  graphs (beats) in dataset  : {n_graphs:,}")
-        print(f"  exams  in dataset          : {int(red_stats['n_exams']):,}")  # type: ignore[arg-type]
+        print(f"  exams  in dataset          : {int(red_stats['n_exams']):,}")
         print(f"  post-resample rate         : {target_sr} Hz")
         print(f"  native source rate         : {source_sr} Hz")
 
-        orig = red_stats["original_nodes_per_beat"]  # type: ignore[index]
-        reduced = red_stats["reduced_nodes_per_beat"]  # type: ignore[index]
+        orig = red_stats["original_nodes_per_beat"]
+        reduced = red_stats["reduced_nodes_per_beat"]
         print(f"\n  {'metric':<48}  {'mean':>8}  {'median':>8}  {'std':>8}")
         print(f"  {'─' * 78}")
         print(
@@ -168,10 +155,10 @@ def main() -> None:
             f"  {reduced['mean']:>8.1f}  {reduced['median']:>8.1f}  {reduced['std']:>8.1f}"
         )
 
-        rd_r = red_stats["reduction_fraction_resampled"]  # type: ignore[index]
-        rt_r = red_stats["retained_fraction_resampled"]  # type: ignore[index]
-        rd_n = red_stats["reduction_fraction_native"]  # type: ignore[index]
-        rt_n = red_stats["retained_fraction_native"]  # type: ignore[index]
+        rd_r = red_stats["reduction_fraction_resampled"]
+        rt_r = red_stats["retained_fraction_resampled"]
+        rd_n = red_stats["reduction_fraction_native"]
+        rt_n = red_stats["retained_fraction_native"]
 
         print(
             f"  {f'nodes REMOVED vs {target_sr} Hz post-resample (sparsity)':<48}"
@@ -194,9 +181,9 @@ def main() -> None:
             f" {rd_n['mean'] * 100:.1f}% removed vs native {source_sr} Hz"
         )
 
-        epb = red_stats["edges_per_beat"]  # type: ignore[index]
-        npe = red_stats["nodes_per_exam"]  # type: ignore[index]
-        epe = red_stats["edges_per_exam"]  # type: ignore[index]
+        epb = red_stats["edges_per_beat"]
+        npe = red_stats["nodes_per_exam"]
+        epe = red_stats["edges_per_exam"]
         print(
             f"  {'edges/beat':<48}  {epb['mean']:>8.1f}  {epb['median']:>8.1f}  {epb['std']:>8.1f}"
         )
@@ -249,16 +236,17 @@ def main() -> None:
 
     out_path = args.output or (Path("reports/efficiency") / f"{args.ckpt.stem}.json")
     parameters = {
+        "checkpoint": str(args.ckpt.resolve()),
+        "dataset": str(args.dataset.resolve()),
         "device": args.device,
         "n_exams": args.n_exams,
         "warmup": args.warmup,
         "n_flops_exams": args.n_flops_exams,
         "n_memory_exams": args.n_memory_exams,
     }
-    report = build_analysis_report(
-        script=SCRIPT_NAME, provenance=provenance, parameters=parameters, payload=results
-    )
-    write_analysis_report(out_path, report)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    report = {"parameters": parameters, "results": results}
+    out_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(f"wrote {out_path}")
 
 

@@ -1,5 +1,3 @@
-"""Regression tests for the build_datasets / build_loaders_from_datasets split."""
-
 from __future__ import annotations
 
 from pathlib import Path

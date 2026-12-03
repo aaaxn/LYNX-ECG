@@ -64,7 +64,6 @@ class BuildReport:
             self._skipped_fp = open(self.skipped_path, "w", encoding="utf-8")  # noqa: SIM115
 
     def append_skip(self, event: SkipEvent) -> None:
-        """Append one event to ``skipped.jsonl`` and update counters."""
         self._skip_breakdown[event.reason] += 1
         if self._skipped_fp is not None:
             self._skipped_fp.write(json.dumps(event.to_dict()) + "\n")
@@ -102,7 +101,6 @@ class BuildReport:
         self.n_edges_written = int(n_edges)
 
     def summary_dict(self) -> dict[str, Any]:
-        """Aggregated summary as a plain dict (used both in JSON and HDF5 attrs)."""
         return {
             "dataset_filename": self.dataset_filename,
             "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -132,7 +130,6 @@ class BuildReport:
         }
 
     def hdf5_attrs(self) -> dict[str, Any]:
-        """Subset of summary suitable for direct HDF5 attribute writing."""
         return {
             "n_exams_seen": int(self.n_exams_seen),
             "n_exams_kept": int(self.n_exams_kept),
@@ -149,7 +146,6 @@ class BuildReport:
         }
 
     def close(self) -> None:
-        """Write ``report.json`` and close ``skipped.jsonl``."""
         fp = self._skipped_fp
         if fp is not None:
             self._skipped_fp = None

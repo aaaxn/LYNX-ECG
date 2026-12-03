@@ -1,5 +1,7 @@
+import json
+
 import pytest
-from rhythm_lead_summary import variant_keys
+from rhythm_lead_summary import load, variant_keys, verdicts_with
 
 pytestmark = pytest.mark.unit
 
@@ -27,3 +29,40 @@ def test_random_families_keep_every_draw():
         "rr_irregularized_0",
         "rr_irregularized_1",
     ]
+
+
+def _report(seed: int, thresholds: list[float] | None, blocks: list[bool]) -> dict:
+    report = {
+        "seed": seed,
+        "class_order": ["SB", "AF"],
+        "exams": [
+            {"exam_id": str(i), **({"interventions": {}} if has else {})}
+            for i, has in enumerate(blocks)
+        ],
+    }
+    if thresholds is not None:
+        report["decision_thresholds"] = thresholds
+    return report
+
+
+def test_load_rejects_a_report_without_checkpoint_thresholds(tmp_path):
+    paths = []
+    for seed, thresholds in ((1, [0.02, 0.1]), (2, None)):
+        path = tmp_path / f"s{seed}.json"
+        path.write_text(json.dumps(_report(seed, thresholds, [True])))
+        paths.append(path)
+
+    with pytest.raises(SystemExit, match="decision_thresholds"):
+        load(paths)
+
+
+def test_each_verdict_carries_the_thresholds_of_its_own_seed():
+    reports = [
+        _report(1, [0.02, 0.1], [True, False, True]),
+        _report(2, [0.3, 0.4], [False, True, True]),
+    ]
+
+    verdicts, thresholds = verdicts_with(reports, "interventions")
+
+    assert [e["exam_id"] for e in verdicts] == ["0", "2", "1", "2"]
+    assert thresholds.tolist() == [[0.02, 0.1], [0.02, 0.1], [0.3, 0.4], [0.3, 0.4]]

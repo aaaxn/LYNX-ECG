@@ -49,20 +49,25 @@ def _finite_mean(values: np.ndarray) -> float:
 def paper_metric_values(
     labels: np.ndarray,
     probabilities: np.ndarray,
+    thresholds: np.ndarray,
 ) -> dict[str, float]:
     """Compute the three paper macro metrics directly from probabilities.
 
     This is the probability-input equivalent of :func:`training.metrics.compute_metrics`
-    restricted to the reported F1@0.5, AUROC, and AUPRC keys. Classes without
+    restricted to the reported AUROC, AUPRC, and F1 keys. F1 uses ``thresholds``,
+    the ``[classes]`` cutoffs that the model tuned on its validation split. Classes without
     positive support are excluded from each macro, matching that module's
     contract while avoiding unrelated calibration work inside every bootstrap.
     """
 
     labels, probabilities = _validate_labels_and_probabilities(labels, probabilities)
+    thresholds = np.asarray(thresholds, dtype=np.float64)
+    if thresholds.shape != (labels.shape[1],):
+        raise ValueError(f"thresholds must have shape ({labels.shape[1]},), got {thresholds.shape}")
     f1_values = np.full(labels.shape[1], np.nan, dtype=np.float64)
     auroc_values = np.full(labels.shape[1], np.nan, dtype=np.float64)
     auprc_values = np.full(labels.shape[1], np.nan, dtype=np.float64)
-    predictions = probabilities >= 0.5
+    predictions = probabilities >= thresholds[None, :]
     for class_index in range(labels.shape[1]):
         target = labels[:, class_index]
         positive_count = int(target.sum())
@@ -119,6 +124,7 @@ def _validate_model_scores(
 def summarize_model_metrics(
     labels: np.ndarray,
     model_scores: Mapping[str, np.ndarray],
+    model_thresholds: Mapping[str, np.ndarray],
     *,
     seeds: Sequence[int],
 ) -> dict[str, dict[str, object]]:
@@ -133,7 +139,7 @@ def summarize_model_metrics(
                 f"{model}: score seed axis {scores.shape[0]} != seed count {len(seed_tuple)}"
             )
         per_seed = {
-            str(seed): paper_metric_values(labels, scores[index])
+            str(seed): paper_metric_values(labels, scores[index], model_thresholds[model][index])
             for index, seed in enumerate(seed_tuple)
         }
         summary[model] = {
@@ -158,6 +164,7 @@ def summarize_model_metrics(
 def paired_model_bootstrap(
     labels: np.ndarray,
     model_scores: Mapping[str, np.ndarray],
+    model_thresholds: Mapping[str, np.ndarray],
     *,
     reference_model: str,
     n_boot: int,
@@ -170,6 +177,7 @@ def paired_model_bootstrap(
     return paired_bootstrap_model_differences(
         labels,
         validated,
+        model_thresholds,
         paper_metric_values,
         _PRIMARY_METRIC_KEYS,
         reference_model=reference_model,

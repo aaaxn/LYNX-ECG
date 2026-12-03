@@ -93,8 +93,6 @@ class RegionIntervals:
 
 @dataclass(frozen=True)
 class RegionNodeMasks:
-    """Disjoint graph-local node masks for PR, QRS, and T."""
-
     pr: torch.Tensor
     qrs: torch.Tensor
     t: torch.Tensor
@@ -119,7 +117,6 @@ class RegionNodeMasks:
         raise KeyError(region)
 
     def for_coalition(self, regions: Set[ECGRegion]) -> torch.Tensor:
-        """Return the union mask for ``regions``; the empty coalition is all false."""
         coalition = torch.zeros_like(self.pr)
         for region in regions:
             coalition |= self[region]

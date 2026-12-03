@@ -16,15 +16,3 @@ then a second attention pools leads into a single per-exam vector. The
 ``ClassificationHead`` projects to ``num_classes`` logits for BCEWithLogits
 multi-label training.
 """
-
-from models.heads import ClassificationHead
-from models.hier_model import HierGNNModel
-from models.subgraph_encoder import SubgraphEncoder
-from models.supergraph_encoder import SupergraphEncoder
-
-__all__ = [
-    "ClassificationHead",
-    "HierGNNModel",
-    "SubgraphEncoder",
-    "SupergraphEncoder",
-]
