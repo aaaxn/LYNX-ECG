@@ -142,14 +142,10 @@ def run_accumulated_training_step(
     ``gradient_accumulation_steps`` micro-batches) with example-weighted
     gradient accumulation.
 
-    Each micro-batch contributes ``loss_i * n_i`` to the backward pass (``n_i`` =
-    its example count), so once summed across the window the accumulated
-    ``.grad`` is the gradient of the *summed* per-example loss; dividing once by
-    the window's total example count ``N`` turns it into the gradient of the
-    *mean* loss over the concatenated examples, identical to a single
-    forward/backward on one batch of all ``N`` examples for a mean-reduction
-    ``loss_fn``. Gradients are zeroed once at the window start, clipped once, and
-    the optimizer steps once.
+    The accumulated gradient is the gradient of the *mean* loss over all examples
+    of the window, identical to a single forward/backward on one batch of all of
+    them for a mean-reduction ``loss_fn``. Gradients are zeroed once at the window
+    start, clipped once, and the optimizer steps once.
 
     Under DDP the all-reduce is suppressed on every micro-batch except the last
     via :func:`ddp.no_sync_context`; the final micro-batch's backward reduces the
@@ -206,9 +202,7 @@ def run_train_epoch(
     """Train one epoch, grouping the loader's micro-batches into windows of
     ``optim.gradient_accumulation_steps`` and taking one optimizer step per
     window (:func:`run_accumulated_training_step`). Returns the rank-local
-    running sums for the epoch summary. With the
-    default ``gradient_accumulation_steps == 1`` every window is a single
-    micro-batch.
+    running sums for the epoch summary.
     """
     running_loss = torch.zeros((), dtype=torch.float64, device=device)
     running_count = 0

@@ -154,10 +154,8 @@ def expand_subgraph_scores_to_nodes(
 ) -> torch.Tensor:
     """Broadcast per-subgraph importance to per-node importance.
 
-    Attention is computed at subgraph (beat) granularity; to score it as
-    node-level importance, each node inherits its subgraph's score.
-    ``subgraph_scores`` is ``[num_subgraphs]`` and the result is ``[N]``
-    aligned with the node feature rows.
+    Each node inherits its subgraph's score. ``subgraph_scores`` is
+    ``[num_subgraphs]`` and the result is ``[N]`` aligned with the node feature rows.
     """
     if subgraph_scores.dim() != 1:
         raise ValueError(f"subgraph_scores must be 1-D, got shape {tuple(subgraph_scores.shape)}")
