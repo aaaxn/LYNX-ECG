@@ -1,8 +1,7 @@
 """Unit tests for structural deletion (explain.occlusion).
 
-The point of structural deletion (vs. the feature-baseline "deletion" in
-explain.faithfulness) is that a node's or subgraph's *presence* is removed
-regardless of its feature magnitude, and its incident edges go with it. These
+Structural deletion removes a node's or subgraph's *presence* regardless of its
+feature magnitude, and its incident edges go with it. These
 tests pin both node-level (delete_nodes) and subgraph-level (delete_subgraphs)
 guarantees, their respective empty-{subgraph,exam} guards, the
 node-importance-to-lead reduction, the lead occlusion curve, and the

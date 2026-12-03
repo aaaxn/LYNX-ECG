@@ -2,7 +2,7 @@
 
 Does the model's node-level importance (Integrated-Gradients attribution, or
 attention expanded to nodes via
-:func:`explain.faithfulness.expand_subgraph_scores_to_nodes`) concentrate in the
+:func:`expand_subgraph_scores_to_nodes`) concentrate in the
 fiducial region that *defines* each diagnosis? The lift measures how much.
 
 Region windows are expressed relative to each beat's R-peak in seconds and
@@ -174,3 +174,25 @@ def region_alignment(importance: torch.Tensor, region_mask: torch.Tensor) -> Ali
         n_region_nodes=n_region,
         n_nodes=n_nodes,
     )
+
+
+def expand_subgraph_scores_to_nodes(
+    subgraph_scores: torch.Tensor, subgraph_node_batch: torch.Tensor
+) -> torch.Tensor:
+    """Broadcast per-subgraph importance to per-node importance.
+
+    Attention is computed at subgraph (beat) granularity; to score it as
+    node-level importance, each node inherits its subgraph's score.
+    ``subgraph_scores`` is ``[num_subgraphs]`` and the result is ``[N]``
+    aligned with the node feature rows.
+    """
+    if subgraph_scores.dim() != 1:
+        raise ValueError(f"subgraph_scores must be 1-D, got shape {tuple(subgraph_scores.shape)}")
+    num_subgraphs = int(subgraph_node_batch.max()) + 1 if subgraph_node_batch.numel() else 0
+    if subgraph_scores.numel() != num_subgraphs:
+        raise ValueError(
+            f"subgraph_scores has {subgraph_scores.numel()} entries but "
+            f"subgraph_node_batch implies {num_subgraphs} subgraphs (ids 0..max); "
+            f"ids must be contiguous from 0"
+        )
+    return subgraph_scores[subgraph_node_batch]

@@ -34,12 +34,12 @@ import torch
 from explain.attribution import integrated_gradients
 from explain.clinical_alignment import (
     decoy_region_window,
+    expand_subgraph_scores_to_nodes,
     region_alignment,
     region_node_mask,
     region_window,
 )
 from explain.ecg_timing import exam_timing
-from explain.faithfulness import expand_subgraph_scores_to_nodes
 from training.bootstrap import median_iqr_ci
 from training.inference import load_checkpoint_and_dataset, resolve_device, single_exam_inputs
 

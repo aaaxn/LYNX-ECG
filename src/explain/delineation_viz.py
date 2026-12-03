@@ -16,8 +16,19 @@ from explain.common_support import RegionDefinitionMethod
 from explain.delineation_qc import DelineationRecord
 from explain.delineation_workflow import DelineationQCReport
 from explain.ecg_taxonomy import REGION_ORDER, TWELVE_LEAD_DISPLAY_NAMES
-from explain.figure_labels import METHOD_LABELS, REGION_COLORS
 from explain.region_intervention import FixedRegionProtocol, fixed_region_intervals
+
+METHOD_LABELS: dict[RegionDefinitionMethod, str] = {
+    RegionDefinitionMethod.FIXED_LEGACY: "Legacy fixed",
+    RegionDefinitionMethod.FIXED_STANDARDIZED: "Standardized fixed",
+    RegionDefinitionMethod.PROMINENCE: "Prominence",
+}
+
+REGION_COLORS: dict[str, str] = {
+    "pr": "#0072B2",
+    "qrs": "#D55E00",
+    "t": "#009E73",
+}
 
 
 def _fixed_regions(

@@ -1,9 +1,8 @@
 """Shared validation of the forward-kwargs dict that explanation methods accept.
 
-Every explanation method (attribution, faithfulness, ...) is handed the same
-``inputs`` dict that :meth:`models.hier_model.HierGNNModel.forward` consumes and
-perturbs ``x`` around it. Centralizing the contract here keeps the validation
-identical across methods and gives one place to evolve it.
+Integrated Gradients, input replication, and structural deletion all take the
+``inputs`` dict that :meth:`models.hier_model.HierGNNModel.forward` consumes.
+Centralizing the contract here keeps the validation identical across them.
 """
 
 from __future__ import annotations

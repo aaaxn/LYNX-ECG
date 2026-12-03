@@ -13,6 +13,7 @@ from explain.clinical_alignment import (
     AlignmentScore,
     RegionWindow,
     decoy_region_window,
+    expand_subgraph_scores_to_nodes,
     region_alignment,
     region_node_mask,
     region_window,
@@ -108,3 +109,20 @@ def test_alignment_nan_when_zero_total_importance():
 def test_alignment_rejects_non_bool_mask():
     with pytest.raises(ValueError):
         region_alignment(torch.ones(3), torch.tensor([1, 1, 0]))
+
+
+def test_expand_subgraph_scores_to_nodes():
+    subgraph_scores = torch.tensor([10.0, 20.0, 30.0])
+    subgraph_node_batch = torch.tensor([0, 0, 1, 1, 1, 2])
+    node_scores = expand_subgraph_scores_to_nodes(subgraph_scores, subgraph_node_batch)
+    assert torch.equal(node_scores, torch.tensor([10.0, 10.0, 20.0, 20.0, 20.0, 30.0]))
+
+
+def test_expand_rejects_wrong_dim():
+    with pytest.raises(ValueError, match="must be 1-D"):
+        expand_subgraph_scores_to_nodes(torch.zeros(3, 1), torch.tensor([0, 1, 2]))
+
+
+def test_expand_rejects_count_mismatch():
+    with pytest.raises(ValueError):
+        expand_subgraph_scores_to_nodes(torch.zeros(4), torch.tensor([0, 1, 2]))

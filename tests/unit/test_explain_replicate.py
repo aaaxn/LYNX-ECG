@@ -2,8 +2,8 @@
 
 ``replicate_inputs`` tiles a single-exam forward-kwargs dict as ``n``
 structurally disjoint batch copies. These tests pin the offset arithmetic
-(shapes + exact values) and the independence guarantee the batched IG /
-faithfulness code below relies on: copy ``i``'s logits must equal what a
+(shapes + exact values) and the independence guarantee that batched Integrated
+Gradients relies on: copy ``i``'s logits must equal what a
 standalone forward on copy ``i`` alone would produce, regardless of what the
 other copies' ``x`` rows contain.
 """

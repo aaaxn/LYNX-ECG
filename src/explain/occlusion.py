@@ -1,7 +1,7 @@
 """Structural deletion (occlusion) for *causal* importance tests.
 
-Faithfulness (:mod:`explain.faithfulness`) "removes" a node by overwriting its
-features with the Integrated-Gradients baseline while keeping its edges. That
+A feature-baseline perturbation "removes" a node by overwriting its features
+with the Integrated-Gradients baseline while keeping its edges. That
 perturbation scales with the node's feature magnitude, so a near-isoelectric
 node (tiny amplitude) is barely perturbed no matter how much the model relies on
 it. For a causal region test -- "does the 1dAVb logit depend on the PR-interval
