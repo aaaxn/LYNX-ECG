@@ -24,6 +24,7 @@ pytestmark = pytest.mark.integration
 _CLASS_NAMES = ("NORM", "MI", "STTC", "CD", "HYP")
 _NUM_LEADS = 2
 _NUM_CLASSES = 5
+_STORED_THRESHOLD = 0.4
 _IN_CHANNELS = 2
 _EDGE_DIM = 2
 
@@ -131,7 +132,7 @@ def _build_checkpoint(
         scheduler=scheduler,
         epoch=3,
         metric_dict={"f1/macro": 0.42},
-        thresholds=np.full(_NUM_CLASSES, 0.4, dtype=np.float64),
+        thresholds=np.full(_NUM_CLASSES, _STORED_THRESHOLD, dtype=np.float64),
         class_names=list(_CLASS_NAMES),
         dataset_fingerprint=read_hdf5_meta(h5_path).fingerprint,
         symmetrize_edges=False,
@@ -278,7 +279,7 @@ def test_evaluate_cli_per_class_val_uses_ckpt_thresholds(tmp_path):
     assert code == 0
     payload = json.loads(out.read_text())
     assert payload["threshold_mode"] == "per_class_val"
-    assert payload["threshold"] == pytest.approx([0.4] * _NUM_CLASSES)
+    assert payload["threshold"] == pytest.approx([_STORED_THRESHOLD] * _NUM_CLASSES)
 
 
 @pytest.mark.parametrize(
