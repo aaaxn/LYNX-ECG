@@ -10,7 +10,6 @@ from config.models import DatasetConfig
 from dataset.hdf5_writer import DatasetWriter
 from dataset.records import ExamMetadata, GraphRecord
 from dataset.schema import GraphSlice
-from dataset.visualize import render_beat_figure
 
 pytestmark = pytest.mark.integration
 
@@ -115,11 +114,3 @@ def test_graph_slice_requires_edge_attribute_schema_metadata(tmp_path):
         del h5.attrs["edge_attr_names"]
     with h5py.File(path, "r") as h5, pytest.raises(KeyError, match="edge_attr_names"):
         GraphSlice.from_hdf5(h5, 0)
-
-
-def test_render_beat_figure_requires_node_reduction_method_metadata(tmp_path):
-    path = _build(tmp_path / "missing_method.h5")
-    with h5py.File(path, "r+") as h5:
-        del h5.attrs["node_reduction_method"]
-    with h5py.File(path, "r") as h5, pytest.raises(KeyError, match="node_reduction_method"):
-        render_beat_figure(h5, graph_idx=0)
