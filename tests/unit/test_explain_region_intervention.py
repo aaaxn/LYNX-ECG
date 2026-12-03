@@ -1,5 +1,3 @@
-"""Public contracts for graph-local PR-QRS-T region interventions."""
-
 from __future__ import annotations
 
 import pytest

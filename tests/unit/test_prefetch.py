@@ -1,5 +1,3 @@
-"""Tests for the background prefetch iterator."""
-
 from __future__ import annotations
 
 import threading
@@ -41,14 +39,13 @@ def test_producer_exception_reraised_at_consumer():
 def test_immediate_producer_exception():
     def gen():
         raise FileNotFoundError("missing source")
-        yield  # pragma: no cover
+        yield
 
     with pytest.raises(FileNotFoundError, match="missing source"):
         next(prefetch_iter(gen()))
 
 
 def test_backpressure_bounded_by_depth():
-    """The producer never runs more than depth items ahead of the consumer."""
     produced = []
 
     def gen():

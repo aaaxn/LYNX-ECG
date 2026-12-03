@@ -1,5 +1,3 @@
-"""Labeled protocol and prominence-candidate overlays for delineation QC."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -13,10 +11,8 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
 from dataset.raw_signal import load_preprocessed_exam_signal
-from dataset.sources import resolve_source_path
 from ecg_artifact_io import staged_artifact
 from explain.common_support import RegionDefinitionMethod
-from explain.delineation import DelineationMethod
 from explain.delineation_qc import DelineationRecord
 from explain.delineation_workflow import DelineationQCReport
 from explain.ecg_taxonomy import REGION_ORDER, TWELVE_LEAD_DISPLAY_NAMES
@@ -25,7 +21,6 @@ from explain.region_intervention import FixedRegionProtocol, fixed_region_interv
 METHOD_LABELS: dict[RegionDefinitionMethod, str] = {
     RegionDefinitionMethod.FIXED_LEGACY: "Legacy fixed",
     RegionDefinitionMethod.FIXED_STANDARDIZED: "Standardized fixed",
-    RegionDefinitionMethod.DWT: "DWT",
     RegionDefinitionMethod.PROMINENCE: "Prominence",
 }
 
@@ -34,12 +29,6 @@ REGION_COLORS: dict[str, str] = {
     "qrs": "#D55E00",
     "t": "#009E73",
 }
-
-_BASE_COLUMNS = (
-    METHOD_LABELS[RegionDefinitionMethod.FIXED_LEGACY],
-    METHOD_LABELS[RegionDefinitionMethod.FIXED_STANDARDIZED],
-    METHOD_LABELS[RegionDefinitionMethod.DWT],
-)
 
 
 def _fixed_regions(
@@ -135,21 +124,17 @@ def _draw_r_anchor(ax: plt.Axes) -> None:
     ax.axvline(0.0, color="#555555", linestyle="--", linewidth=0.7)
 
 
-def _protocol_columns(report: DelineationQCReport, *, selected_only: bool) -> tuple[str, ...]:
-    selected = report.config.selected_prominence_candidate
-    candidates = [selected] if selected_only else list(report.config.prominence_candidates)
-    return _BASE_COLUMNS + tuple(
-        f"Prominence: {candidate}{' (selected)' if candidate == selected else ''}"
-        for candidate in candidates
+def _protocol_columns(report: DelineationQCReport) -> tuple[str, str, str]:
+    return (
+        METHOD_LABELS[RegionDefinitionMethod.FIXED_LEGACY],
+        METHOD_LABELS[RegionDefinitionMethod.FIXED_STANDARDIZED],
+        f"{METHOD_LABELS[RegionDefinitionMethod.PROMINENCE]}: "
+        f"{report.config.selected_prominence_candidate}",
     )
 
 
-def _record_index(
-    report: DelineationQCReport,
-) -> dict[tuple[DelineationMethod, str, int], DelineationRecord]:
-    return {
-        (record.method, record.candidate, record.graph_idx): record for record in report.records
-    }
+def _record_index(report: DelineationQCReport) -> dict[int, DelineationRecord]:
+    return {record.graph_idx: record for record in report.records}
 
 
 def write_delineation_review_pdf(
@@ -158,24 +143,11 @@ def write_delineation_review_pdf(
     output_path: Path,
     *,
     overwrite: bool = False,
-    selected_prominence_only: bool = False,
 ) -> int:
-    """Render 12 leads with fixed, DWT, and prominence region overlays."""
     dataset_path = dataset_path.resolve()
     if report.dataset.path != str(dataset_path):
         raise ValueError("report dataset path does not match the overlay dataset")
-    raw_source_path = resolve_source_path(
-        report.dataset.dataset_source, report.dataset.source_variant
-    ).resolve()
-    if str(raw_source_path) != report.dataset.raw_source_path:
-        raise ValueError("report raw-source path does not match the configured source")
-    selected_candidate = report.config.selected_prominence_candidate
-    prominence_candidates = (
-        [selected_candidate]
-        if selected_prominence_only
-        else list(report.config.prominence_candidates)
-    )
-    protocol_columns = _protocol_columns(report, selected_only=selected_prominence_only)
+    protocol_columns = _protocol_columns(report)
     records = _record_index(report)
     pages = 0
 
@@ -269,25 +241,15 @@ def write_delineation_review_pdf(
                         _draw_regions(axes[lead, 1], fixed_standardized)
                         _annotate_complete(axes[lead, 1], fixed_standardized)
 
-                        delineated_columns = [
-                            (len(_BASE_COLUMNS) - 1, DelineationMethod.DWT, "dwt"),
-                            *[
-                                (column, DelineationMethod.PROMINENCE, candidate)
-                                for column, candidate in enumerate(
-                                    prominence_candidates, start=len(_BASE_COLUMNS)
-                                )
-                            ],
-                        ]
-                        for column, method, candidate in delineated_columns:
-                            record = records[(method, candidate, graph_idx)]
-                            delineated = _delineated_regions(record)
-                            if delineated is None:
-                                reasons = ", ".join(reason.value for reason in record.reasons)
-                                _annotate_incomplete(axes[lead, column], reasons)
-                            else:
-                                regions = _seconds(delineated, sampling_rate)
-                                _draw_regions(axes[lead, column], regions)
-                                _annotate_complete(axes[lead, column], regions)
+                        record = records[graph_idx]
+                        delineated = _delineated_regions(record)
+                        if delineated is None:
+                            reasons = ", ".join(reason.value for reason in record.reasons)
+                            _annotate_incomplete(axes[lead, 2], reasons)
+                        else:
+                            regions = _seconds(delineated, sampling_rate)
+                            _draw_regions(axes[lead, 2], regions)
+                            _annotate_complete(axes[lead, 2], regions)
 
                     legend = [
                         Patch(facecolor=color, alpha=0.25, label=name.upper())

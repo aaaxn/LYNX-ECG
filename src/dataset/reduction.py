@@ -3,10 +3,8 @@
 Each reduction *method* is a :class:`BeatReducer` that owns everything
 method-specific: any lead-level pre-pass (e.g. the turning_points lowpass),
 the per-beat selection, the output QC contract, the node-amplitude source, and
-the filename token. The builder drives a single reducer uniformly, so a new
-method is added by writing one class and registering it in :func:`build_reducer`,
-not by threading ``if method == ...`` branches through the build pipeline, QC,
-and filename derivation.
+the filename token. A new method is one class registered in
+:func:`build_reducer`.
 
 The selection algorithms themselves live in :mod:`dataset.reducers`; the
 strategies here only wire them to config, the lead pre-pass, and QC.
@@ -21,7 +19,13 @@ import numpy as np
 
 from config.models import NodeReductionConfig
 from dataset.qc import QcContract
-from dataset.reducers import reduce_none, reduce_turning_points, reduce_uniform
+from dataset.reducers import (
+    reduce_median_pool,
+    reduce_none,
+    reduce_pip_anchored,
+    reduce_turning_points,
+    reduce_uniform,
+)
 
 
 @dataclass(frozen=True)
@@ -75,7 +79,6 @@ class BeatReducer(ABC):
         """The reducer's token in the dataset filename (e.g. ``k30``, ``kall``)."""
 
     def prepare_lead(self, lead_signal: np.ndarray, sampling_rate: int) -> LeadPrep | LeadRejected:
-        """Lead-level pre-pass. Default: nothing to precompute."""
         return LeadPrep()
 
     @abstractmethod
@@ -87,13 +90,10 @@ class BeatReducer(ABC):
         """The output contract the validator enforces for this beat."""
 
     def node_amplitude(self, beat: Beat, selected: np.ndarray) -> np.ndarray:
-        """Amplitude feature for the selected nodes. Default: raw beat signal."""
         return beat.seg[selected].astype(np.float32, copy=False)
 
 
 class NoneReducer(BeatReducer):
-    """Keep every sample. Output count equals the beat length."""
-
     @property
     def filename_token(self) -> str:
         return "kall"
@@ -105,9 +105,7 @@ class NoneReducer(BeatReducer):
         return QcContract(expected_count=int(beat.seg.shape[0]))
 
 
-class UniformReducer(BeatReducer):
-    """Evenly spaced samples; a fixed node count."""
-
+class _FixedCountReducer(BeatReducer):
     def __init__(self, target_nodes: int) -> None:
         self.target_nodes = target_nodes
 
@@ -115,31 +113,61 @@ class UniformReducer(BeatReducer):
     def filename_token(self) -> str:
         return f"k{self.target_nodes}"
 
-    def select(self, beat: Beat) -> np.ndarray:
-        return reduce_uniform(beat.seg, self.target_nodes)
-
     def qc_contract(self, beat: Beat) -> QcContract:
         n = int(beat.seg.shape[0])
         return QcContract(expected_count=min(self.target_nodes, n))
 
 
+class UniformReducer(_FixedCountReducer):
+    def select(self, beat: Beat) -> np.ndarray:
+        return reduce_uniform(beat.seg, self.target_nodes)
+
+
+class MedianPoolReducer(_FixedCountReducer):
+    def select(self, beat: Beat) -> np.ndarray:
+        return reduce_median_pool(beat.seg, self.target_nodes)
+
+
+class PipAnchoredReducer(BeatReducer):
+    """PIP selection with ``[start, r_peak, end]`` anchors preserved."""
+
+    def __init__(self, target_nodes: int, *, normalize_distance_axes: bool) -> None:
+        self.target_nodes = target_nodes
+        self.normalize_distance_axes = normalize_distance_axes
+
+    @property
+    def filename_token(self) -> str:
+        return f"k{self.target_nodes}"
+
+    def select(self, beat: Beat) -> np.ndarray:
+        return reduce_pip_anchored(
+            beat.seg,
+            self.target_nodes,
+            beat.r_peak_local_idx,
+            normalize_distance_axes=self.normalize_distance_axes,
+        )
+
+    def qc_contract(self, beat: Beat) -> QcContract:
+        n = int(beat.seg.shape[0])
+        return QcContract(
+            expected_count=min(self.target_nodes, n),
+            anchors=(0, beat.r_peak_local_idx, n - 1),
+        )
+
+
 class TurningPointsReducer(BeatReducer):
-    """Local extrema of a lowpass-filtered signal; variable node count.
+    """Local extrema of a lowpass-filtered signal; variable node count."""
 
-    The lowpass signal only selects the nodes. The node amplitude is the
-    original (unfiltered) beat sample, the default
-    :meth:`BeatReducer.node_amplitude`.
-    """
-
-    def __init__(self, *, cutoff_hz: float, max_gap_ms: float | None) -> None:
+    def __init__(
+        self, *, cutoff_hz: float, amplitude_source: str, max_gap_ms: float | None
+    ) -> None:
         self.cutoff_hz = cutoff_hz
+        self.amplitude_source = amplitude_source
         self.max_gap_ms = max_gap_ms
 
     @property
     def filename_token(self) -> str:
-        # "original" names the node-amplitude source. The paper's dataset file
-        # names contain it, so the token keeps it.
-        token = f"{self.cutoff_hz:g}hz-original"
+        token = f"{self.cutoff_hz:g}hz-{self.amplitude_source}"
         if self.max_gap_ms is not None:
             token += f"-mgap{self.max_gap_ms:g}ms"
         return token
@@ -180,25 +208,34 @@ class TurningPointsReducer(BeatReducer):
     def qc_contract(self, beat: Beat) -> QcContract:
         return QcContract(expected_count=None, anchors=(beat.r_peak_local_idx,))
 
+    def node_amplitude(self, beat: Beat, selected: np.ndarray) -> np.ndarray:
+        if self.amplitude_source == "filtered":
+            assert beat.filtered_seg is not None
+            return beat.filtered_seg[selected].astype(np.float32, copy=False)
+        return beat.seg[selected].astype(np.float32, copy=False)
+
 
 def build_reducer(config: NodeReductionConfig) -> BeatReducer:
-    """Construct the :class:`BeatReducer` for a validated node-reduction config.
-
-    This is the single method-dispatch point; every other part of the pipeline
-    drives the returned reducer uniformly. The ``assert``s document invariants
-    already enforced by ``NodeReductionConfig`` validation (the required
-    sub-config is present for each method).
-    """
     method = config.method
     if method == "none":
         return NoneReducer()
     if method == "uniform":
         assert config.uniform is not None
         return UniformReducer(config.uniform.target_nodes)
+    if method == "median_pool":
+        assert config.median_pool is not None
+        return MedianPoolReducer(config.median_pool.target_nodes)
+    if method == "pip_anchored":
+        assert config.pip_anchored is not None
+        return PipAnchoredReducer(
+            config.pip_anchored.target_nodes,
+            normalize_distance_axes=config.pip_anchored.normalize_distance_axes,
+        )
     if method == "turning_points":
         assert config.turning_points is not None
         return TurningPointsReducer(
             cutoff_hz=config.turning_points.cutoff_hz,
+            amplitude_source=config.turning_points.amplitude_source,
             max_gap_ms=config.turning_points.max_gap_ms,
         )
     raise ValueError(f"Unknown reduction method: {method!r}")

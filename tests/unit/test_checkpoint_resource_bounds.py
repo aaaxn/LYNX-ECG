@@ -1,5 +1,3 @@
-"""Adversarial resource-bound tests for the shared checkpoint loader."""
-
 from __future__ import annotations
 
 import zipfile
@@ -11,7 +9,7 @@ import torch
 from ecg_checkpoint_io import (
     CheckpointFormatError,
     CheckpointLimits,
-    load_bounded_weights_checkpoint_with_sha256,
+    load_bounded_weights_checkpoint,
     validate_tensor_payload,
 )
 from training.checkpoint import load_checkpoint
@@ -21,18 +19,20 @@ pytestmark = pytest.mark.unit
 _REPO = Path(__file__).resolve().parents[2]
 
 
+def _loaders():
+    return (load_checkpoint,)
+
+
 def _canonical_payload(**extra) -> dict:
     payload = {
         "model_state": {"weight": torch.ones(2, dtype=torch.float32)},
+        "optimizer_state": {},
+        "scheduler_state": {},
         "epoch": 1,
         "metrics": {},
+        "thresholds": torch.tensor([0.5], dtype=torch.float64),
         "class_names": ["A"],
         "dataset_fingerprint": {},
-        "symmetrize_edges": False,
-        "subgraph_representation": {
-            "adjacency": "stored_visibility",
-            "edge_attributes": "derived",
-        },
     }
     payload.update(extra)
     return payload
@@ -50,17 +50,21 @@ def _rewrite_zip(source: Path, output: Path, *, compress_data_pickle: bool = Fal
             rewritten.writestr(info.filename, payload, compress_type=compression)
 
 
-def test_shared_loader_rejects_compressed_zip_member_before_deserialization(tmp_path) -> None:
+@pytest.mark.parametrize("loader_index", [0])
+def test_shared_loader_rejects_compressed_zip_member_before_deserialization(
+    tmp_path, loader_index: int
+) -> None:
     source = tmp_path / "source.pt"
     compressed = tmp_path / "compressed.pt"
     torch.save(_canonical_payload(), source)
     _rewrite_zip(source, compressed, compress_data_pickle=True)
 
     with pytest.raises((CheckpointFormatError, ValueError), match="compressed"):
-        load_checkpoint(compressed)
+        _loaders()[loader_index](compressed)
 
 
-def test_shared_loader_rejects_oversized_metadata_member(tmp_path) -> None:
+@pytest.mark.parametrize("loader_index", [0])
+def test_shared_loader_rejects_oversized_metadata_member(tmp_path, loader_index: int) -> None:
     source = tmp_path / "source.pt"
     oversized = tmp_path / "oversized.pt"
     torch.save(_canonical_payload(), source)
@@ -72,15 +76,16 @@ def test_shared_loader_rejects_oversized_metadata_member(tmp_path) -> None:
             rewritten.writestr(info.filename, payload, compress_type=zipfile.ZIP_STORED)
 
     with pytest.raises((CheckpointFormatError, ValueError), match="metadata"):
-        load_checkpoint(oversized)
+        _loaders()[loader_index](oversized)
 
 
-def test_shared_loader_rejects_excessive_tensor_count(tmp_path) -> None:
+@pytest.mark.parametrize("loader_index", [0])
+def test_shared_loader_rejects_excessive_tensor_count(tmp_path, loader_index: int) -> None:
     path = tmp_path / "many.pt"
     torch.save(_canonical_payload(many=[torch.empty(0) for _ in range(4097)]), path)
 
     with pytest.raises((CheckpointFormatError, ValueError), match="tensor count"):
-        load_checkpoint(path)
+        _loaders()[loader_index](path)
 
 
 @pytest.mark.parametrize(
@@ -91,14 +96,15 @@ def test_shared_loader_rejects_excessive_tensor_count(tmp_path) -> None:
         (torch.sparse_coo_tensor(torch.tensor([[0]]), torch.tensor([1.0]), (1,)), "layout"),
     ],
 )
+@pytest.mark.parametrize("loader_index", [0])
 def test_shared_loader_rejects_pathological_tensor_metadata(
-    tmp_path, bad_tensor: torch.Tensor, message: str
+    tmp_path, loader_index: int, bad_tensor: torch.Tensor, message: str
 ) -> None:
     path = tmp_path / f"bad-{message}.pt"
     torch.save(_canonical_payload(model_state={"weight": bad_tensor}), path)
 
     with pytest.raises((CheckpointFormatError, ValueError), match=message):
-        load_checkpoint(path)
+        _loaders()[loader_index](path)
 
 
 def test_tensor_storage_and_container_depth_limits_are_enforced() -> None:
@@ -119,7 +125,7 @@ def test_loader_rejects_non_pytorch_and_extra_zip_members(tmp_path) -> None:
     plain = tmp_path / "plain.pt"
     plain.write_bytes(b"not a zip")
     with pytest.raises(CheckpointFormatError, match="PyTorch ZIP"):
-        load_bounded_weights_checkpoint_with_sha256(plain)
+        load_bounded_weights_checkpoint(plain)
 
     source = tmp_path / "source.pt"
     extra = tmp_path / "extra.pt"
@@ -130,4 +136,4 @@ def test_loader_rejects_non_pytorch_and_extra_zip_members(tmp_path) -> None:
         root = original.infolist()[0].filename.split("/", 1)[0]
         rewritten.writestr(f"{root}/unexpected.bin", b"x")
     with pytest.raises(CheckpointFormatError, match="unsupported"):
-        load_bounded_weights_checkpoint_with_sha256(extra)
+        load_bounded_weights_checkpoint(extra)

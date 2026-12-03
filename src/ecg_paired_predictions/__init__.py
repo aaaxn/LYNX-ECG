@@ -1,5 +1,3 @@
-"""Strict, provenance-carrying prediction cohorts for paired model comparisons."""
-
 from __future__ import annotations
 
 import json
@@ -19,7 +17,9 @@ __all__ = [
     "write_paired_prediction_cohort",
 ]
 
-_MEMBERS = frozenset(("ids", "labels", "y_true", "models", "seeds", "y_prob", "metadata_json"))
+_MEMBERS = frozenset(
+    ("ids", "labels", "y_true", "models", "seeds", "y_prob", "thresholds", "metadata_json")
+)
 _METADATA_KEYS = frozenset(("dataset", "models", "seeds", "sources"))
 _SOURCE_KEYS = frozenset(("model", "seed", "kind", "provenance"))
 
@@ -29,8 +29,11 @@ class PairedPredictionCohort:
     """Predictions from multiple models and seeds on one exact exam cohort.
 
     ``y_prob`` is shaped ``[models, seeds, exams, classes]``. Every model must
-    provide every listed seed; this rectangular contract keeps the estimand
-    explicit and prevents silent seed or exam dropping during comparison.
+    provide every listed seed.
+
+    ``thresholds`` is shaped ``[models, seeds, classes]``: the per-class
+    decision thresholds that each trained model tuned on the validation split.
+    Threshold metrics such as F1 use them; they never come from the cohort itself.
     """
 
     dataset: str
@@ -40,12 +43,18 @@ class PairedPredictionCohort:
     models: tuple[str, ...]
     seeds: tuple[int, ...]
     y_prob: np.ndarray
+    thresholds: np.ndarray
     sources: tuple[dict[str, Any], ...]
 
     def scores_by_model(self) -> dict[str, np.ndarray]:
         """Return ``{model: [seeds, exams, classes]}`` without copying arrays."""
 
         return {model: self.y_prob[index] for index, model in enumerate(self.models)}
+
+    def thresholds_by_model(self) -> dict[str, np.ndarray]:
+        """Return ``{model: [seeds, classes]}`` without copying arrays."""
+
+        return {model: self.thresholds[index] for index, model in enumerate(self.models)}
 
 
 def _text_vector(value: object, *, name: str) -> np.ndarray:
@@ -77,10 +86,7 @@ def _require_string_keys(value: object, *, name: str) -> None:
 
     ``json.dumps`` silently coerces non-string keys (``{1: x}`` becomes
     ``{"1": x}``), so a payload carrying one would not survive a write/reload
-    round-trip unchanged. The persisted cohort would quietly disagree with the
-    object handed in. Nested containers are walked because provenance blobs are
-    embedded whole into the metadata JSON, so a bad key two levels down coerces
-    exactly like a top-level one.
+    round-trip unchanged.
     """
     if isinstance(value, dict):
         for key, item in value.items():
@@ -148,6 +154,7 @@ def _validate_cohort(
     models: object,
     seeds: object,
     y_prob: object,
+    thresholds: object,
     sources: object,
 ) -> PairedPredictionCohort:
     if not isinstance(dataset, str) or not dataset:
@@ -184,6 +191,15 @@ def _validate_cohort(
     if np.any((probabilities < 0.0) | (probabilities > 1.0)):
         raise ValueError("y_prob must contain probabilities in [0, 1]")
 
+    cutoffs = np.asarray(thresholds, dtype=np.float64)
+    expected_threshold_shape = (len(models_array), len(seeds_array), len(labels_array))
+    if cutoffs.shape != expected_threshold_shape:
+        raise ValueError(
+            f"thresholds must have shape {expected_threshold_shape}, got {cutoffs.shape}"
+        )
+    if not np.isfinite(cutoffs).all() or np.any((cutoffs < 0.0) | (cutoffs > 1.0)):
+        raise ValueError("thresholds must be finite values in [0, 1]")
+
     model_tuple = tuple(models_array.tolist())
     seed_tuple = tuple(int(seed) for seed in seeds_array.tolist())
     source_tuple = _validate_sources(sources, models=model_tuple, seeds=seed_tuple)
@@ -195,13 +211,12 @@ def _validate_cohort(
         models=model_tuple,
         seeds=seed_tuple,
         y_prob=probabilities,
+        thresholds=cutoffs,
         sources=source_tuple,
     )
 
 
 def load_paired_prediction_cohort(path: Path) -> PairedPredictionCohort:
-    """Load and fully validate a versioned paired-prediction artifact."""
-
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -218,6 +233,7 @@ def load_paired_prediction_cohort(path: Path) -> PairedPredictionCohort:
             models = np.asarray(archive["models"])
             seeds = np.asarray(archive["seeds"])
             y_prob = np.asarray(archive["y_prob"])
+            thresholds = np.asarray(archive["thresholds"])
             metadata_value = np.asarray(archive["metadata_json"])
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path}: invalid paired-prediction archive: {exc}") from exc
@@ -243,6 +259,7 @@ def load_paired_prediction_cohort(path: Path) -> PairedPredictionCohort:
         models=models,
         seeds=seeds,
         y_prob=y_prob,
+        thresholds=thresholds,
         sources=metadata["sources"],
     )
     if metadata["models"] != list(cohort.models):
@@ -262,11 +279,10 @@ def write_paired_prediction_cohort(
     models: Sequence[str],
     seeds: Sequence[int],
     y_prob: np.ndarray,
+    thresholds: np.ndarray,
     sources: Sequence[Mapping[str, Any]],
     overwrite: bool = False,
 ) -> PairedPredictionCohort:
-    """Validate, atomically publish, and strict-reload a cohort artifact."""
-
     source_objects = [dict(source) for source in sources]
     cohort = _validate_cohort(
         dataset=dataset,
@@ -276,6 +292,7 @@ def write_paired_prediction_cohort(
         models=models,
         seeds=seeds,
         y_prob=y_prob,
+        thresholds=thresholds,
         sources=source_objects,
     )
     metadata = {
@@ -303,6 +320,7 @@ def write_paired_prediction_cohort(
                 models=np.asarray(cohort.models, dtype=np.str_),
                 seeds=np.asarray(cohort.seeds, dtype=np.int64),
                 y_prob=cohort.y_prob,
+                thresholds=cohort.thresholds,
                 metadata_json=np.asarray(metadata_json, dtype=np.str_),
             )
         load_paired_prediction_cohort(staged_path)
@@ -320,6 +338,7 @@ def combine_paired_prediction_cohorts(
     models: list[str] = []
     sources: list[dict[str, Any]] = []
     probability_blocks: list[np.ndarray] = []
+    threshold_blocks: list[np.ndarray] = []
     for index, cohort in enumerate(cohorts):
         context = f"cohort {index}"
         if cohort.dataset != reference.dataset:
@@ -338,6 +357,7 @@ def combine_paired_prediction_cohorts(
         models.extend(cohort.models)
         sources.extend(cohort.sources)
         probability_blocks.append(cohort.y_prob)
+        threshold_blocks.append(cohort.thresholds)
 
     return _validate_cohort(
         dataset=reference.dataset,
@@ -347,5 +367,6 @@ def combine_paired_prediction_cohorts(
         models=models,
         seeds=reference.seeds,
         y_prob=np.concatenate(probability_blocks, axis=0),
+        thresholds=np.concatenate(threshold_blocks, axis=0),
         sources=sources,
     )

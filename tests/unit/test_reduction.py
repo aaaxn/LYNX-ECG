@@ -1,5 +1,3 @@
-"""Unit tests for the node-reduction strategy layer (``dataset.reduction``)."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -32,13 +30,19 @@ def _qrs_like(n: int, r_idx: int | None = None) -> np.ndarray:
     [
         ({"method": "none"}, "kall"),
         ({"method": "uniform", "uniform": {"target_nodes": 30}}, "k30"),
+        ({"method": "median_pool", "median_pool": {"target_nodes": 20}}, "k20"),
+        ({"method": "pip_anchored", "pip_anchored": {"target_nodes": 25}}, "k25"),
         ({"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}}, "40hz-original"),
         (
             {
                 "method": "turning_points",
-                "turning_points": {"cutoff_hz": 40.0, "max_gap_ms": 80.0},
+                "turning_points": {
+                    "cutoff_hz": 40.0,
+                    "amplitude_source": "filtered",
+                    "max_gap_ms": 80.0,
+                },
             },
-            "40hz-original-mgap80ms",
+            "40hz-filtered-mgap80ms",
         ),
     ],
 )
@@ -62,20 +66,18 @@ def test_qc_contract_fixed_count_uses_min_of_target_and_n():
     )
 
 
+def test_qc_contract_pip_anchored_lists_canonical_anchors():
+    reducer = build_reducer(_cfg({"method": "pip_anchored", "pip_anchored": {"target_nodes": 30}}))
+    contract = reducer.qc_contract(Beat(seg=_qrs_like(100), r_peak_local_idx=50))
+    assert contract == QcContract(expected_count=30, anchors=(0, 50, 99))
+
+
 def test_qc_contract_turning_points_is_variable_count():
     reducer = build_reducer(
         _cfg({"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}})
     )
     contract = reducer.qc_contract(Beat(seg=_qrs_like(100), r_peak_local_idx=50))
     assert contract == QcContract(expected_count=None, anchors=(50,))
-
-
-def test_prepare_lead_default_is_noop():
-    reducer = build_reducer(_cfg({"method": "uniform", "uniform": {"target_nodes": 30}}))
-    prep = reducer.prepare_lead(_qrs_like(100), sampling_rate=300)
-    assert isinstance(prep, LeadPrep)
-    assert prep.filtered is None
-    assert prep.max_gap_samples is None
 
 
 def test_prepare_lead_turning_points_filters_and_resolves_gap():
@@ -130,12 +132,17 @@ def test_node_amplitude_default_uses_raw_segment():
     np.testing.assert_array_equal(reducer.node_amplitude(beat, selected), seg[selected])
 
 
-def test_node_amplitude_turning_points_uses_original_not_lowpassed_segment():
+def test_node_amplitude_turning_points_filtered_uses_filtered_seg():
     reducer = build_reducer(
-        _cfg({"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}})
+        _cfg(
+            {
+                "method": "turning_points",
+                "turning_points": {"cutoff_hz": 40.0, "amplitude_source": "filtered"},
+            }
+        )
     )
     seg = _qrs_like(50)
     filtered = seg * 0.5
     beat = Beat(seg=seg, r_peak_local_idx=25, filtered_seg=filtered)
     selected = np.array([0, 25, 49], dtype=np.int64)
-    np.testing.assert_array_equal(reducer.node_amplitude(beat, selected), seg[selected])
+    np.testing.assert_array_equal(reducer.node_amplitude(beat, selected), filtered[selected])

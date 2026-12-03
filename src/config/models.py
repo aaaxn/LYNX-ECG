@@ -1,10 +1,4 @@
-"""Pydantic models for the current dataset-build configuration contract.
-
-All models use ``extra="forbid"`` so config typos are errors, not silent.
-Cross-field rules are enforced via ``model_validator(mode="after")``.
-Warnings for redundant-but-valid configs use ``warnings.warn``; semantic
-violations raise ``ValueError`` (which pydantic surfaces as ``ValidationError``).
-"""
+"""Pydantic models for the current dataset-build configuration contract."""
 
 from __future__ import annotations
 
@@ -22,8 +16,23 @@ def _default_edge_attr_names() -> list[Literal["delta_t", "delta_y"]]:
     return ["delta_t", "delta_y"]
 
 
-def _default_node_features() -> list[Literal["amplitude", "t_norm_beat"]]:
+def _default_node_features() -> list[Literal["amplitude", "t_norm_beat", "dt_consecutive"]]:
     return ["amplitude", "t_norm_beat"]
+
+
+class PipAnchoredConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_nodes: int = Field(gt=0)
+    normalize_distance_axes: bool = True
+
+    @model_validator(mode="after")
+    def _validate(self) -> PipAnchoredConfig:
+        if self.target_nodes < 3:
+            raise ValueError(
+                f"target_nodes must be >= 3 for pip_anchored: the start, r_peak, "
+                f"and end anchors are always preserved, got {self.target_nodes}"
+            )
+        return self
 
 
 class UniformConfig(BaseModel):
@@ -31,24 +40,34 @@ class UniformConfig(BaseModel):
     target_nodes: int = Field(gt=0)
 
 
+class MedianPoolConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_nodes: int = Field(gt=0)
+
+
 class TurningPointsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     cutoff_hz: float = Field(default=40.0, gt=0.0)
+    amplitude_source: Literal["original", "filtered"] = "original"
     max_gap_ms: float | None = Field(default=None, gt=0.0)
 
 
 class NodeReductionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["none", "uniform", "turning_points"]
+    method: Literal["none", "uniform", "median_pool", "pip_anchored", "turning_points"]
 
+    pip_anchored: PipAnchoredConfig | None = None
     uniform: UniformConfig | None = None
+    median_pool: MedianPoolConfig | None = None
     turning_points: TurningPointsConfig | None = None
 
     @model_validator(mode="after")
     def _validate_method_subconfig(self) -> NodeReductionConfig:
         method_to_field = {
+            "pip_anchored": "pip_anchored",
             "uniform": "uniform",
+            "median_pool": "median_pool",
             "turning_points": "turning_points",
         }
 
@@ -81,9 +100,9 @@ class SignalFilterConfig(BaseModel):
     """Source-level pre-filter applied to each lead at its native rate, before
     R-peak detection, resampling, and graph construction.
 
-    A zero-phase Butterworth band-pass. Every paper dataset config uses
-    highpass 0.5 Hz, lowpass 40 Hz, order 4. Leave unset (``None``) to build
-    graphs from the unfiltered source signal.
+    Set it when building a *raw* source (e.g. code100 WFDB) that must match the
+    filtered amplitude domain of code15/codetest. Leave unset (``None``) for
+    sources whose signal is already filtered upstream.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -134,20 +153,39 @@ class AmplitudeNormalizationConfig(BaseModel):
 class GraphConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    type: Literal["natural", "horizontal"] = "natural"
+    x_axis: Literal["index", "time"] = "index"
+    temporal_edges: list[int] = Field(default_factory=list)
+    include_edge_type: bool = False
     edge_attr_names: list[Literal["delta_t", "delta_y"]] = Field(
         default_factory=_default_edge_attr_names
     )
+
+    @model_validator(mode="after")
+    def _validate_graph(self) -> GraphConfig:
+        if self.temporal_edges:
+            raise ValueError(
+                "temporal_edges must be []; non-empty temporal edges are not implemented"
+            )
+        if self.include_edge_type:
+            raise ValueError(
+                "include_edge_type must be False; edge_type is only meaningful "
+                "with temporal_edges != [], which is not supported"
+            )
+        return self
 
 
 class RPeakDetectionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    method: Literal["neurokit", "hamilton2002", "elgendi2010"] = "neurokit"
     polarity_mode: RPeakPolarityMode = "auto"
 
 
 class QCConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    partial_beats: Literal["keep_with_flags"] = "keep_with_flags"
     min_valid_beats_per_lead: int = Field(default=3, ge=1)
     min_valid_leads_per_exam: int = Field(default=1, ge=1)
     rpeak_min_count: int = Field(default=3, ge=3)
@@ -175,6 +213,7 @@ class QCConfig(BaseModel):
 class ReportingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    enabled: bool = True
     write_summary_json: bool = True
     write_skipped_jsonl: bool = True
     reports_dir: str = "reports"
@@ -186,6 +225,7 @@ class VisualizationConfig(BaseModel):
     smoke_during_build: bool = True
     format: Literal["png", "pdf"] = "png"
     dpi: int = Field(default=120, gt=0)
+    seed: int = 42
 
 
 class BuildConfig(BaseModel):
@@ -195,6 +235,7 @@ class BuildConfig(BaseModel):
     chunk_size: int = Field(default=4096, gt=0)
     sort_output: bool = True
     overwrite: bool = False
+    compression: Literal["none", "lzf"] = "lzf"
 
     @model_validator(mode="after")
     def _validate_jobs(self) -> BuildConfig:
@@ -206,9 +247,9 @@ class BuildConfig(BaseModel):
 class DatasetConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    dataset_source: Literal["ptbxl", "codetest", "code100"]
+    dataset_source: Literal["ptbxl", "code15", "codetest", "code100"]
     source_variant: str
-    sampling_rate: int
+    sampling_rate: int | None
     graph_leads: list[int]
 
     resample_to_hz: int | None = Field(default=None, gt=0)
@@ -216,7 +257,9 @@ class DatasetConfig(BaseModel):
     limit_exams: int | None = None
     output_path: str | None = None
 
-    node_features: list[Literal["amplitude", "t_norm_beat"]] = Field(
+    ptbxl_label_mapping: Literal["superclass5", "code6_strict"] = "superclass5"
+
+    node_features: list[Literal["amplitude", "t_norm_beat", "dt_consecutive"]] = Field(
         default_factory=_default_node_features
     )
 
@@ -235,7 +278,10 @@ class DatasetConfig(BaseModel):
     @property
     def effective_sampling_rate(self) -> int:
         """The rate the built graphs live at: ``resample_to_hz`` if set, else the source rate."""
-        return self.resample_to_hz if self.resample_to_hz is not None else self.sampling_rate
+        rate = self.resample_to_hz if self.resample_to_hz is not None else self.sampling_rate
+        if rate is None:
+            raise ValueError("a mixed-rate source has no graph rate without resample_to_hz")
+        return rate
 
     @model_validator(mode="after")
     def _validate_top_level(self) -> DatasetConfig:
@@ -243,6 +289,17 @@ class DatasetConfig(BaseModel):
 
         validate_source_variant(self.dataset_source, self.source_variant, self.sampling_rate)
 
+        if self.ptbxl_label_mapping != "superclass5" and self.dataset_source != "ptbxl":
+            raise ValueError(
+                f"ptbxl_label_mapping={self.ptbxl_label_mapping!r} is only valid for "
+                f"dataset_source='ptbxl', got dataset_source={self.dataset_source!r}"
+            )
+
+        if self.sampling_rate is None and self.resample_to_hz is None:
+            raise ValueError(
+                f"source_variant={self.source_variant!r} is mixed-rate; set resample_to_hz "
+                "so that every exam's graphs share one sampling rate"
+            )
         if self.resample_to_hz is not None and self.resample_to_hz == self.sampling_rate:
             raise ValueError(
                 f"resample_to_hz={self.resample_to_hz} equals the source sampling_rate; "
@@ -282,7 +339,7 @@ class DatasetConfig(BaseModel):
                     f"{self.effective_sampling_rate})"
                 )
 
-        if self.signal_filter is not None:
+        if self.signal_filter is not None and self.sampling_rate is not None:
             nyquist = self.sampling_rate / 2.0
             if self.signal_filter.lowpass_hz >= nyquist:
                 raise ValueError(
@@ -295,7 +352,6 @@ class DatasetConfig(BaseModel):
 
 
 def load_config(path: Path | str) -> DatasetConfig:
-    """Load and validate a config JSON file. Returns a DatasetConfig or raises."""
     p = Path(path)
     with p.open("r") as f:
         data = json.load(f)

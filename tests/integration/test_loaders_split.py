@@ -1,5 +1,3 @@
-"""Regression tests for the build_datasets / build_loaders_from_datasets split."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +10,6 @@ pytestmark = [pytest.mark.integration]
 
 
 def test_build_datasets_routes_test_to_alternate_path(monkeypatch):
-    """When test_dataset_path is given, train/val use dataset_path and test uses the alternate."""
     from config.train_models import SubgraphRepresentationConfig
 
     representation = SubgraphRepresentationConfig(

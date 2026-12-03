@@ -1,5 +1,3 @@
-"""Score checkpoints and export an exact multi-seed paired prediction cohort."""
-
 from __future__ import annotations
 
 import argparse
@@ -12,7 +10,7 @@ import numpy as np
 
 from cli.run_arguments import seed_path_type
 from ecg_paired_predictions import write_paired_prediction_cohort
-from training.checkpoint import resolve_symmetrize_edges
+from training.checkpoint import require_checkpoint_thresholds, resolve_symmetrize_edges
 from training.inference import load_checkpoint_and_predict, resolve_device
 
 
@@ -27,7 +25,8 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run one exact evaluation cohort through multiple checkpoints and "
-            "publish aligned probabilities with checkpoint provenance."
+            "publish aligned probabilities, the val-tuned thresholds of each "
+            "checkpoint, and checkpoint provenance."
         )
     )
     parser.add_argument("--dataset", required=True, type=Path, help="Evaluation graph HDF5.")
@@ -51,11 +50,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
-        "--allow-symmetrized-checkpoints",
+        "--allow-legacy-numpy-thresholds",
         action="store_true",
         help=(
-            "Explicitly allow checkpoints trained with symmetrize_edges=True. "
-            "Inference reconstructs each dataset using the checkpoint's persisted setting."
+            "Explicitly allow the bounded weights-only loader for historical "
+            "checkpoints whose sole NumPy payload is the threshold vector."
         ),
     )
     return parser.parse_args()
@@ -88,6 +87,7 @@ def main() -> None:
 
     device = resolve_device(args.device)
     probabilities_by_seed: list[np.ndarray] = []
+    thresholds_by_seed: list[np.ndarray] = []
     sources: list[dict[str, object]] = []
     labels: tuple[str, ...] | None = None
     y_true: np.ndarray | None = None
@@ -100,7 +100,7 @@ def main() -> None:
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             desc=f"{args.model_name} seed {seed}",
-            allow_symmetrized=args.allow_symmetrized_checkpoints,
+            allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
         )
         seed_labels = tuple(result.meta.class_names)
         seed_truth = np.asarray(result.predictions.labels)
@@ -126,6 +126,9 @@ def main() -> None:
                 raise ValueError(f"seed {seed}: target matrix differs from the first checkpoint")
 
         probabilities_by_seed.append(seed_probabilities)
+        thresholds_by_seed.append(
+            require_checkpoint_thresholds(result.state, num_classes=len(seed_labels))
+        )
         sources.append(
             {
                 "model": args.model_name,
@@ -157,6 +160,7 @@ def main() -> None:
         models=(args.model_name,),
         seeds=seeds,
         y_prob=np.stack(probabilities_by_seed, axis=0)[None, ...],
+        thresholds=np.stack(thresholds_by_seed, axis=0)[None, ...],
         sources=sources,
         overwrite=args.overwrite,
     )

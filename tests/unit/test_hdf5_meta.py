@@ -1,5 +1,3 @@
-"""Tests for training.hdf5_meta, typed HDF5 metadata reader."""
-
 from __future__ import annotations
 
 import json
@@ -23,14 +21,21 @@ def _write_minimal_h5(
     node_feature_names: list[str] | None = None,
     node_x_width: int | None = None,
     amplitude_normalization: str | None = None,
+    graph_type: str = "natural",
+    graph_x_axis: str = "index",
     node_reduction: dict | None = None,
 ) -> None:
-    """Write a minimal HDF5 satisfying the current dataset contract."""
     features = (
         node_feature_names if node_feature_names is not None else ["amplitude", "t_norm_beat"]
     )
     width = node_x_width if node_x_width is not None else len(features)
-    reducer = node_reduction or {"method": "uniform", "uniform": {"target_nodes": 30}}
+    reducer = node_reduction or {
+        "method": "pip_anchored",
+        "pip_anchored": {
+            "target_nodes": 30,
+            "normalize_distance_axes": True,
+        },
+    }
     config = {
         "dataset_source": "ptbxl",
         "source_variant": "500hz",
@@ -38,6 +43,7 @@ def _write_minimal_h5(
         "graph_leads": [0, 1],
         "node_features": features,
         "node_reduction": reducer,
+        "graph": {"type": graph_type, "x_axis": graph_x_axis},
     }
     if amplitude_normalization is not None:
         config["amplitude_normalization"] = {"method": amplitude_normalization}
@@ -52,6 +58,8 @@ def _write_minimal_h5(
         f.attrs["source_sampling_rate"] = 500
         f.attrs["segmentation_mode"] = "per_lead"
         f.attrs["node_reduction_method"] = reducer["method"]
+        f.attrs["graph_type"] = graph_type
+        f.attrs["graph_x_axis"] = graph_x_axis
         f.attrs["graph_leads"] = [0, 1]
         f.attrs["node_feature_names"] = features
         f.attrs["edge_attr_names"] = ["delta_t", "delta_y"]
@@ -59,6 +67,7 @@ def _write_minimal_h5(
         f.attrs["exam_label_taxonomy"] = "test"
         f.attrs["exam_label_names"] = ["ClassA", "ClassB"]
         f.attrs["config_json"] = json.dumps(config)
+        f.attrs["rpeak_detection_method"] = "neurokit"
         f.attrs["rpeak_polarity_mode"] = "auto"
         if amplitude_normalization is not None:
             f.attrs["amplitude_normalization"] = amplitude_normalization
@@ -152,6 +161,34 @@ def test_read_hdf5_meta_rejects_malformed_label_contract(
         read_hdf5_meta(h5_path)
 
 
+def test_read_hdf5_meta_rejects_stored_edge_attributes(tmp_path: Path) -> None:
+    from training.hdf5_meta import read_hdf5_meta
+
+    h5_path = tmp_path / "old-layout.h5"
+    _write_minimal_h5(h5_path)
+    with h5py.File(h5_path, "r+") as f:
+        f.create_dataset("edge_attr", data=np.empty((0, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match="unexpected edge_attr dataset"):
+        read_hdf5_meta(h5_path)
+
+
+@pytest.mark.parametrize(
+    ("name", "wrong_dtype"), [("node_x", np.float64), ("graph_node_ptr", np.int32)]
+)
+def test_read_hdf5_meta_rejects_wrong_dataset_dtype(
+    tmp_path: Path, name: str, wrong_dtype: type[np.generic]
+) -> None:
+    from training.hdf5_meta import read_hdf5_meta
+
+    h5_path = Path(build_tiny_hdf5(tmp_path))
+    with h5py.File(h5_path, "r+") as h5:
+        data = h5[name][()]
+        del h5[name]
+        h5.create_dataset(name, data=data.astype(wrong_dtype))
+    with pytest.raises(ValueError, match=f"{name} dtype="):
+        read_hdf5_meta(h5_path)
+
+
 def test_read_hdf5_meta_strat_fold_nullable(tmp_path: Path) -> None:
     from training.hdf5_meta import read_hdf5_meta
 
@@ -183,6 +220,8 @@ def _meta(
     node_feature_names: list[str] | None = None,
     edge_attr_names: list[str] | None = None,
     amplitude_normalization: str | None = None,
+    graph_type: str = "natural",
+    graph_x_axis: str = "index",
     node_reduction: dict | None = None,
 ):
     from training.hdf5_meta import HDF5Meta
@@ -196,47 +235,88 @@ def _meta(
         sampling_rate=sampling_rate,
         total_exams=1,
         total_graphs=1,
+        exam_ids=np.array(["0"]),
         patient_ids=None,
         node_feature_names=(
             node_feature_names if node_feature_names is not None else ["amplitude", "t_norm_beat"]
         ),
         edge_attr_names=edge_attr_names if edge_attr_names is not None else ["delta_t", "delta_y"],
         amplitude_normalization=amplitude_normalization,
+        graph_type=graph_type,
+        graph_x_axis=graph_x_axis,
         node_reduction=node_reduction
         if node_reduction is not None
-        else {"method": "uniform", "target_nodes": 30},
+        else {
+            "method": "pip_anchored",
+            "target_nodes": 30,
+            "normalize_distance_axes": True,
+        },
     )
 
 
-def test_read_hdf5_meta_extracts_reducer_provenance(tmp_path: Path) -> None:
+def test_read_hdf5_meta_extracts_graph_and_reducer_provenance(tmp_path: Path) -> None:
     from training.hdf5_meta import read_hdf5_meta
 
     h5_path = tmp_path / "provenance.h5"
     _write_minimal_h5(
         h5_path,
+        graph_type="horizontal",
+        graph_x_axis="time",
         node_reduction={
             "method": "turning_points",
-            "turning_points": {"cutoff_hz": 35.0, "max_gap_ms": 80.0},
+            "turning_points": {
+                "cutoff_hz": 35.0,
+                "amplitude_source": "filtered",
+                "max_gap_ms": 80.0,
+            },
         },
     )
 
     meta = read_hdf5_meta(h5_path)
 
+    assert meta.graph_type == "horizontal"
+    assert meta.graph_x_axis == "time"
     assert meta.node_reduction == {
         "method": "turning_points",
         "cutoff_hz": 35.0,
+        "amplitude_source": "filtered",
         "max_gap_ms": 80.0,
     }
+    assert meta.fingerprint.graph_type == "horizontal"
+    assert meta.fingerprint.graph_x_axis == "time"
     assert meta.fingerprint.node_reduction == meta.node_reduction
 
 
 @pytest.mark.parametrize(
     ("field", "reference", "candidate", "message"),
     [
+        ("graph_type", "natural", "horizontal", "graph_type"),
+        ("graph_x_axis", "index", "time", "graph_x_axis"),
+        ("num_classes", 2, 3, "classes"),
+        ("class_names", ["RBBB", "LBBB"], ["LBBB", "RBBB"], "label names"),
+        ("num_leads", 12, 8, "leads"),
+        ("sampling_rate", 500, 100, "sampling_rate"),
+        (
+            "node_feature_names",
+            ["amplitude", "t_norm_beat"],
+            ["amplitude", "t_norm_beat", "dt_consecutive"],
+            "node features",
+        ),
+        ("edge_attr_names", ["delta_t", "delta_y"], ["delta_t"], "edge attrs"),
+        ("amplitude_normalization", "p95_lead_median", None, "amplitude_normalization"),
+        ("amplitude_normalization", None, "p95_lead_median", "amplitude_normalization"),
         (
             "node_reduction",
-            {"method": "uniform", "target_nodes": 30},
-            {"method": "uniform", "target_nodes": 20},
+            {
+                "method": "pip_anchored",
+                "target_nodes": 30,
+                "normalize_distance_axes": True,
+            },
+            {
+                "method": "pip_anchored",
+                "target_nodes": 20,
+                "normalize_distance_axes": True,
+            },
             "node_reduction",
         ),
     ],
@@ -256,61 +336,14 @@ def test_assert_test_meta_rejects_representation_provenance_mismatch(
         )
 
 
-def test_assert_test_meta_compatible_accepts_matching() -> None:
+@pytest.mark.parametrize("amplitude_normalization", [None, "p95_lead_median"])
+def test_assert_test_meta_compatible_accepts_matching(amplitude_normalization: str | None) -> None:
     from training.hdf5_meta import assert_test_meta_compatible
 
-    assert_test_meta_compatible(_meta(), _meta())
-
-
-def test_assert_test_meta_compatible_rejects_class_count() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    with pytest.raises(ValueError, match="classes"):
-        assert_test_meta_compatible(_meta(num_classes=2), _meta(num_classes=3))
-
-
-def test_assert_test_meta_compatible_rejects_class_name_reorder() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    with pytest.raises(ValueError, match="label names"):
-        assert_test_meta_compatible(
-            _meta(class_names=["RBBB", "LBBB"]),
-            _meta(class_names=["LBBB", "RBBB"]),
-        )
-
-
-def test_assert_test_meta_compatible_rejects_lead_count() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    with pytest.raises(ValueError, match="leads"):
-        assert_test_meta_compatible(_meta(num_leads=12), _meta(num_leads=8))
-
-
-def test_assert_test_meta_compatible_rejects_sampling_rate() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    with pytest.raises(ValueError, match="sampling_rate"):
-        assert_test_meta_compatible(_meta(sampling_rate=500), _meta(sampling_rate=100))
-
-
-def test_assert_test_meta_compatible_rejects_node_feature_mismatch() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    with pytest.raises(ValueError, match="node features"):
-        assert_test_meta_compatible(
-            _meta(node_feature_names=["amplitude", "t_norm_beat"]),
-            _meta(node_feature_names=["amplitude"]),
-        )
-
-
-def test_assert_test_meta_compatible_rejects_edge_attr_mismatch() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    with pytest.raises(ValueError, match="edge attrs"):
-        assert_test_meta_compatible(
-            _meta(edge_attr_names=["delta_t", "delta_y"]),
-            _meta(edge_attr_names=["delta_t"]),
-        )
+    assert_test_meta_compatible(
+        _meta(amplitude_normalization=amplitude_normalization),
+        _meta(amplitude_normalization=amplitude_normalization),
+    )
 
 
 def test_read_hdf5_meta_rejects_feature_name_width_mismatch(tmp_path: Path) -> None:
@@ -333,8 +366,11 @@ def test_assert_model_meta_compatible_rejects_in_channels() -> None:
     from config.train_models import ModelConfig
     from training.hdf5_meta import assert_model_meta_compatible
 
-    with pytest.raises(ValueError, match=r"in_channels=2.*1 node features"):
-        assert_model_meta_compatible(ModelConfig(), _meta(node_feature_names=["amplitude"]))
+    with pytest.raises(ValueError, match=r"in_channels=2.*3 node features"):
+        assert_model_meta_compatible(
+            ModelConfig(),
+            _meta(node_feature_names=["amplitude", "t_norm_beat", "dt_consecutive"]),
+        )
 
 
 def test_assert_model_meta_compatible_rejects_edge_dim() -> None:
@@ -365,102 +401,6 @@ def test_read_hdf5_meta_amplitude_normalization_absent_is_none(tmp_path: Path) -
     assert meta.amplitude_normalization is None
 
 
-def test_assert_test_meta_compatible_accepts_matching_normalization() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    assert_test_meta_compatible(
-        _meta(amplitude_normalization="p95_lead_median"),
-        _meta(amplitude_normalization="p95_lead_median"),
-    )
-
-
-def test_assert_test_meta_compatible_rejects_normalization_mismatch() -> None:
-    from training.hdf5_meta import assert_test_meta_compatible
-
-    with pytest.raises(ValueError, match="amplitude_normalization"):
-        assert_test_meta_compatible(
-            _meta(amplitude_normalization="p95_lead_median"),
-            _meta(amplitude_normalization=None),
-        )
-
-    with pytest.raises(ValueError, match="amplitude_normalization"):
-        assert_test_meta_compatible(
-            _meta(amplitude_normalization=None),
-            _meta(amplitude_normalization="p95_lead_median"),
-        )
-
-
-def test_hdf5_meta_fingerprint_extracts_semantic_fields() -> None:
-    from training.hdf5_meta import DatasetFingerprint
-
-    m = _meta(
-        num_classes=2,
-        num_leads=2,
-        class_names=["ClassA", "ClassB"],
-        sampling_rate=500,
-        node_feature_names=["amplitude", "t_norm_beat"],
-        edge_attr_names=["delta_t", "delta_y"],
-        amplitude_normalization="p95_lead_median",
-    )
-    fp = m.fingerprint
-    assert isinstance(fp, DatasetFingerprint)
-    assert fp.num_classes == 2
-    assert fp.num_leads == 2
-    assert fp.class_names == ["ClassA", "ClassB"]
-    assert fp.sampling_rate == 500
-    assert fp.node_feature_names == ["amplitude", "t_norm_beat"]
-    assert fp.edge_attr_names == ["delta_t", "delta_y"]
-    assert fp.amplitude_normalization == "p95_lead_median"
-
-
-def test_assert_fingerprints_compatible_accepts_matching() -> None:
-    from training.hdf5_meta import assert_fingerprints_compatible
-
-    fp = _meta().fingerprint
-    assert_fingerprints_compatible(
-        fp,
-        fp,
-        reference_label="train dataset",
-        candidate_label="evaluation dataset",
-    )
-
-
-def test_assert_fingerprints_compatible_rejects_sampling_rate() -> None:
-    from training.hdf5_meta import assert_fingerprints_compatible
-
-    with pytest.raises(ValueError, match="sampling_rate"):
-        assert_fingerprints_compatible(
-            _meta(sampling_rate=500).fingerprint,
-            _meta(sampling_rate=100).fingerprint,
-            reference_label="train dataset",
-            candidate_label="evaluation dataset",
-        )
-
-
-def test_assert_fingerprints_compatible_rejects_normalization() -> None:
-    from training.hdf5_meta import assert_fingerprints_compatible
-
-    with pytest.raises(ValueError, match="amplitude_normalization"):
-        assert_fingerprints_compatible(
-            _meta(amplitude_normalization="p95_lead_median").fingerprint,
-            _meta(amplitude_normalization=None).fingerprint,
-            reference_label="train dataset",
-            candidate_label="evaluation dataset",
-        )
-
-
-def test_assert_fingerprints_compatible_uses_labels_in_message() -> None:
-    from training.hdf5_meta import assert_fingerprints_compatible
-
-    with pytest.raises(ValueError, match="evaluation dataset"):
-        assert_fingerprints_compatible(
-            _meta(sampling_rate=500).fingerprint,
-            _meta(sampling_rate=100).fingerprint,
-            reference_label="train dataset",
-            candidate_label="evaluation dataset",
-        )
-
-
 def test_require_compatible_dataset_accepts_matching(tmp_path: Path) -> None:
     from dataclasses import asdict
 
@@ -472,7 +412,6 @@ def test_require_compatible_dataset_accepts_matching(tmp_path: Path) -> None:
     ckpt_state = {
         "dataset_fingerprint": asdict(fingerprint),
         "class_names": ["ClassA", "ClassB"],
-        "symmetrize_edges": False,
     }
 
     meta = require_compatible_dataset(ckpt_state, h5_path)
@@ -486,7 +425,7 @@ def test_require_compatible_dataset_rejects_missing_fingerprint(tmp_path: Path) 
 
     h5_path = tmp_path / "matching.h5"
     _write_minimal_h5(h5_path)
-    ckpt_state = {"class_names": ["ClassA", "ClassB"], "symmetrize_edges": False}
+    ckpt_state = {"class_names": ["ClassA", "ClassB"]}
 
     with pytest.raises(ValueError, match="dataset_fingerprint"):
         require_compatible_dataset(ckpt_state, h5_path)
@@ -504,7 +443,6 @@ def test_require_compatible_dataset_rejects_malformed_fingerprint(tmp_path: Path
     ckpt_state = {
         "dataset_fingerprint": malformed,
         "class_names": ["ClassA", "ClassB"],
-        "symmetrize_edges": False,
     }
 
     with pytest.raises(ValueError, match="malformed"):
@@ -524,7 +462,6 @@ def test_require_compatible_dataset_rejects_fingerprint_mismatch(tmp_path: Path)
     ckpt_state = {
         "dataset_fingerprint": wrong_fp,
         "class_names": ["ClassA", "ClassB"],
-        "symmetrize_edges": False,
     }
 
     with pytest.raises(ValueError, match="sampling_rate"):
@@ -542,34 +479,13 @@ def test_require_compatible_dataset_rejects_stale_class_name_order(tmp_path: Pat
     ckpt_state = {
         "dataset_fingerprint": asdict(fingerprint),
         "class_names": ["ClassB", "ClassA"],
-        "symmetrize_edges": False,
     }
 
-    with pytest.raises(ValueError, match="wrong labels"):
+    with pytest.raises(ValueError, match="thresholds"):
         require_compatible_dataset(ckpt_state, h5_path)
 
 
-def test_require_compatible_dataset_rejects_symmetrized_checkpoint_by_default(
-    tmp_path: Path,
-) -> None:
-    from dataclasses import asdict
-
-    from training.hdf5_meta import read_hdf5_meta, require_compatible_dataset
-
-    h5_path = tmp_path / "matching.h5"
-    _write_minimal_h5(h5_path)
-    fingerprint = read_hdf5_meta(h5_path).fingerprint
-    ckpt_state = {
-        "dataset_fingerprint": asdict(fingerprint),
-        "class_names": ["ClassA", "ClassB"],
-        "symmetrize_edges": True,
-    }
-
-    with pytest.raises(ValueError, match="symmetrize_edges"):
-        require_compatible_dataset(ckpt_state, h5_path)
-
-
-def test_require_compatible_dataset_accepts_symmetrized_checkpoint_when_allowed(
+def test_require_compatible_dataset_accepts_symmetrized_checkpoint(
     tmp_path: Path,
 ) -> None:
     from dataclasses import asdict
@@ -585,7 +501,7 @@ def test_require_compatible_dataset_accepts_symmetrized_checkpoint_when_allowed(
         "symmetrize_edges": True,
     }
 
-    meta = require_compatible_dataset(ckpt_state, h5_path, allow_symmetrized=True)
+    meta = require_compatible_dataset(ckpt_state, h5_path)
 
     assert isinstance(meta, HDF5Meta)
 
@@ -596,7 +512,7 @@ def test_read_hdf5_meta_rejects_incomplete_construction_config(tmp_path: Path) -
     h5_path = Path(build_tiny_hdf5(tmp_path))
     with h5py.File(h5_path, "r+") as h5:
         config = json.loads(str(h5.attrs["config_json"]))
-        del config["graph"]["edge_attr_names"]
+        del config["graph"]["x_axis"]
         h5.attrs["config_json"] = json.dumps(config)
 
     with pytest.raises(ValueError, match="complete canonical DatasetConfig"):
@@ -606,7 +522,7 @@ def test_read_hdf5_meta_rejects_incomplete_construction_config(tmp_path: Path) -
 @pytest.mark.parametrize(
     ("attr_name", "attr_value"),
     [
-        ("node_reduction_method", "turning_points"),
+        ("node_reduction_method", "uniform"),
         ("target_nodes", 999),
     ],
 )

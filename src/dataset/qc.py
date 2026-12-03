@@ -127,7 +127,6 @@ def validate_beat_anchor(
     r_peak_sample: int,
     end_sample: int,
 ) -> str | None:
-    """Validate that ``start <= r_peak <= end`` (closed interval)."""
     if not (start_sample <= r_peak_sample <= end_sample):
         return "beat_anchor_out_of_bounds"
     return None

@@ -17,6 +17,7 @@
     "method": "turning_points",
     "turning_points": {
       "cutoff_hz": 40.0,
+      "amplitude_source": "original",
       "max_gap_ms": 80.0
     }
   },

@@ -1,11 +1,5 @@
 """Per-exam pipeline orchestration.
 
-``process_exam`` is the unit of parallel work: given one ``ExamSample``
-and a ``DatasetConfig``, it runs the full per-lead pipeline (R-peak
-detection → beat segmentation → QC → node reduction → visibility graph)
-and returns an ``ExamResult``. Edge attributes are not computed at build
-time: the dataset contract derives them at load time (see :mod:`dataset.edge_attrs`).
-
 All recoverable failures (R-peak detection failures, degenerate beats,
 leads with too few valid beats, exams with no valid leads) are returned
 as structured ``SkipEvent`` entries; only logic errors / bugs raise.
@@ -53,11 +47,7 @@ def _build_node_features(
     """Compose ``node_x`` from the configured feature names. ``amplitude`` lands in column 0.
 
     ``beat_duration_sec`` is the beat's full first-to-last-sample span in
-    seconds. ``t_norm_beat`` divides each node time by it, NOT by the last
-    *selected* node time: reducers such as turning_points (without
-    ``max_gap_ms``) may omit the final sample, so normalising by ``node_t[-1]``
-    would map a node only part-way through the beat to 1.0 and make the feature
-    incomparable across beats.
+    seconds. ``t_norm_beat`` divides each node time by it.
     """
     n_nodes = int(node_t.size)
     node_x = np.empty((n_nodes, len(feature_names)), dtype=np.float32)
@@ -67,7 +57,12 @@ def _build_node_features(
         elif name == "t_norm_beat":
             denom = beat_duration_sec if beat_duration_sec > 1e-12 else 1.0
             node_x[:, col_idx] = node_t.astype(np.float32, copy=False) / np.float32(denom)
-        else:  # pragma: no cover
+        elif name == "dt_consecutive":
+            dt = np.zeros(node_t.size, dtype=np.float32)
+            if node_t.size > 1:
+                dt[:-1] = node_t[1:] - node_t[:-1]
+            node_x[:, col_idx] = dt
+        else:
             raise ValueError(f"Unknown node feature: {name!r}")
     return node_x
 
@@ -79,7 +74,6 @@ def _process_lead(
     config: DatasetConfig,
     reducer: BeatReducer,
 ) -> LeadResult:
-    """Run the lead-isolated pipeline for one lead. Returns LeadResult (valid or not)."""
     exam_id = exam_sample.exam_id
     sampling_rate = int(exam_sample.sampling_rate)
     skips: list[SkipEvent] = []
@@ -114,6 +108,7 @@ def _process_lead(
     rpeak_res = detect_rpeaks(
         lead_signal,
         sampling_rate=sampling_rate,
+        method=config.rpeak_detection.method,
         polarity_mode=config.rpeak_detection.polarity_mode,
         min_count=int(config.qc.rpeak_min_count),
         hr_range_bpm=tuple(config.qc.rpeak_hr_range_bpm),
@@ -198,16 +193,16 @@ def _process_lead(
             )
             continue
 
-        selection_reason = validate_selected_output(
+        pip_reason = validate_selected_output(
             selected_local,
             n_beat_samples=int(seg.size),
             contract=reducer.qc_contract(beat),
         )
-        if selection_reason is not None:
+        if pip_reason is not None:
             skips.append(
                 SkipEvent(
                     level="beat",
-                    reason=selection_reason,
+                    reason=pip_reason,
                     exam_id=exam_id,
                     lead=lead_idx,
                     beat_index=beat_idx,
@@ -232,7 +227,8 @@ def _process_lead(
             feature_names=feature_names,
         )
 
-        edge_index = build_visibility_graph(node_amplitude)
+        vg_x = selected_local if config.graph.x_axis == "time" else None
+        edge_index = build_visibility_graph(node_amplitude, graph_type=config.graph.type, x=vg_x)
 
         graphs.append(
             GraphRecord(
@@ -260,6 +256,7 @@ def _process_lead(
             skips=skips,
             rpeak_info={
                 "polarity": int(rpeak_res.polarity),
+                "method": rpeak_res.method,
                 "num_peaks": int(rpeak_res.peaks.size),
                 **{k: v for k, v in rpeak_res.info.items() if k != "polarity"},
             },
@@ -285,9 +282,8 @@ def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
     """Process one exam through the full per-lead pipeline.
 
     Expects a **raw native-rate** sample: the config-driven source transforms
-    (band-pass, resample, amplitude normalization) run here, as the first step,
-    so they execute inside the parallel workers rather than in the single loader
-    process. Label metadata and values are validated before graph work; a
+    (band-pass, resample, amplitude normalization) run here, as the first step.
+    Label metadata and values are validated before graph work; a
     ``LabelContractError`` propagates instead of becoming an exam skip. A
     degenerate per-exam amplitude scale is captured as a counted
     ``amplitude_norm_zero_scale`` skip; any other transform failure is captured
@@ -310,6 +306,7 @@ def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
         label_taxonomy=label_taxonomy,
     )
 
+    source_sampling_rate = int(exam_sample.sampling_rate)
     try:
         exam_sample = prepare_exam_sample(
             exam_sample,
@@ -364,6 +361,7 @@ def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
             labels=exam_sample.labels,
             label_names=exam_sample.label_names,
             label_taxonomy=exam_sample.label_taxonomy,
+            source_sampling_rate=source_sampling_rate,
         )
         graphs = [g for ld in leads_results if ld.valid for g in ld.graphs]
         return ExamResult(
@@ -389,7 +387,7 @@ def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
                 )
             ],
         )
-    except Exception as exc:  # pragma: no cover
+    except Exception as exc:
         return ExamResult(
             exam_id=exam_sample.exam_id,
             success=False,
@@ -408,7 +406,6 @@ def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
 
 
 def summarize_exam_result(result: ExamResult) -> dict[str, Any]:
-    """Small struct used by the main process for progress logging."""
     return {
         "exam_id": result.exam_id,
         "success": bool(result.success),

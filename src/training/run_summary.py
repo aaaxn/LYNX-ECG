@@ -1,19 +1,9 @@
-"""Run-start summary: print a banner and persist ``run_summary.json`` + ``preset.json``.
-
-Pure functions so they can be unit-tested without touching HDF5 / DDP:
-
-- :func:`build_run_summary` takes pre-loaded arrays + the resolved preset and
-  returns a plain ``dict``.
-- :func:`format_run_summary` renders the dict as a human-readable banner.
-- :func:`write_run_summary` and :func:`write_preset_snapshot` are the IO sinks
-  (rank 0 only, the caller's responsibility).
-"""
-
 from __future__ import annotations
 
 import json
 import math
 from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +13,15 @@ from config.train_models import TrainPreset
 
 BANNER_WIDTH = 100
 SECTION_LABEL_WIDTH = 10
+
+
+@dataclass(frozen=True)
+class RepresentationProvenance:
+    """Stored-graph lineage of the training HDF5, mirrored into the summary."""
+
+    graph_type: str
+    graph_x_axis: str
+    node_reduction: dict[str, Any]
 
 
 def _normalize_class_name(name: Any) -> str:
@@ -41,7 +40,6 @@ def _split_prevalence(
     exam_labels: np.ndarray,
     indices: np.ndarray,
 ) -> list[dict[str, float | int]]:
-    """Per-class positive count + pct for one split."""
     if indices.size == 0:
         return [{"count": 0, "pct": 0.0} for _ in range(exam_labels.shape[1])]
     sub = exam_labels[indices]
@@ -68,7 +66,7 @@ def build_run_summary(
     test_idx: np.ndarray,
     device: str,
     world_size: int,
-    node_reduction: dict[str, Any],
+    representation_provenance: RepresentationProvenance,
     edges_per_exam: np.ndarray | None = None,
     model_parameter_count: int | None = None,
     trainable_parameter_count: int | None = None,
@@ -131,7 +129,7 @@ def build_run_summary(
             "beat_graphs": int(total_graphs),
             "sampling_rate_hz": int(sampling_rate),
             "leads": int(num_leads),
-            "node_reduction": dict(node_reduction),
+            "representation_provenance": asdict(representation_provenance),
         },
         "subgraph_representation": {
             **preset.subgraph_representation.model_dump(),
@@ -151,15 +149,16 @@ def build_run_summary(
     }
 
     is_pos = exam_labels[train_idx].sum(axis=1) > 0
-    n_pos = int(is_pos.sum())
-    n_neg_epoch = int(preset.sampling.n_neg)
+    pool = {"n_pos": int(is_pos.sum()), "n_neg": int((~is_pos).sum())}
+    if preset.sampling.mode == "dynamic_pos_neg":
+        assert preset.sampling.n_neg is not None
+        per_epoch = {"n_pos": pool["n_pos"], "n_neg": int(preset.sampling.n_neg)}
+    else:
+        per_epoch = dict(pool)
     summary["sampling"] = {
-        "pool": {"n_pos": n_pos, "n_neg": int((~is_pos).sum())},
-        "per_epoch": {
-            "n_pos": n_pos,
-            "n_neg": n_neg_epoch,
-            "total": n_pos + n_neg_epoch,
-        },
+        "mode": preset.sampling.mode,
+        "pool": pool,
+        "per_epoch": {"exams": per_epoch["n_pos"] + per_epoch["n_neg"], **per_epoch},
     }
 
     return summary
@@ -202,9 +201,13 @@ def format_run_summary(summary: dict[str, Any]) -> str:
         ],
     )
     lines.append("")
+    provenance = ds["representation_provenance"]
     section(
         "provenance",
-        [f"node_reduction={json.dumps(ds['node_reduction'], sort_keys=True)}"],
+        [
+            (f"graph_type={provenance['graph_type']}  graph_x_axis={provenance['graph_x_axis']}"),
+            f"node_reduction={json.dumps(provenance['node_reduction'], sort_keys=True)}",
+        ],
     )
     lines.append("")
 
@@ -217,6 +220,19 @@ def format_run_summary(summary: dict[str, Any]) -> str:
                 f"edge_attributes={representation['edge_attributes']}  "
                 f"symmetrize_edges={representation['symmetrize_edges']}"
             )
+        ],
+    )
+    lines.append("")
+
+    split = summary["split"]
+    section(
+        "split",
+        [
+            f"{split['name']}"
+            + (f"  path={split['path']}" if "path" in split else "")
+            + f"  test_part={split['test_part']['exams']} exams",
+            "split exams absent from the dataset: "
+            + "  ".join(f"{part}={n}" for part, n in split["ids_absent_from_dataset"].items()),
         ],
     )
     lines.append("")
@@ -270,21 +286,28 @@ def format_run_summary(summary: dict[str, Any]) -> str:
         [
             (
                 f"HierGNNModel | hidden={m['hidden_channels']}  "
+                f"beat_encoder={m['beat_encoder']['method']}  "
                 f"beat_encoder_layers={m['beat_encoder']['layers']}  "
-                f"gatv2_heads={m['gatv2_heads']}  gatv2_layers={m['gatv2_layers']}"
+                f"gatv2_heads={m['gatv2_heads']}  gatv2_layers={m['gatv2_layers']}  "
+                f"edge_step={m['gatv2_edge_step_mode']}"
                 + (f"  params={m['parameter_count']['total']:,}" if "parameter_count" in m else "")
             ),
         ],
     )
     lines.append("")
 
-    pool = summary["sampling"]["pool"]
-    epoch = summary["sampling"]["per_epoch"]
+    samp = summary["sampling"]
+    pool, epoch = samp["pool"], samp["per_epoch"]
+    description = {
+        "natural": "every train exam once per epoch",
+        "dynamic_pos_neg": "all positives + fresh negatives each epoch",
+    }[samp["mode"]]
     section(
         "sampling",
         [
+            f"{samp['mode']}: {description}",
             f"pool: n_pos={pool['n_pos']}  n_neg={pool['n_neg']}",
-            (f"per_epoch: n_pos={epoch['n_pos']}  n_neg={epoch['n_neg']}  total={epoch['total']}"),
+            f"per_epoch: exams={epoch['exams']}  n_pos={epoch['n_pos']}  n_neg={epoch['n_neg']}",
         ],
     )
     lines.append("")
@@ -304,7 +327,6 @@ def format_run_summary(summary: dict[str, Any]) -> str:
 
 
 def _json_safe(obj: Any) -> Any:
-    """Recursively replace non-finite floats with None so JSON stays strict."""
     if isinstance(obj, dict):
         return {k: _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -324,3 +346,9 @@ def write_preset_snapshot(preset: TrainPreset, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as f:
         json.dump(preset.model_dump(), f, indent=2)
+
+
+def read_preset_snapshot_seed(path: Path) -> int:
+    """Return ``optim.seed`` of a preset snapshot."""
+    with path.open() as f:
+        return json.load(f)["optim"]["seed"]

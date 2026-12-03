@@ -1,5 +1,3 @@
-"""Unit tests for the source-variant registry."""
-
 from __future__ import annotations
 
 import pytest
@@ -21,9 +19,22 @@ def test_unset_root_raises(monkeypatch):
         get_datasets_root()
 
 
-def test_env_overrides_root(monkeypatch, tmp_path):
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(tmp_path))
-    assert get_datasets_root() == tmp_path
+@pytest.mark.parametrize(
+    ("source", "variant", "sampling_rate", "path_suffix"),
+    [
+        ("ptbxl", "500hz", 500, "records500"),
+        ("code15", "filtered_400hz", 400, "code15_filtered.hdf5"),
+        ("codetest", "raw_400hz", 400, "codetest_raw.hdf5"),
+        ("code100", "wfdb", None, "code100"),
+        ("code100", "wfdb_300hz", 300, "code100"),
+    ],
+)
+def test_lookup_known_variant(
+    source: str, variant: str, sampling_rate: int | None, path_suffix: str
+):
+    sv = get_source_variant(source, variant)
+    assert sv.sampling_rate == sampling_rate
+    assert sv.relative_path.endswith(path_suffix)
 
 
 def test_unknown_variant_raises():
@@ -36,10 +47,6 @@ def test_unknown_source_raises():
         get_source_variant("mimic", "100hz")
 
 
-def test_validate_matches():
-    validate_source_variant("ptbxl", "500hz", 500)
-
-
 def test_validate_mismatch_raises():
     with pytest.raises(ValueError, match="implies sampling_rate=500"):
         validate_source_variant("ptbxl", "500hz", 100)
@@ -47,14 +54,20 @@ def test_validate_mismatch_raises():
 
 def test_resolve_source_path_under_root(monkeypatch, tmp_path):
     monkeypatch.setenv("ECG_DATASETS_ROOT", str(tmp_path))
-    p = resolve_source_path("codetest", "raw_400hz")
-    assert p == tmp_path / "code15" / "codetest_raw.hdf5"
+    p = resolve_source_path("code15", "filtered_400hz")
+    assert p == tmp_path / "code15" / "code15_filtered.hdf5"
 
 
 def test_resolve_metadata_dir_ptbxl(monkeypatch, tmp_path):
     monkeypatch.setenv("ECG_DATASETS_ROOT", str(tmp_path))
     p = resolve_metadata_dir("ptbxl", "500hz")
     assert p == tmp_path / "ptbxl/physionet.org/files/ptb-xl/1.0.3"
+
+
+def test_resolve_metadata_dir_code15_is_parent(monkeypatch, tmp_path):
+    monkeypatch.setenv("ECG_DATASETS_ROOT", str(tmp_path))
+    p = resolve_metadata_dir("code15", "filtered_400hz")
+    assert p == tmp_path / "code15"
 
 
 def test_resolve_metadata_dir_code100_is_dataset_dir(monkeypatch, tmp_path):

@@ -1,39 +1,3 @@
-"""Structural deletion (occlusion) for *causal* importance tests.
-
-A feature-baseline perturbation "removes" a node by overwriting its features
-with the Integrated-Gradients baseline while keeping its edges. That
-perturbation scales with the node's feature magnitude, so a near-isoelectric
-node (tiny amplitude) is barely perturbed no matter how much the model relies on
-it. For a causal region test -- "does the 1dAVb logit depend on the PR-interval
-nodes?" -- that bias is disqualifying, because the PR segment is near-isoelectric
-*by definition*: zeroing an already-zero amplitude is a no-op, so a
-feature-baseline deletion would report "PR does not matter" as an artifact.
-
-This module deletes *structurally* instead, at two granularities:
-
-- :func:`delete_nodes` removes a set of *nodes* (and their incident edges)
-  while every subgraph survives with at least one node -- the within-beat
-  region-occlusion use case (e.g. deleting just the PR-interval nodes of a
-  beat, keeping the beat's subgraph itself). Each interior run of deleted
-  nodes is then bridged: the last surviving node before the run is linked to
-  the first surviving node after it, so a deleted region leaves the beat graph
-  connected instead of split. Only node-level tensors (``x``,
-  ``subgraph_node_batch``) and intra-subgraph edges change; the supergraph and
-  every subgraph-level index tensor are untouched.
-- :func:`delete_subgraphs` removes whole *subgraphs* (e.g. every beat of a
-  lead) -- the operation :func:`delete_nodes` deliberately forbids, because
-  emptying a subgraph of all its nodes leaves its pooled embedding undefined.
-  Deleting a subgraph on purpose instead removes it, its nodes, its intra
-  edges, and its supergraph edges, and relabels every subgraph-indexed tensor.
-- :func:`delete_nodes_with_cascade` composes those two operations for region
-  coalitions: any fully emptied lead-beat subgraph is removed deliberately,
-  then partial node deletion is applied to the surviving subgraphs.
-
-A node's (or subgraph's) presence in the graph does not depend on its
-amplitude, so both interventions are amplitude-independent -- exactly what a
-causal claim needs.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -48,23 +12,11 @@ from models.hier_model import HierGNNModel
 
 
 class EmptySubgraphError(ValueError):
-    """A structural deletion would leave at least one subgraph with no nodes.
-
-    The subgraph encoder pools nodes into one embedding per subgraph; a subgraph
-    with zero surviving nodes has no defined embedding and would desynchronize
-    the subgraph-level index tensors. Callers should treat the affected
-    (exam, region) as unusable rather than perturb around it.
-    """
+    """A structural deletion would leave at least one subgraph with no nodes."""
 
 
 class EmptyExamError(ValueError):
-    """A structural subgraph deletion would leave at least one exam with none.
-
-    Mirrors :class:`EmptySubgraphError` one level up: an exam with zero
-    surviving subgraphs has no defined lead or exam embedding (the intra- and
-    inter-lead pools have nothing to pool over), so the affected exam is
-    unusable rather than perturbed around.
-    """
+    """A structural subgraph deletion would leave at least one exam with none."""
 
 
 @dataclass(frozen=True)
@@ -82,7 +34,6 @@ class CascadingNodeDeletionResult:
     inputs: dict[str, Any]
     removed_nodes: int
     removed_subgraphs: int
-    removed_subgraph_ids: torch.Tensor
 
 
 def _validated_node_remove_mask(
@@ -90,7 +41,6 @@ def _validated_node_remove_mask(
     inputs: dict[str, Any],
     remove_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Validate a node-removal request and move its mask to the graph device."""
     validate_input_keys(inputs)
     x: torch.Tensor = inputs["x"]
     if remove_mask.shape != (x.shape[0],):
@@ -108,7 +58,6 @@ def _emptied_subgraph_ids(
     keep_nodes: torch.Tensor,
     num_subgraphs: int,
 ) -> torch.Tensor:
-    """Return subgraph ids with no nodes selected by ``keep_nodes``."""
     kept_per_subgraph = torch.bincount(subgraph_node_batch[keep_nodes], minlength=num_subgraphs)
     return (kept_per_subgraph == 0).nonzero(as_tuple=False).flatten()
 
@@ -119,18 +68,6 @@ def _gap_bridges(
     subgraph_node_batch: torch.Tensor,
     keep: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the edges that reconnect each deleted run, in pre-deletion node ids.
-
-    Nodes of a beat graph are stored in time order, and the graph always holds
-    the consecutive edges ``i -> i+1``. For each maximal run of deleted nodes with
-    a surviving node ``p`` before it and ``q`` after it in the same subgraph, the
-    bridge ``p -> q`` gets the sum of the consecutive-edge attributes from ``p``
-    to ``q``. Edge attributes are endpoint differences (or zeros), so the sum
-    equals the attribute the edge ``p -> q`` would have had. A graph that also
-    stores reverse edges gets the reverse bridge ``q -> p`` the same way. A
-    bridge that already exists as an edge is not added again. Runs at the start
-    or end of a subgraph have nothing to bridge.
-    """
     empty_index = edge_index.new_empty((2, 0))
     empty_attr = edge_attr.new_empty((0, edge_attr.shape[1]))
     kept = keep.nonzero(as_tuple=False).flatten()
@@ -179,10 +116,11 @@ def delete_nodes(
     (True marks a node for deletion). Incident edges are dropped and the surviving
     nodes are relabelled to ``0..N'-1`` in their original order, so ``x`` and
     ``subgraph_node_batch`` stay row-aligned with the relabelled ``edge_index``.
-    Every interior run of deleted nodes within a subgraph is bridged as described
-    in :func:`_gap_bridges`. The returned dict shares the unchanged
-    subgraph-level tensors with ``inputs`` (not copied); only the node-level
-    entries are replaced.
+    Every interior run of deleted nodes within a subgraph is bridged: a new edge
+    joins the last surviving node before the run to the first surviving node
+    after it, with the sum of the consecutive-edge attributes between them. The
+    returned dict shares the unchanged subgraph-level tensors with ``inputs``
+    (not copied); only the node-level entries are replaced.
 
     Raises :class:`EmptySubgraphError` if the deletion would empty any subgraph.
     """
@@ -232,12 +170,6 @@ def delete_subgraphs(
     ``0..S'-1`` in their original order so every subgraph-indexed tensor
     (``subgraph_node_batch`` values, ``subgraph_lead``, ``subgraph_exam``,
     ``subgraph_beat``, ``super_edge_index``) stays consistent.
-
-    This is the subgraph-granularity counterpart to :func:`delete_nodes`, which
-    forbids leaving any subgraph with zero nodes -- exactly the operation this
-    function performs on purpose. Use :func:`delete_nodes` to remove some nodes
-    from within one or more subgraphs while every subgraph survives; use this
-    function to remove whole subgraphs (e.g. every beat of a lead).
 
     Raises :class:`EmptyExamError` if the deletion would leave any exam with
     zero surviving subgraphs.
@@ -313,15 +245,11 @@ def delete_nodes_with_cascade(
 ) -> CascadingNodeDeletionResult:
     """Delete nodes and deliberately remove any subgraphs left empty.
 
-    The requested node mask remains the intervention source of truth. A
-    subgraph whose every node is requested for deletion is first removed via
+    A subgraph whose every node is requested for deletion is first removed via
     :func:`delete_subgraphs`; requested nodes in surviving subgraphs are then
     removed via :func:`delete_nodes`. The operation raises
     :class:`EmptyExamError` if the cascade would remove every subgraph of any
     exam.
-
-    ``removed_subgraph_ids`` contains the original pre-deletion subgraph ids,
-    preserving an audit trail across relabelling.
     """
     remove = _validated_node_remove_mask(model, inputs, remove_mask)
     sgnb: torch.Tensor = inputs["subgraph_node_batch"]
@@ -343,7 +271,6 @@ def delete_nodes_with_cascade(
         inputs=deleted_inputs,
         removed_nodes=int(remove.sum().item()),
         removed_subgraphs=int(emptied_ids.numel()),
-        removed_subgraph_ids=emptied_ids,
     )
 
 

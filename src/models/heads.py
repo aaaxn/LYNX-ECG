@@ -1,5 +1,3 @@
-"""Classification heads."""
-
 from __future__ import annotations
 
 import torch
@@ -9,9 +7,8 @@ import torch.nn as nn
 class ClassificationHead(nn.Module):
     """Two-layer MLP producing ``num_classes`` logits.
 
-    Hidden width is ``max(int(hidden_channels * hidden_multiplier), min_hidden)``
-    so it scales with the trunk width. Output is raw logits (no sigmoid) for
-    downstream BCEWithLogitsLoss.
+    Hidden width is ``max(int(hidden_channels * hidden_multiplier), min_hidden)``.
+    Output is raw logits (no sigmoid) for downstream BCEWithLogitsLoss.
     """
 
     def __init__(

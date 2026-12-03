@@ -3,13 +3,9 @@
 Reads one report per seed for one dataset and writes a Markdown summary with
 the rate/irregularity descriptors, beat-sequence interventions, rate sweep,
 exact lead Shapley, and (when present) the six-class PR-QRS-T game. Verdicts
-are exam-class-seed triples; a positive prediction uses the fixed 0.5
-threshold on the logit (logit >= 0).
-
-Usage:
-    uv run python scripts/explain/rhythm_lead_summary.py \
-        --reports reports/rhythm_lead_audit/codetest_r*_s*.json \
-        --output reports/rhythm_lead_audit/summary_codetest.md
+are exam-class-seed triples. A positive call uses the val-tuned per-class
+thresholds that each seed's report copied from its checkpoint, with the rule
+of ``training.metrics.compute_metrics``; the summary lists them.
 """
 
 from __future__ import annotations
@@ -20,6 +16,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+
+from training.metrics import positive_calls
 
 LEADS = ("I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6")
 TERRITORIES = {
@@ -43,7 +41,37 @@ def load(paths: list[Path]) -> tuple[list[dict], list[str]]:
             raise SystemExit("reports cover different exams or class orders")
     if len({r["seed"] for r in reports}) != len(reports):
         raise SystemExit("duplicate seeds")
+    for path, r in zip(paths, reports, strict=True):
+        if len(r.get("decision_thresholds") or ()) != len(classes):
+            raise SystemExit(
+                f"{path}: no per-class decision_thresholds; rerun rhythm_lead_audit.py"
+            )
     return reports, classes
+
+
+def seed_thresholds(reports: list[dict]) -> np.ndarray:
+    """[S, C] val-tuned thresholds, one row per seed report."""
+    return np.array([r["decision_thresholds"] for r in reports], dtype=float)
+
+
+def verdicts_with(reports: list[dict], block: str) -> tuple[list[dict], np.ndarray]:
+    """Exam-seed verdicts that hold ``block``, with the [V, C] thresholds of their seeds."""
+    verdicts = [e for r in reports for e in r["exams"] if block in e]
+    thresholds = [r["decision_thresholds"] for r in reports for e in r["exams"] if block in e]
+    return verdicts, np.array(thresholds, dtype=float)
+
+
+def threshold_section(reports: list[dict], classes: list[str]) -> str:
+    rows = [[r["seed"]] + [f"{t:.4g}" for t in r["decision_thresholds"]] for r in reports]
+    return "\n".join(
+        [
+            "## Decision thresholds\n",
+            "Per-class probability cutoffs tuned on the validation split and stored in "
+            "each checkpoint. A class is called positive when its sigmoid probability is "
+            "at or above the cutoff.\n",
+            table(["Seed", *classes], rows),
+        ]
+    )
 
 
 def fmt_med(values: np.ndarray, digits: int = 2) -> str:
@@ -75,7 +103,7 @@ def descriptor_section(reports: list[dict], classes: list[str]) -> str:
     hr = np.array([np.nan if e["hr_bpm"] is None else e["hr_bpm"] for e in ex])
     cv = np.array([np.nan if e["rr_cv"] is None else e["rr_cv"] for e in ex])
     logits = np.stack([[e["intact_logits"] for e in r["exams"]] for r in reports])
-    pred = logits >= 0
+    pred = positive_calls(logits, seed_thresholds(reports)[:, None, :])
     neg6 = labels.sum(1) == 0
     lines = ["## 1. Measured rate and RR irregularity\n"]
     rows = []
@@ -196,10 +224,7 @@ def descriptor_section(reports: list[dict], classes: list[str]) -> str:
 
 
 def variant_keys(interventions: dict, name: str) -> list[str]:
-    """Keys of one intervention family: the name itself or its numbered random draws.
-
-    A plain prefix match would also take ``template_rr`` into ``template``.
-    """
+    """Keys of one intervention family: the name itself or its numbered random draws."""
     prefix = name + "_"
     return sorted(
         k
@@ -209,7 +234,7 @@ def variant_keys(interventions: dict, name: str) -> list[str]:
 
 
 def intervention_section(reports: list[dict], classes: list[str]) -> str:
-    verdicts = [e for r in reports for e in r["exams"] if "interventions" in e]
+    verdicts, vthr = verdicts_with(reports, "interventions")
     if not verdicts:
         return ""
     labels = np.array([e["labels"] for e in verdicts])
@@ -221,6 +246,7 @@ def intervention_section(reports: list[dict], classes: list[str]) -> str:
         return np.stack([np.array([e["interventions"][k] for e in verdicts]) for k in keys])
 
     intact = variant_logits("intact")[0]
+    intact_calls = positive_calls(intact, vthr)
     lines = [
         f"## 2. Beat-sequence interventions ({n_exams} exams, {len(verdicts)} exam-seed pairs)\n",
         "Cells give the share of positive verdicts (exam x seed) that stay positive, "
@@ -230,13 +256,13 @@ def intervention_section(reports: list[dict], classes: list[str]) -> str:
     header = ["Class", "Positive verdicts", "Intact TP", *list(VARIANTS)]
     rows = []
     fam = {v: variant_logits(v) for v in VARIANTS}
+    fam_calls = {v: positive_calls(fam[v], vthr) for v in VARIANTS}
     for c, name in enumerate(classes):
         pos = labels[:, c] == 1
-        row = [name, int(pos.sum()), f"{(intact[pos, c] >= 0).mean():.2f}"]
+        row = [name, int(pos.sum()), f"{intact_calls[pos, c].mean():.2f}"]
         for v in VARIANTS:
-            lv = fam[v][:, pos, c]
-            dlog = np.median(lv - intact[None, pos, c])
-            row.append(f"{(lv >= 0).mean():.2f} ({dlog:+.1f})")
+            dlog = np.median(fam[v][:, pos, c] - intact[None, pos, c])
+            row.append(f"{fam_calls[v][:, pos, c].mean():.2f} ({dlog:+.1f})")
         rows.append(row)
     lines.append(table(header, rows))
 
@@ -244,14 +270,16 @@ def intervention_section(reports: list[dict], classes: list[str]) -> str:
     rows = []
     for c, name in enumerate(classes):
         neg = labels[:, c] == 0
-        row = [name, int(neg.sum()), f"{(intact[neg, c] >= 0).mean():.3f}"]
-        row += [f"{(fam[v][:, neg, c] >= 0).mean():.3f}" for v in VARIANTS]
+        row = [name, int(neg.sum()), f"{intact_calls[neg, c].mean():.3f}"]
+        row += [f"{fam_calls[v][:, neg, c].mean():.3f}" for v in VARIANTS]
         rows.append(row)
     lines.append(table(["Class", "Negative verdicts", "Intact FP", *list(VARIANTS)], rows))
 
     targets = reports[0]["rate_targets_bpm"]
-    swept = [e for e in verdicts if f"rate_{targets[0]}" in e["interventions"]]
+    is_swept = np.array([f"rate_{targets[0]}" in e["interventions"] for e in verdicts])
+    swept = [e for e, s in zip(verdicts, is_swept, strict=True) if s]
     sweep = np.stack([np.array([e["interventions"][f"rate_{t}"] for e in swept]) for t in targets])
+    sweep_calls = positive_calls(sweep, vthr[is_swept])
     lab = np.array([e["labels"] for e in swept])
     sb, st, af = classes.index("SB"), classes.index("ST"), classes.index("AF")
     cohorts = {
@@ -275,7 +303,7 @@ def intervention_section(reports: list[dict], classes: list[str]) -> str:
         k = targets.index(t)
         row = [t]
         for m in cohorts.values():
-            p = sweep[k][m] >= 0
+            p = sweep_calls[k][m]
             row.append(f"{p[:, sb].mean():.2f} / {p[:, st].mean():.2f} / {p[:, af].mean():.2f}")
         rows.append(row)
     lines.append(
@@ -285,8 +313,8 @@ def intervention_section(reports: list[dict], classes: list[str]) -> str:
     rows = []
     tarr = np.array(targets, dtype=float)
     for cname, m in cohorts.items():
-        psb = sweep[:, m, sb] >= 0
-        pst = sweep[:, m, st] >= 0
+        psb = sweep_calls[:, m, sb]
+        pst = sweep_calls[:, m, st]
         sb_edge = np.where(psb.any(0), tarr[::-1][np.argmax(psb[::-1], axis=0)], np.nan)
         st_edge = np.where(pst.any(0), tarr[np.argmax(pst, axis=0)], np.nan)
         rows.append(
@@ -313,7 +341,7 @@ def intervention_section(reports: list[dict], classes: list[str]) -> str:
         m = cohorts["six-class-negative"]
         row = [name]
         for t in (40, 60, 100, 150):
-            row.append(f"{(sweep[targets.index(t), m, c] >= 0).mean():.3f}")
+            row.append(f"{sweep_calls[targets.index(t), m, c].mean():.3f}")
         rows.append(row)
     lines.append(
         "\nOther-class calls on six-class-negative exams under time scaling "
@@ -332,6 +360,10 @@ def lead_section(reports: list[dict], classes: list[str]) -> str:
     alone = np.stack([[e["leads"]["lead_alone_logits"] for e in r["exams"]] for r in reports])
     loo = np.stack([[e["leads"]["leave_one_out_logits"] for e in r["exams"]] for r in reports])
     full = np.stack([[e["leads"]["full_logits"] for e in r["exams"]] for r in reports])
+    thr = seed_thresholds(reports)
+    alone_calls = positive_calls(alone, thr[:, None, None, :])
+    loo_negative = np.isfinite(loo) & ~positive_calls(loo, thr[:, None, None, :])
+    full_calls = positive_calls(full, thr[:, None, :])
     lines = [
         "## 4. Exact 12-lead Shapley\n",
         "Positive exams only. Share = lead Shapley / sum of positive lead Shapley values "
@@ -355,14 +387,13 @@ def lead_section(reports: list[dict], classes: list[str]) -> str:
         pos_part = np.clip(p, 0, None)
         eff = (pos_part.sum(1) ** 2) / np.maximum((pos_part**2).sum(1), 1e-12)
         rows_terr.append([name, *terr, fmt_med(eff, 1)])
-        a = alone[..., c][:, pos].reshape(-1, len(LEADS))
-        lo = loo[..., c][:, pos].reshape(-1, len(LEADS))
-        f = full[:, pos, c].reshape(-1)
-        tpm = f >= 0
-        any_alone = (a[tpm] >= 0).any(1).mean() if tpm.any() else float("nan")
-        n_alone = np.nanmean((a[tpm] >= 0).sum(1)) if tpm.any() else float("nan")
-        loo_flip = (lo[tpm] < 0).any(1).mean() if tpm.any() else float("nan")
-        best_alone = [LEADS[j] for j in np.argsort(-(a[tpm] >= 0).mean(0))[:3]] if tpm.any() else []
+        a = alone_calls[..., c][:, pos].reshape(-1, len(LEADS))
+        lo = loo_negative[..., c][:, pos].reshape(-1, len(LEADS))
+        tpm = full_calls[:, pos, c].reshape(-1)
+        any_alone = a[tpm].any(1).mean() if tpm.any() else float("nan")
+        n_alone = np.nanmean(a[tpm].sum(1)) if tpm.any() else float("nan")
+        loo_flip = lo[tpm].any(1).mean() if tpm.any() else float("nan")
+        best_alone = [LEADS[j] for j in np.argsort(-a[tpm].mean(0))[:3]] if tpm.any() else []
         rows_suff.append(
             [
                 name,
@@ -373,7 +404,7 @@ def lead_section(reports: list[dict], classes: list[str]) -> str:
                 f"{loo_flip:.2f}",
             ]
         )
-        rows_alone.append([name] + [f"{v:.2f}" for v in (a[tpm] >= 0).mean(0)])
+        rows_alone.append([name] + [f"{v:.2f}" for v in a[tpm].mean(0)])
     lines.append(table(["Class", "Positives", *list(LEADS)], rows_share))
     lines.append("\nTop-1 lead frequency.\n")
     lines.append(table(["Class", *list(LEADS)], rows_top))
@@ -384,7 +415,7 @@ def lead_section(reports: list[dict], classes: list[str]) -> str:
     lines.append(table(["Class", *list(TERRITORIES), "Effective leads"], rows_terr))
     lines.append(
         "\nSingle-lead sufficiency among true-positive verdicts: a lead alone keeps "
-        "the logit >= 0; leave-one-out flips the call.\n"
+        "the call positive; leave-one-out flips the call.\n"
     )
     lines.append(
         table(
@@ -427,6 +458,7 @@ def region_section(reports: list[dict], classes: list[str]) -> str:
             correct = total = 0
             vals = {g: [] for g in regions}
             for r in reports:
+                threshold = r["decision_thresholds"][c]
                 for e in pos:
                     block = r["exams"][e]["regions"][rule]
                     sh = block["shapley_logit"][c]
@@ -435,7 +467,7 @@ def region_section(reports: list[dict], classes: list[str]) -> str:
                     total += 1
                     for g in regions:
                         vals[g].append(sh[g])
-                    if block["state_logits"]["intact"][c] >= 0:
+                    if positive_calls(block["state_logits"]["intact"][c], threshold):
                         correct += 1
                         lead_counts[max(regions, key=lambda g: sh[g])] += 1
             rows.append(
@@ -506,11 +538,6 @@ def boot_ratio(num: np.ndarray, den: np.ndarray, n_boot: int, rng: np.random.Gen
 
 
 def _crossing(targets: np.ndarray, share: np.ndarray, falling: bool) -> float:
-    """Interpolated target rate where ``share`` crosses 0.5.
-
-    ``falling`` finds the highest crossing from above 0.5 to below it in the
-    bradycardia range; otherwise the lowest crossing from below to above.
-    """
     above = share >= 0.5
     steps = (
         np.flatnonzero(above[:-1] & ~above[1:])
@@ -556,7 +583,9 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
     labels = np.array([e["labels"] for e in ex])
     hr = np.array([np.nan if e["hr_bpm"] is None else e["hr_bpm"] for e in ex])
     cv = np.array([np.nan if e["rr_cv"] is None else e["rr_cv"] for e in ex])
-    calls = np.stack([[np.array(e["intact_logits"]) >= 0 for e in r["exams"]] for r in reports])
+    thr = seed_thresholds(reports)
+    logits = np.stack([[e["intact_logits"] for e in r["exams"]] for r in reports])
+    calls = positive_calls(logits, thr[:, None, :])
     n_calls = calls.sum(0)
     n_seeds = len(reports)
     lines = [
@@ -596,7 +625,7 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
         )
     )
 
-    verdicts = [e for r in reports for e in r["exams"] if "interventions" in e]
+    verdicts, vthr = verdicts_with(reports, "interventions")
     if verdicts:
         exam_of = np.array([e["exam_index"] for e in verdicts])
         uniq, inv = np.unique(exam_of, return_inverse=True)
@@ -607,7 +636,12 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
 
         def share_ci(keys: list[str], c: int, mask: np.ndarray) -> str:
             hit = np.mean(
-                [np.array([e["interventions"][k][c] >= 0 for e in verdicts]) for k in keys],
+                [
+                    positive_calls(
+                        np.array([e["interventions"][k][c] for e in verdicts]), vthr[:, c]
+                    )
+                    for k in keys
+                ],
                 axis=0,
             )
             return boot_ratio(per_exam(hit * mask), per_exam(mask), n_boot, rng)
@@ -644,6 +678,7 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
                 for e, s in zip(verdicts, swept, strict=True)
             ]
         )
+        sweep_calls = positive_calls(sweep, vthr[:, None, :])
         cohorts = {
             "six-class-negative": vlab.sum(1) == 0,
             "SB positive": vlab[:, sb] == 1,
@@ -657,7 +692,7 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
             den = np.bincount(ex_inv, minlength=ex_ids.size)
             out = [cname, int(ex_ids.size)]
             for c, window, falling in ((sb, (30, 80), True), (st, (80, 140), False)):
-                hits = (sweep[m][:, :, c] >= 0).astype(float)
+                hits = sweep_calls[m][:, :, c].astype(float)
                 per = np.stack(
                     [
                         np.bincount(ex_inv, weights=hits[:, k], minlength=ex_ids.size)
@@ -678,7 +713,7 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
         rows = []
         for t in (40, 60, 80, 100, 120, 150, 180):
             k = int(np.flatnonzero(targets == t)[0])
-            hit = (sweep[:, k, af] >= 0) & m
+            hit = sweep_calls[:, k, af] & m
             rows.append([t, boot_ratio(per_exam(hit), per_exam(m), n_boot, rng)])
         lines.append("\nAF-positive verdicts still called AF at each imposed heart rate.\n")
         lines.append(table(["Imposed HR (bpm)", "Called AF"], rows))
@@ -686,13 +721,15 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
     if "leads" in ex[0]:
         alone = np.stack([[e["leads"]["lead_alone_logits"] for e in r["exams"]] for r in reports])
         full = np.stack([[e["leads"]["full_logits"] for e in r["exams"]] for r in reports])
+        alone_calls = positive_calls(alone, thr[:, None, None, :])
+        full_calls = positive_calls(full, thr[:, None, :])
         rows = []
         for c, name in enumerate(classes):
-            tp = (labels[None, :, c] == 1) & (full[:, :, c] >= 0)
+            tp = (labels[None, :, c] == 1) & full_calls[:, :, c]
             den = tp.sum(0)
             row = [name, int(den.sum())]
             for j in range(len(LEADS)):
-                num = ((alone[:, :, j, c] >= 0) & tp).sum(0)
+                num = (alone_calls[:, :, j, c] & tp).sum(0)
                 row.append(boot_ratio(num, den, n_boot, rng))
             rows.append(row)
         lines.append(
@@ -704,7 +741,7 @@ def ci_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
 
 def diastolic_section(reports: list[dict], classes: list[str], n_boot: int) -> str:
     """Interval-preserving rate change: only the pre-P and post-T time is resized."""
-    verdicts = [e for r in reports for e in r["exams"] if "diastolic" in e]
+    verdicts, vthr = verdicts_with(reports, "diastolic")
     if not verdicts:
         return ""
     rng = np.random.default_rng(0)
@@ -719,6 +756,7 @@ def diastolic_section(reports: list[dict], classes: list[str], n_boot: int) -> s
             if row is not None:
                 logits[v, k] = row
     feasible = np.isfinite(logits[:, :, 0])
+    calls = positive_calls(logits, vthr[:, None, :])
     delineated = sum(e["diastolic_delineated_units"] for e in verdicts) / sum(
         e["n_units"] for e in verdicts
     )
@@ -752,12 +790,12 @@ def diastolic_section(reports: list[dict], classes: list[str], n_boot: int) -> s
                 row.append(f"— ({f.mean():.2f})")
                 continue
             if cname == "six-class-negative":
-                sb = (logits[m, k, idx["SB"]][f] >= 0).mean()
-                st = (logits[m, k, idx["ST"]][f] >= 0).mean()
+                sb = calls[m, k, idx["SB"]][f].mean()
+                st = calls[m, k, idx["ST"]][f].mean()
                 row.append(f"{sb:.2f} / {st:.2f} ({f.mean():.2f})")
             else:
                 c = idx[cname.split()[0]]
-                row.append(f"{(logits[m, k, c][f] >= 0).mean():.2f} ({f.mean():.2f})")
+                row.append(f"{calls[m, k, c][f].mean():.2f} ({f.mean():.2f})")
         rows.append(row)
     lines.append(table(["Cohort", "Verdicts", *[f"{t} bpm" for t in shown]], rows))
 
@@ -776,7 +814,7 @@ def diastolic_section(reports: list[dict], classes: list[str], n_boot: int) -> s
             rows.append([cname, cls, f"{window[0]}-{window[1]}", "0", "none"])
             continue
         den = np.bincount(ex_inv, minlength=ex_ids.size)
-        hits = (logits[m][:, :, idx[cls]] >= 0).astype(float)
+        hits = calls[m][:, :, idx[cls]].astype(float)
         per = np.stack(
             [
                 np.bincount(ex_inv, weights=hits[:, k], minlength=ex_ids.size)
@@ -808,7 +846,7 @@ def diastolic_section(reports: list[dict], classes: list[str], n_boot: int) -> s
         for t in (50, 60, 80, 100):
             k = int(np.flatnonzero(targets == t)[0])
             mm = m & feasible[:, k]
-            hit = (logits[:, k, idx[cls]] >= 0) & mm
+            hit = calls[:, k, idx[cls]] & mm
             num = np.bincount(np.unique(exam_of, return_inverse=True)[1], weights=hit.astype(float))
             den = np.bincount(np.unique(exam_of, return_inverse=True)[1], weights=mm.astype(float))
             out.append(boot_ratio(num, den, n_boot, rng))
@@ -835,6 +873,7 @@ def main() -> None:
         f"{max(r.get('lead_factorization_max_abs_error') or 0 for r in reports):.1e}.\n",
     ]
     sections = [
+        threshold_section(reports, classes),
         descriptor_section(reports, classes),
         intervention_section(reports, classes),
         lead_section(reports, classes),

@@ -1,26 +1,3 @@
-"""Per-class clinical-region alignment of node importance.
-
-The evidence for the paper's central claim: does the model's node-level
-importance (Integrated-Gradients attribution, or attention expanded to nodes via
-:func:`expand_subgraph_scores_to_nodes`) concentrate in the
-fiducial region that *defines* each diagnosis? If yes, the graph model is
-clinically interpretable, not merely self-consistent.
-
-Region windows are expressed relative to each beat's R-peak in seconds and
-follow standard ECG criteria.
-
-Scope: a within-beat region is only meaningful for the *morphology* classes
-(1dAVb, RBBB, LBBB). The *rhythm* classes (AF, SB, ST) are diagnosed from
-inter-beat rhythm (P-wave presence/absence pattern, RR regularity, rate), not a
-single within-beat window, so they are marked :data:`RHYTHM` and excluded from
-the node-region score. The beat-sequence and rate interventions in
-``scripts/explain/rhythm_lead_audit.py`` test them instead; do not fabricate a
-window.
-
-The importance magnitude is what matters for alignment, so signed attributions
-are reduced by absolute value before the concentration is measured.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -74,16 +51,13 @@ CLINICAL_REGIONS: dict[str, RegionWindow | Literal["rhythm"]] = {
 def region_window(class_name: str) -> RegionWindow | None:
     """Return the fiducial window for ``class_name``, or ``None`` if it has no
     within-beat region, i.e. a rhythm class (:data:`RHYTHM`) or any class outside
-    this morphology taxonomy. Prefer this over indexing
-    :data:`CLINICAL_REGIONS` directly so callers never treat the :data:`RHYTHM`
-    sentinel, or a class with no entry, as a window.
+    this morphology taxonomy (e.g. PTB-XL superclasses).
     """
     spec = CLINICAL_REGIONS.get(class_name)
     return spec if isinstance(spec, RegionWindow) else None
 
 
 def decoy_region_window(class_name: str) -> RegionWindow | None:
-    """Return the window of the other fiducial region, used as a decoy."""
     expected = EXPECTED_REGION.get(class_name)
     if expected is None:
         return None
@@ -119,9 +93,7 @@ def region_node_mask(
     """Mark nodes whose beat-local time falls in the window around their R-peak.
 
     - ``node_t`` ``[N]``: each node's time within its beat, **in seconds from beat
-      start**. WARNING: this is NOT the model feature ``inputs['x'][:, 1]``, which
-      is ``t_norm_beat`` (dimensionless, ~[0, 1]); using that here silently
-      produces wrong masks. Obtain ``node_t`` (and ``beat_r_peak_t``) from the
+      start**. Obtain ``node_t`` (and ``beat_r_peak_t``) from the
       HDF5 metadata via :mod:`explain.ecg_timing`.
     - ``node_beat`` ``[N]``: each node's beat (subgraph) id.
     - ``beat_r_peak_t`` ``[num_beats]``: each beat's R-peak time (seconds from
@@ -145,8 +117,7 @@ def region_alignment(importance: torch.Tensor, region_mask: torch.Tensor) -> Ali
     """Lift of importance mass in the region vs the region's share of nodes.
 
     ``importance`` ``[N]`` may be signed (e.g. Integrated Gradients); its
-    absolute value is used, since importance *magnitude*, not sign, is what
-    should land in the clinical region. ``region_mask`` ``[N]`` is boolean.
+    absolute value is used. ``region_mask`` ``[N]`` is boolean.
     """
     if importance.shape != region_mask.shape:
         raise ValueError(
@@ -183,10 +154,8 @@ def expand_subgraph_scores_to_nodes(
 ) -> torch.Tensor:
     """Broadcast per-subgraph importance to per-node importance.
 
-    Attention is computed at subgraph (beat) granularity; to score it as
-    node-level importance, each node inherits its subgraph's score.
-    ``subgraph_scores`` is ``[num_subgraphs]`` and the result is ``[N]``
-    aligned with the node feature rows.
+    Each node inherits its subgraph's score. ``subgraph_scores`` is
+    ``[num_subgraphs]`` and the result is ``[N]`` aligned with the node feature rows.
     """
     if subgraph_scores.dim() != 1:
         raise ValueError(f"subgraph_scores must be 1-D, got shape {tuple(subgraph_scores.shape)}")

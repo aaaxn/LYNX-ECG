@@ -1,5 +1,3 @@
-"""Shared PR-QRS-T coalition projections and fixed-window evaluation primitives."""
-
 from __future__ import annotations
 
 import math
@@ -24,8 +22,6 @@ def _sigmoid(logit: float) -> float:
 
 
 class CoalitionStateModel(BaseModel):
-    """Raw output and cascade audit for one deletion coalition."""
-
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     state: str
@@ -75,12 +71,6 @@ class CoalitionStateModel(BaseModel):
 
 
 def build_coalition_state_models(evaluation: CoalitionEvaluation) -> list[CoalitionStateModel]:
-    """Project one raw evaluation's coalition states into their report models.
-
-    Shared by common-support seven-state analyses and exact eight-state fixed
-    analyses. Both persist the same :class:`CoalitionStateModel` rows because
-    the projection reads only fields every coalition evaluation has.
-    """
     return [
         CoalitionStateModel(
             state=result.state,

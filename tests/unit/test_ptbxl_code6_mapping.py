@@ -1,16 +1,19 @@
-"""Tests for the PTB-XL CODE-6 label mapping.
-
-Covers the pure mapping functions: presence semantics, the AFIB-only /
-1AVB-only / complete-BBB-only rules, and the canonical class order.
-"""
-
 from __future__ import annotations
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
+from config.models import DatasetConfig
 from dataset.loaders import CODE_6CLASS_LABEL_NAMES
-from dataset.loaders.ptbxl import code6_labels_from_scp, code6_scp_mapping
+from dataset.loaders.ptbxl import (
+    PTBXL_CODE6_STRICT_TAXONOMY,
+    PTBXL_SUPERCLASS_NAMES,
+    PTBXL_SUPERCLASS_TAXONOMY,
+    PTBXLLoader,
+    code6_labels_from_scp,
+    code6_scp_mapping,
+)
 
 _IDX = {name: i for i, name in enumerate(CODE_6CLASS_LABEL_NAMES)}
 
@@ -76,3 +79,68 @@ def test_output_shape_dtype_and_order():
 def test_no_mapped_code_is_all_zero_undiagnosed():
     out = _label({"NORM": 100.0, "SR": 0.0, "LVOLT": 0.0})
     assert out.sum() == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "mapping,names,taxonomy,positive",
+    [
+        ("superclass5", PTBXL_SUPERCLASS_NAMES, PTBXL_SUPERCLASS_TAXONOMY, "CD"),
+        ("code6_strict", CODE_6CLASS_LABEL_NAMES, PTBXL_CODE6_STRICT_TAXONOMY, "RBBB"),
+    ],
+)
+def test_loader_label_space(tmp_path, mapping, names, taxonomy, positive):
+    import wfdb
+
+    (tmp_path / "records500").mkdir()
+    wfdb.wrsamp(
+        "00001_hr",
+        fs=500,
+        units=["mV"],
+        sig_name=["I"],
+        p_signal=np.linspace(-1.0, 1.0, 10)[:, None],
+        write_dir=str(tmp_path / "records500"),
+    )
+    (tmp_path / "ptbxl_database.csv").write_text(
+        "ecg_id,patient_id,strat_fold,scp_codes,filename_hr\n"
+        "1,7,1,\"{'CRBBB': 100.0}\",records500/00001_hr\n"
+    )
+    (tmp_path / "scp_statements.csv").write_text(",diagnostic,diagnostic_class\nCRBBB,1,CD\n")
+
+    loader = PTBXLLoader(release_dir=tmp_path, sampling_rate=500, label_mapping=mapping)
+    (sample,) = list(loader)
+
+    assert sample.label_names == names
+    assert sample.label_taxonomy == taxonomy
+    assert [names[i] for i in np.flatnonzero(sample.labels)] == [positive]
+
+
+@pytest.mark.unit
+def test_loader_rejects_unknown_mapping(tmp_path):
+    with pytest.raises(ValueError, match="label_mapping"):
+        PTBXLLoader(release_dir=tmp_path, sampling_rate=500, label_mapping="code7_made_up")
+
+
+def _dataset_cfg(**overrides) -> dict:
+    base = {
+        "dataset_source": "ptbxl",
+        "source_variant": "500hz",
+        "sampling_rate": 500,
+        "graph_leads": [0, 1, 2],
+        "node_reduction": {"method": "turning_points", "turning_points": {"cutoff_hz": 40.0}},
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.unit
+def test_config_rejects_code6_for_non_ptbxl():
+    with pytest.raises(ValidationError, match="ptbxl_label_mapping"):
+        DatasetConfig.model_validate(
+            _dataset_cfg(
+                dataset_source="code15",
+                source_variant="filtered_400hz",
+                sampling_rate=400,
+                ptbxl_label_mapping="code6_strict",
+            )
+        )

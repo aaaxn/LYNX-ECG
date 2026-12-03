@@ -1,21 +1,9 @@
 """Dataclasses bridging the build pipeline (workers) to the HDF5 writer.
 
-These records are the canonical handoff format between
-:mod:`dataset.builder` (where workers iterate exams, run R-peaks / beats /
-reduction / VG) and :mod:`dataset.hdf5_writer`.
-
-- :class:`ExamMetadata`. One row in the ``exam_*`` table.
-- :class:`GraphRecord`. One ``(exam, lead, beat)`` graph inside the worker.
-- :class:`PackedGraphBatch`. An exam's graphs packed into a few large arrays.
-- :class:`LeadSummary`. Per-lead stats/skips inside an ExamResult.
-- :class:`ExamResult`. What a worker returns to the main process.
-
 The worker→main IPC contract is *packed*: per-beat :class:`GraphRecord`
-objects never cross the process boundary. An exam's ~dozens of graphs would
-otherwise pickle as hundreds of small numpy arrays, and unpickling them in
-the single main process is the build's wall-clock cap at high job counts.
-:func:`pack_graphs` concatenates them (in write order) into one
-:class:`PackedGraphBatch`, the writer's native layout, inside the worker.
+objects never cross the process boundary. :func:`pack_graphs` concatenates
+them (in write order) into one :class:`PackedGraphBatch`, the writer's native
+layout, inside the worker.
 """
 
 from __future__ import annotations
@@ -38,6 +26,7 @@ class ExamMetadata:
     labels: np.ndarray
     label_names: tuple[str, ...]
     label_taxonomy: str
+    source_sampling_rate: int
 
 
 @dataclass(frozen=True)
@@ -49,7 +38,10 @@ class GraphRecord:
       (``0..reduced_num_nodes-1``); the writer applies pointer offsets
       lazily at read time.
     - ``node_x`` shape ``[N, F]`` with column 0 == amplitude.
-    - ``node_t`` shape ``[N]`` in seconds, beat-relative; ``node_t[0] == 0``.
+    - ``node_t`` shape ``[N]`` in seconds from the beat start:
+      ``(node_original_sample - start_sample) / sampling_rate``. Reducers that
+      do not keep the beat endpoints, such as turning_points without
+      ``max_gap_ms``, give ``node_t[0] > 0``.
     - Edge attributes are not carried: the dataset contract derives them at load time
       from ``node_t`` / ``node_x`` (see :mod:`dataset.edge_attrs`).
     """
@@ -190,6 +182,37 @@ def pack_graphs(graphs: list[GraphRecord]) -> PackedGraphBatch:
         edge_counts=np.asarray(edge_counts, dtype=np.int64),
         scalars=scalars,
     )
+
+
+def unpack_graphs(packed: PackedGraphBatch, *, exam_id: str) -> list[GraphRecord]:
+    """Inverse of :func:`pack_graphs`. Reconstructs per-graph records.
+
+    ``edge_index`` is restored to the :class:`GraphRecord` contract dtype
+    (int64). Round-trips exactly: ``pack_graphs(unpack_graphs(p, ...)) == p``.
+    """
+    node_offsets = np.concatenate([[0], np.cumsum(packed.node_counts)])
+    edge_offsets = np.concatenate([[0], np.cumsum(packed.edge_counts)])
+    field_by_name: dict[str, str] = {}
+    for spec in GRAPH_SCALAR_SPECS:
+        assert spec.graph_field is not None
+        field_by_name[spec.name] = spec.graph_field
+    graphs: list[GraphRecord] = []
+    for i in range(packed.n_graphs):
+        ns, ne = int(node_offsets[i]), int(node_offsets[i + 1])
+        es, ee = int(edge_offsets[i]), int(edge_offsets[i + 1])
+        scalars = {field_by_name[name]: int(values[i]) for name, values in packed.scalars.items()}
+        scalars.pop("reduced_num_nodes", None)
+        graphs.append(
+            GraphRecord(
+                exam_id=exam_id,
+                node_x=packed.node_x[ns:ne],
+                node_t=packed.node_t[ns:ne],
+                node_original_sample=packed.node_original_sample[ns:ne],
+                edge_index=packed.edge_index[:, es:ee].astype(np.int64),
+                **scalars,
+            )
+        )
+    return graphs
 
 
 @dataclass(frozen=True)

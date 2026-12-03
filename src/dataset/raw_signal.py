@@ -1,32 +1,19 @@
 """Load the full preprocessed 12-lead waveform for one exam of a built dataset.
 
-The built graph HDF5 stores only reduced turning-point node features, not the
-underlying waveform (see :mod:`dataset.schema`).  For figures that overlay the
-graph on the real ECG, or simply show the clinical 12-lead trace a cardiologist
-recognises, we must re-read the raw source recording for a specific exam and
-re-apply the *exact* preprocessing the graph was built with, so the recovered
-signal is on the same time/amplitude scale as the stored nodes
-(``node_t`` seconds, ``node_x[:, 0]`` amplitude).
-
-This is the canonical loader for all three sources:
-
-* **All sources.**  Every source maps its own ``exam_id`` to a record by
-  identity, not position: codetest by looking the id up in the raw file's
-  ``exam_id`` array (a CODE-15 packed file need not store ``exam_id[i] == i``),
-  code100 by WFDB shard + 12-lead derivation, PTB-XL by ``ecg_id`` lookup in
-  ``ptbxl_database.csv``.
-* **Whole exam.**  We return the full multi-second, 12-lead signal (not a single
-  beat window), which is what a clinical strip and a full-lead node overlay need.
+Every source maps its own ``exam_id`` to a record by identity, not position:
+code15/codetest by looking the id up in the raw file's ``exam_id`` array,
+code100 by WFDB shard + 12-lead derivation, PTB-XL by ``ecg_id`` lookup in
+``ptbxl_database.csv``.
 
 The preprocessing parameters (band-pass, resample, amplitude normalisation) are
 read from the graph HDF5's ``config_json`` root attribute and driven through the
-same :func:`dataset.loaders.prepare_exam_sample` used at build time, so this is
-the signal the model consumed, not a differently-processed reconstruction.
+same :func:`dataset.loaders.prepare_exam_sample` used at build time.
 """
 
 from __future__ import annotations
 
 import functools
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,7 +21,7 @@ from typing import TYPE_CHECKING
 import h5py
 import numpy as np
 
-from config.models import DatasetConfig
+from config.models import AmplitudeNormalizationConfig, SignalFilterConfig
 from dataset.loaders import ExamSample, prepare_exam_sample
 from dataset.sources import resolve_metadata_dir, resolve_source_path
 
@@ -46,12 +33,6 @@ __all__ = ["ExamSignal", "load_preprocessed_exam_signal"]
 
 @functools.lru_cache(maxsize=4)
 def _ptbxl_metadata(release_dir: str) -> pd.DataFrame:
-    """Parsed ``ptbxl_database.csv`` for ``release_dir``, cached per process.
-
-    Keyed on the string path (hash-stable); the CSV is immutable reference
-    data, so a process-lifetime cache is safe. ``maxsize=4`` covers realistic
-    multi-release use without unbounded growth.
-    """
     import pandas as pd
 
     return pd.read_csv(Path(release_dir) / "ptbxl_database.csv", index_col="ecg_id")
@@ -79,7 +60,6 @@ class ExamSignal:
 
 
 def _decode_str(value: object) -> str:
-    """Decode an h5py string value (bytes or str) to a Python str."""
     if isinstance(value, bytes):
         return value.decode("utf-8")
     return str(value)
@@ -91,20 +71,7 @@ def _load_raw_twelve_lead(
     exam_id: str,
     native_sampling_rate: int,
 ) -> np.ndarray:
-    """Read the native-rate raw ``[n_leads, n_samples]`` signal for one exam.
-
-    Dispatches on ``dataset_source``.  Returns leads-first float32 in the
-    standard 12-lead order; code100 (which stores 8 physical leads) is expanded
-    to 12 via :func:`dataset.loaders.code100.derive_twelve_lead`.
-
-    Raises
-    ------
-    ValueError
-        For an unrecognised ``dataset_source``, or if a WFDB record's sampling
-        rate disagrees with the build config (which would signal a wrong
-        exam_id / shard, not a benign difference).
-    """
-    if dataset_source == "codetest":
+    if dataset_source in ("code15", "codetest"):
         raw_path = resolve_source_path(dataset_source, source_variant)
         with h5py.File(raw_path, "r") as raw_h5:
             raw_exam_ids = np.asarray(raw_h5["exam_id"][:])
@@ -133,7 +100,8 @@ def _load_raw_twelve_lead(
 
         release_dir = resolve_metadata_dir(dataset_source, source_variant)
         df = _ptbxl_metadata(str(release_dir))
-        rel = str(df.loc[int(exam_id), "filename_hr"])
+        filename_col = "filename_lr" if native_sampling_rate <= 100 else "filename_hr"
+        rel = str(df.loc[int(exam_id), filename_col])
         record = wfdb.rdrecord(str(release_dir / rel))
         _check_native_rate(round(float(record.fs)), native_sampling_rate, exam_id)
         return np.asarray(record.p_signal, dtype=np.float32).T
@@ -173,12 +141,28 @@ def load_preprocessed_exam_signal(graph_h5: h5py.File, exam_idx: int) -> ExamSig
     ``resample_to_hz`` and the built graphs disagree, which must never happen for
     a correctly built file.
     """
-    config = DatasetConfig.model_validate_json(_decode_str(graph_h5.attrs["config_json"]))
-    native_sampling_rate = config.sampling_rate
+    config_raw: dict = json.loads(_decode_str(graph_h5.attrs["config_json"]))
+
+    dataset_source: str = config_raw["dataset_source"]
+    source_variant: str = config_raw["source_variant"]
+    config_rate = config_raw["sampling_rate"]
+    native_sampling_rate = int(
+        config_rate if config_rate is not None else graph_h5["exam_source_sampling_rate"][exam_idx]
+    )
+    graph_leads: list[int] = [int(x) for x in config_raw["graph_leads"]]
+    resample_to_hz: int | None = config_raw.get("resample_to_hz")
+
+    signal_filter: SignalFilterConfig | None = None
+    if sf_raw := config_raw.get("signal_filter"):
+        signal_filter = SignalFilterConfig.model_validate(sf_raw)
+
+    amplitude_normalization: AmplitudeNormalizationConfig | None = None
+    if an_raw := config_raw.get("amplitude_normalization"):
+        amplitude_normalization = AmplitudeNormalizationConfig.model_validate(an_raw)
 
     exam_id = _decode_str(graph_h5["exam_id"][exam_idx])
     raw_signal = _load_raw_twelve_lead(
-        config.dataset_source, config.source_variant, exam_id, native_sampling_rate
+        dataset_source, source_variant, exam_id, native_sampling_rate
     )
 
     sample = ExamSample(
@@ -193,10 +177,10 @@ def load_preprocessed_exam_signal(graph_h5: h5py.File, exam_idx: int) -> ExamSig
     )
     sample = prepare_exam_sample(
         sample,
-        signal_filter=config.signal_filter,
-        resample_to_hz=config.resample_to_hz,
-        amplitude_normalization=config.amplitude_normalization,
-        graph_leads=config.graph_leads if config.amplitude_normalization is not None else None,
+        signal_filter=signal_filter,
+        resample_to_hz=resample_to_hz,
+        amplitude_normalization=amplitude_normalization,
+        graph_leads=graph_leads if amplitude_normalization is not None else None,
     )
 
     graph_fs = int(graph_h5.attrs["sampling_rate"])
@@ -210,6 +194,6 @@ def load_preprocessed_exam_signal(graph_h5: h5py.File, exam_idx: int) -> ExamSig
         exam_id=exam_id,
         signal=np.asarray(sample.signal, dtype=np.float32),
         sampling_rate=sample.sampling_rate,
-        dataset_source=config.dataset_source,
-        source_variant=config.source_variant,
+        dataset_source=dataset_source,
+        source_variant=source_variant,
     )

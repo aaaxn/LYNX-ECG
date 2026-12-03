@@ -1,32 +1,71 @@
-"""Pydantic v2 model for the training-stack JSON config (``extra='forbid'``).
-
-Mirrors ``configs/dataset/<preset>.json`` ergonomics: one JSON file under
-``configs/train/`` is the source of truth for a run; CLI flags only override
-discrete fields. Cross-field rules go in ``model_validator(mode='after')``
-so typos and conflicting combinations fail at load time, not deep inside the
-training loop.
-"""
+"""Pydantic v2 model for the training-stack JSON config (``extra='forbid'``)."""
 
 from __future__ import annotations
 
 import json
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from config.vocabulary import BeatEncoder, FileSplitName, SplitName
 
 if TYPE_CHECKING:
     from models.hier_model import HierGNNModel
 
 
-class BeatEncoderConfig(BaseModel):
-    """GINE beat-graph encoder: message-passing depth and MLP width."""
+class MlpBeatEncoderConfig(BaseModel):
+    """Knobs read only by the MLP-based beat encoders (``gine``, ``gin``)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    layers: int = Field(default=3, gt=0)
     mlp_hidden: int = Field(default=256, gt=0)
+
+
+class Gatv2BeatEncoderConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    heads: int = Field(default=4, gt=0)
+
+
+class BeatEncoderConfig(BaseModel):
+    """Beat-encoder selection plus exactly the knobs the selection reads.
+
+    Omitting the matching sub-config means "use the model's own defaults" of
+    :class:`models.hier_model.HierGNNModel`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: BeatEncoder = "gine"
+    layers: int = Field(default=3, gt=0)
+    gine: MlpBeatEncoderConfig | None = None
+    gin: MlpBeatEncoderConfig | None = None
+    gatv2: Gatv2BeatEncoderConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_method_subconfig(self) -> BeatEncoderConfig:
+        for name in ("gine", "gin", "gatv2"):
+            if name != self.method and getattr(self, name) is not None:
+                raise ValueError(
+                    f"beat_encoder method={self.method!r} does not accept a {name!r} sub-config"
+                )
+        return self
+
+    @property
+    def mlp_hidden(self) -> int | None:
+        if self.method == "gine":
+            return self.gine.mlp_hidden if self.gine is not None else None
+        if self.method == "gin":
+            return self.gin.mlp_hidden if self.gin is not None else None
+        return None
+
+    @property
+    def heads(self) -> int | None:
+        if self.method == "gatv2" and self.gatv2 is not None:
+            return self.gatv2.heads
+        return None
 
 
 class ModelConfig(BaseModel):
@@ -40,6 +79,7 @@ class ModelConfig(BaseModel):
     gatv2_heads: int = Field(default=4, gt=0)
     gatv2_layers: int = Field(default=2, gt=0)
     gatv2_max_edge_step: int = Field(default=1, gt=0)
+    gatv2_edge_step_mode: Literal["signed", "unsigned"] = "signed"
     head_hidden_multiplier: float = Field(default=0.5, gt=0.0)
     head_dropout: float = Field(default=0.04, ge=0.0, le=1.0)
 
@@ -50,27 +90,36 @@ class ModelConfig(BaseModel):
                 f"hidden_channels ({self.hidden_channels}) must be divisible by "
                 f"gatv2_heads ({self.gatv2_heads})"
             )
+        beat_heads = self.beat_encoder.heads
+        if beat_heads is not None and self.hidden_channels % beat_heads != 0:
+            raise ValueError(
+                f"hidden_channels ({self.hidden_channels}) must be divisible by "
+                f"beat_encoder.gatv2.heads ({beat_heads})"
+            )
         return self
 
     def build(self, *, num_classes: int, num_leads: int) -> HierGNNModel:
         """Instantiate the :class:`HierGNNModel` this config describes.
 
-        Flat fields pass through by name: those field names are the
-        constructor parameter names. The nested ``beat_encoder`` block maps to
-        the ``beat_encoder_*`` parameters, so the model keeps a flat
-        ``hparams`` / checkpoint payload.
-
         Device placement and DDP wrapping stay with the caller
-        (``.to(device)`` / :func:`training.ddp.wrap_model`): the config
-        describes an architecture, not a runtime.
+        (``.to(device)`` / :func:`training.ddp.wrap_model`).
         """
         from models.hier_model import HierGNNModel
+
+        beat = self.beat_encoder
+        beat_kwargs: dict[str, Any] = {
+            "beat_encoder": beat.method,
+            "beat_encoder_layers": beat.layers,
+        }
+        if beat.mlp_hidden is not None:
+            beat_kwargs["beat_encoder_mlp_hidden"] = beat.mlp_hidden
+        if beat.heads is not None:
+            beat_kwargs["beat_encoder_heads"] = beat.heads
 
         return HierGNNModel(
             num_classes=num_classes,
             num_leads=num_leads,
-            beat_encoder_layers=self.beat_encoder.layers,
-            beat_encoder_mlp_hidden=self.beat_encoder.mlp_hidden,
+            **beat_kwargs,
             **self.model_dump(exclude={"beat_encoder"}),
         )
 
@@ -138,9 +187,10 @@ class OptimConfig(BaseModel):
         default=65536,
         gt=0,
         description=(
-            "Locality window (in exams) for the train sampler's visit order: "
-            "block order and within-block order are shuffled each epoch so HDF5 "
-            "reads stay page-cache friendly. None = fully random order."
+            "Locality window (in exams) for the train shuffle: every epoch visits "
+            "every train exam once, with block order and within-block order "
+            "shuffled so HDF5 reads stay page-cache friendly. None = fully random "
+            "shuffle."
         ),
     )
     seed: int = 42
@@ -153,43 +203,12 @@ class DDPConfig(BaseModel):
     gpus: int = Field(default=1, gt=0)
 
 
-class ThresholdConfig(BaseModel):
-    """Decision threshold applied to every class at validation and test time."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    value: float = Field(default=0.5, ge=0.0, le=1.0)
-
-
-class SplitConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    strategy: Literal["patient_hash"] = "patient_hash"
-    val_fraction: float = Field(default=0.02, gt=0.0, lt=1.0)
-    seed: int = 42
-
-
-class SamplingConfig(BaseModel):
-    """Per-epoch training-pool composition.
-
-    Every epoch combines all positive exams with a fresh without-replacement
-    sample of ``n_neg`` exams from the negative ("Undiagnosed") pool. This is
-    the protocol from *An Empirical Comparison of ECG Foundation Models Across
-    Modalities* (§3.3).
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    n_neg: int = Field(gt=0)
-
-
 class SubgraphRepresentationConfig(BaseModel):
     """Load-time beat-graph topology and edge-feature policy.
 
     The defaults name the canonical loader behavior explicitly: use the
     stored visibility edges and derive ``delta_t``/``delta_y`` from
-    their endpoints. Keeping the two factors together prevents a caller from
-    changing one split or checkpoint consumer without the other.
+    their endpoints.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -198,14 +217,59 @@ class SubgraphRepresentationConfig(BaseModel):
     edge_attributes: Literal["derived", "zero"] = "derived"
 
 
-class TrainPreset(BaseModel):
-    """Top-level training-config preset."""
+class SamplingConfig(BaseModel):
+    """How each training epoch draws exams from the train split.
 
+    * ``mode="natural"`` (default): every train exam once per epoch, at the
+      natural class prevalence.
+    * ``mode="dynamic_pos_neg"``: every positive train exam plus a fresh sample
+      of ``n_neg`` negatives (exams with no positive class), drawn without
+      replacement each epoch. This is the protocol of *An Empirical Comparison
+      of ECG Foundation Models Across Modalities* (§3.3).
+
+    Both modes tune per-class thresholds on the same validation split.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["natural", "dynamic_pos_neg"] = "natural"
+    n_neg: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _n_neg_matches_mode(self) -> SamplingConfig:
+        if self.mode == "dynamic_pos_neg" and self.n_neg is None:
+            raise ValueError("mode='dynamic_pos_neg' requires n_neg (negatives per epoch)")
+        if self.mode == "natural" and self.n_neg is not None:
+            raise ValueError("mode='natural' does not accept n_neg")
+        return self
+
+
+class TrainPreset(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_name: str
     dataset_path: str
-    test_dataset_path: str | None = None
+    test_dataset_path: str | None = Field(
+        description=(
+            "Test HDF5 scored once with best_f1_val.pt after training. null skips the "
+            "test pass, for runs that must not see a test set (hyperparameter search)."
+        )
+    )
+    split: SplitName = Field(
+        description=(
+            "How the run divides the training HDF5. split_paper and split_patient_free "
+            "read their CSV from split_paths. split_normal draws 80/10/10 train/val/test "
+            "by exam with optim.seed; see training.splits."
+        )
+    )
+    split_paths: dict[FileSplitName, str] = Field(
+        default_factory=dict,
+        description=(
+            "CSV, plain or gzip, of each file split, with the columns exam_id and split "
+            "(train, val, or test for held-out exams). LYNX-ECG and the baselines read "
+            "the same file."
+        ),
+    )
     results_dir: str = "results"
     symmetrize_edges: bool = False
     subgraph_representation: SubgraphRepresentationConfig = Field(
@@ -215,22 +279,17 @@ class TrainPreset(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     optim: OptimConfig = Field(default_factory=OptimConfig)
     ddp: DDPConfig = Field(default_factory=DDPConfig)
-    threshold: ThresholdConfig = Field(default_factory=ThresholdConfig)
-    split: SplitConfig = Field(default_factory=SplitConfig)
-    sampling: SamplingConfig
+    sampling: SamplingConfig = Field(default_factory=SamplingConfig)
 
     @model_validator(mode="after")
-    def _validate_split(self) -> TrainPreset:
-        if self.split.strategy == "patient_hash" and self.test_dataset_path is None:
-            raise ValueError(
-                "split.strategy='patient_hash' requires test_dataset_path "
-                "(patient_hash only produces train/val splits; test must come from a separate HDF5)"
-            )
+    def _file_split_has_path(self) -> TrainPreset:
+        if self.split in get_args(FileSplitName) and self.split not in self.split_paths:
+            raise ValueError(f"split={self.split!r} needs a CSV in split_paths[{self.split!r}]")
         return self
 
 
 def load_train_preset(path: Path | str) -> TrainPreset:
-    """Load and validate a JSON training preset (``extra='forbid'``)."""
+    """Load and validate a JSON training preset."""
     p = Path(path)
     with p.open("r") as f:
         data = json.load(f)

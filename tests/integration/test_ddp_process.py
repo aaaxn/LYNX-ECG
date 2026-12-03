@@ -1,5 +1,3 @@
-"""DDP contracts that require real Gloo process groups."""
-
 from __future__ import annotations
 
 import multiprocessing
@@ -206,18 +204,12 @@ def test_real_gloo_gathers_barrier_and_lifecycle(tmp_path):
 
 
 class _FakeCompiled:
-    """Stand-in for ``torch.compile``'s ``OptimizedModule``: the compiled wrapper
-    exposes its wrapped (inner) module as ``_orig_mod``. This repo compiles
-    OUTSIDE DDP, so under compilation the DDP instance lives here."""
-
     def __init__(self, inner):
         self._orig_mod = inner
 
 
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
 def test_find_ddp_module_unwraps_ddp_and_compile(tmp_path):
-    """DDP discovery must see through the compile-outside-DDP wrapper ordering,
-    and no_sync_context must gate the reducer only on non-final micro-batches."""
     store = dist.FileStore(str(tmp_path / "store"), 1)
     dist.init_process_group(backend="gloo", store=store, rank=0, world_size=1)
     try:

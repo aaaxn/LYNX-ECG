@@ -1,9 +1,5 @@
 """Rhythm, rate, lead, and regional evidence for all six CODE-6 classes.
 
-The regional PR-QRS-T audit covers only the three morphology classes. This
-workflow asks the complementary questions for every class, with emphasis on
-the rhythm classes (SB, AF, ST):
-
 - ``descriptors``: measured heart rate and RR irregularity per exam, next to
   the intact six-class logits. No model intervention.
 - ``interventions``: beat-sequence counterfactuals. Each variant rebuilds the
@@ -27,17 +23,14 @@ the rhythm classes (SB, AF, ST):
 - ``diastolic``: interval-preserving rate change; only the time before P onset
   and after T offset is resized. It needs the all-exam delineation QC.
 
+The report copies the checkpoint's val-tuned per-class thresholds into
+``decision_thresholds``; ``rhythm_lead_summary.py`` makes every positive call
+with them. A checkpoint without thresholds stops the run.
+
 Time rescaling changes only the edge ``delta_t`` attribute. The node feature
 ``t_norm_beat`` is relative to the beat duration and does not change when a
 whole beat is stretched. Uniform stretching also stretches PR, QRS, and QT, so
 the rate sweep is a model-sensitivity test, not a physiological simulation.
-
-Usage:
-    uv run python scripts/explain/rhythm_lead_audit.py \
-        --run 55=results/code100_tp_s55/best_f1_val.pt \
-        --dataset graph_datasets/codetest/DATASET.h5 \
-        --delineation-qc reports/region_delineation_qc/codetest_region_delineation_qc.json \
-        --device cuda --output reports/rhythm_lead_audit/codetest_s55.json
 """
 
 from __future__ import annotations
@@ -56,20 +49,19 @@ from torch_geometric.data import Batch
 from cli.run_arguments import seed_path_type
 from dataset.graph_ops import build_visibility_graph
 from dataset.schema import decode_vlen_str
-from ecg_artifact_io import sha256_file
 from explain.coalition import (
     EIGHT_STATE_ORDER,
     evaluate_eight_state_coalitions_multiclass,
     exact_regional_shapley,
 )
 from explain.common_support import AvailabilityRule, prominence_intervals_for_exam
-from explain.delineation import DelineationMethod
 from explain.delineation_qc import FiducialSamples
 from explain.delineation_workflow import load_delineation_qc_report
 from explain.ecg_timing import exam_timing
 from explain.occlusion import delete_subgraphs
 from explain.region_intervention import graph_local_region_masks
 from models.hier_model import HierGNNModel
+from training.checkpoint import require_checkpoint_thresholds
 from training.dataset import HierData, _build_super_edges
 from training.inference import (
     batch_to_forward_kwargs,
@@ -387,7 +379,7 @@ def rebuild_piece(
         ts.append(t[i])
         amps.append(amp[i])
     ts_a, amps_a = np.asarray(ts), np.asarray(amps)
-    ei = build_visibility_graph(amps_a)
+    ei = build_visibility_graph(amps_a, graph_type="natural", x=None)
     attr = np.stack([ts_a[ei[1]] - ts_a[ei[0]], amps_a[ei[1]] - amps_a[ei[0]]], axis=1)
     x = np.stack([amps_a, ts_a / duration_s], axis=1)
     return BeatPiece(
@@ -533,7 +525,7 @@ def check_lead_factorization(
     return worst
 
 
-def regional_block(model, inputs, h5, exam_index, graph_exam, records, candidate, n_classes, fs):
+def regional_block(model, inputs, h5, exam_index, graph_exam, records, n_classes, fs):
     g0 = int(np.searchsorted(graph_exam, exam_index, side="left"))
     g1 = int(np.searchsorted(graph_exam, exam_index, side="right"))
     timing = exam_timing(h5, exam_index, graph_exam_index=graph_exam)
@@ -544,7 +536,6 @@ def regional_block(model, inputs, h5, exam_index, graph_exam, records, candidate
             graph_indices=tuple(range(g0, g1)),
             beat_r_peak_t=timing.beat_r_peak_t,
             sampling_rate=fs,
-            selected_prominence_candidate=candidate,
             availability_rule=rule,
         )
         masks = graph_local_region_masks(timing.node_t, timing.node_beat, intervals)
@@ -619,23 +610,21 @@ def main() -> None:
     model: HierGNNModel = bundle.model
     model.eval()
     classes = list(bundle.meta.class_names)
+    thresholds = require_checkpoint_thresholds(bundle.state, num_classes=len(classes))
     if list(bundle.dataset.edge_attr_names) != ["delta_t", "delta_y"]:
         raise SystemExit(f"unexpected edge attributes {bundle.dataset.edge_attr_names}")
 
     records_by_exam: dict[int, list] = {}
-    candidate = None
     fiducials_by_graph: dict[int, FiducialSamples] = {}
     region_exams: set[int] = set()
     if {"regions", "diastolic"} & set(args.blocks):
         report = load_delineation_qc_report(args.delineation_qc.resolve())
         if Path(report.dataset.path) != dataset_path:
             raise SystemExit("delineation QC was built on a different HDF5")
-        candidate = report.config.selected_prominence_candidate
         region_exams = set(report.dataset.analyzed_exam_indices)
         for record in report.records:
-            if record.method is DelineationMethod.PROMINENCE and record.candidate == candidate:
-                records_by_exam.setdefault(record.exam_idx, []).append(record)
-                fiducials_by_graph[record.graph_idx] = record.fiducials
+            records_by_exam.setdefault(record.exam_idx, []).append(record)
+            fiducials_by_graph[record.graph_idx] = record.fiducials
         del report
 
     with bundle, h5py.File(dataset_path, "r") as h5:
@@ -769,20 +758,17 @@ def main() -> None:
                     e,
                     graph_exam,
                     records_by_exam.get(e, []),
-                    candidate,
                     len(classes),
                     int(fs),
                 )
             exams.append(record)
 
     report = {
-        "producer": "rhythm_lead_audit",
         "seed": args.run.seed,
         "checkpoint_path": str(ckpt),
-        "checkpoint_sha256": bundle.checkpoint_sha256,
         "dataset_path": str(dataset_path),
-        "dataset_hdf5_sha256": sha256_file(dataset_path),
         "class_order": classes,
+        "decision_thresholds": thresholds.tolist(),
         "blocks": list(args.blocks),
         "rate_targets_bpm": list(RATE_TARGETS_BPM),
         "n_af_donor_ratios": int(af_ratios.size),

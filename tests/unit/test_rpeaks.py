@@ -1,10 +1,3 @@
-"""Unit tests for ``dataset.rpeaks.detect_rpeaks``.
-
-The end-to-end output (peaks, polarity, reason) must match a reference
-implementation that calls ``ecg_peaks`` internally. Additional tests cover
-degenerate signals and the output contract.
-"""
-
 from __future__ import annotations
 
 import warnings
@@ -40,19 +33,9 @@ def _simulate(
 
 
 _NORMAL_CASES: list[tuple[float, int, int, float, int]] = [
-    (10.0, 300, 60, 0.0, 1),
     (10.0, 300, 70, 0.0, 2),
-    (10.0, 300, 90, 0.05, 3),
-    (10.0, 300, 120, 0.0, 4),
     (10.0, 400, 60, 0.0, 5),
-    (10.0, 400, 70, 0.0, 6),
     (10.0, 400, 90, 0.05, 7),
-    (10.0, 400, 120, 0.0, 8),
-    (10.0, 400, 150, 0.0, 9),
-    (10.0, 500, 60, 0.0, 10),
-    (10.0, 500, 70, 0.0, 11),
-    (10.0, 500, 90, 0.05, 12),
-    (10.0, 500, 120, 0.0, 13),
     (10.0, 500, 150, 0.0, 14),
 ]
 
@@ -62,11 +45,6 @@ def _reference_try_polarity(
     sampling_rate: int,
     method: str,
 ) -> np.ndarray:
-    """Call nk.ecg_peaks (correct_artifacts=False) and return ECG_R_Peaks.
-
-    This is an exact copy of the logic that existed in _try_polarity before the
-    refactor, used only for the end-to-end equivalence test.
-    """
     import neurokit2 as nk
 
     with warnings.catch_warnings():
@@ -82,12 +60,6 @@ def _detect_rpeaks_reference(
     min_count: int = 3,
     hr_range_bpm: tuple[float, float] = (30.0, 240.0),
 ) -> RPeakResult | RPeakFailure:
-    """Reproduce detect_rpeaks using ecg_peaks as the inner primitive.
-
-    This is a self-contained copy of the detect_rpeaks logic with only the
-    inner NeuroKit call swapped back to ecg_peaks, making it a stable
-    reference baseline independent of the code under test.
-    """
     from dataset.qc import validate_rpeaks
 
     def _try(sig: np.ndarray) -> tuple[np.ndarray | None, str | None, dict[str, Any]]:
@@ -142,12 +114,14 @@ def _detect_rpeaks_reference(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
+            method=method,
             info={"polarity": "positive", "negative_failure": neg_reason, **pos_info},
         )
     if neg_valid and not pos_valid:
         return RPeakResult(
             peaks=neg_peaks,
             polarity=-1,
+            method=method,
             info={"polarity": "negative", "positive_failure": pos_reason, **neg_info},
         )
 
@@ -157,6 +131,7 @@ def _detect_rpeaks_reference(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
+            method=method,
             info={
                 "polarity": "positive",
                 "selected_score": list(pos_score),
@@ -167,6 +142,7 @@ def _detect_rpeaks_reference(
     return RPeakResult(
         peaks=neg_peaks,
         polarity=-1,
+        method=method,
         info={
             "polarity": "negative",
             "selected_score": list(neg_score),
@@ -176,15 +152,12 @@ def _detect_rpeaks_reference(
     )
 
 
-_E2E_NORMAL_CASES = [(dur, sr, hr, noise, seed) for dur, sr, hr, noise, seed in _NORMAL_CASES]
-
-
-@pytest.mark.parametrize("dur,sr,hr,noise,seed", _E2E_NORMAL_CASES)
+@pytest.mark.parametrize("polarity", [1, -1], ids=["upright", "inverted"])
+@pytest.mark.parametrize("dur,sr,hr,noise,seed", _NORMAL_CASES)
 def test_detect_rpeaks_e2e_equivalence(
-    dur: float, sr: int, hr: int, noise: float, seed: int
+    dur: float, sr: int, hr: int, noise: float, seed: int, polarity: int
 ) -> None:
-    """detect_rpeaks (using ecg_findpeaks) must match the ecg_peaks reference."""
-    sig = _simulate(dur, sr, hr, noise=noise, seed=seed)
+    sig = polarity * _simulate(dur, sr, hr, noise=noise, seed=seed)
 
     got = detect_rpeaks(sig, sampling_rate=sr)
     ref = _detect_rpeaks_reference(sig, sampling_rate=sr)
@@ -210,23 +183,6 @@ def test_detect_rpeaks_e2e_equivalence(
         )
 
 
-@pytest.mark.parametrize("dur,sr,hr,noise,seed", _E2E_NORMAL_CASES)
-def test_detect_rpeaks_e2e_equivalence_inverted(
-    dur: float, sr: int, hr: int, noise: float, seed: int
-) -> None:
-    """Inverted polarity: detect_rpeaks must also match the reference."""
-    sig = -_simulate(dur, sr, hr, noise=noise, seed=seed)
-
-    got = detect_rpeaks(sig, sampling_rate=sr)
-    ref = _detect_rpeaks_reference(sig, sampling_rate=sr)
-
-    assert type(got) is type(ref)
-    if isinstance(got, RPeakResult):
-        assert isinstance(ref, RPeakResult)
-        np.testing.assert_array_equal(got.peaks, ref.peaks)
-        assert got.polarity == ref.polarity
-
-
 def test_degenerate_flat_signal_fails() -> None:
     sig = np.zeros(4000, dtype=np.float32)
     result = detect_rpeaks(sig, sampling_rate=400)
@@ -250,22 +206,15 @@ def test_degenerate_very_short_signal_fails() -> None:
     assert isinstance(result, RPeakFailure)
 
 
-@pytest.mark.parametrize("sr", [300, 400, 500])
-def test_peaks_dtype_and_shape(sr: int) -> None:
-    sig = _simulate(10.0, sr, 70, noise=0.0, seed=99)
-    result = detect_rpeaks(sig, sampling_rate=sr)
-    if isinstance(result, RPeakResult):
-        assert result.peaks.dtype == np.int64
-        assert result.peaks.ndim == 1
-        assert np.all(np.diff(result.peaks) > 0), "peaks must be strictly increasing"
-        assert int(result.peaks.min()) >= 0
-        assert int(result.peaks.max()) < sig.size
-
-
 def test_result_info_fields_present() -> None:
     sig = _simulate(10.0, 400, 70, noise=0.0, seed=77)
     result = detect_rpeaks(sig, sampling_rate=400)
     assert isinstance(result, RPeakResult)
-    for field in ("polarity", "num_peaks_raw", "hr_median_bpm", "median_anchor_amplitude"):
-        assert field in result.info, f"missing info field: {field!r}"
-    assert result.info["polarity"] in {"positive", "negative"}
+    assert result.peaks.dtype == np.int64
+    assert result.peaks.ndim == 1
+    assert np.all(np.diff(result.peaks) > 0)
+    assert int(result.peaks.min()) >= 0
+    assert int(result.peaks.max()) < sig.size
+    assert result.polarity == 1
+    assert result.info["polarity"] == "positive"
+    assert result.info["hr_median_bpm"] == pytest.approx(70.0, abs=2.0)

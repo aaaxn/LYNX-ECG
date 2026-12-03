@@ -1,10 +1,3 @@
-"""Tests for the CODE-100 WFDB loader.
-
-Pure-function checks for the shard addressing, plus synthetic-WFDB checks
-that exercise the loader end-to-end (record selection, off-rate rejection,
-missing-record skipping) without needing the real ~180 GB dataset on disk.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -26,7 +19,6 @@ _N_SAMPLES = 100
 
 
 def _stored8(di, dii):
-    """An 8-lead [8, T] block with the given DI/DII rows and distinct V1..V6 rows."""
     di = np.asarray(di, dtype=np.float32)
     dii = np.asarray(dii, dtype=np.float32)
     v = np.stack([np.full_like(di, 10.0 + k) for k in range(6)])
@@ -109,14 +101,7 @@ def test_shard_dir_name(exam_id: int, expected: str) -> None:
     assert shard_dir_name(exam_id) == expected
 
 
-@pytest.mark.unit
-def test_record_path_composition(tmp_path) -> None:
-    loader = Code100Loader(root_dir=tmp_path, sampling_rate=300)
-    assert loader._record_path(120_000) == tmp_path / "S0120000" / "TNMG120000_N1"
-
-
 def _write_record(root, exam_id: int, fs: int, lead_names=_LEADS) -> None:
-    """Write a synthetic 8-lead WFDB record into the exam's shard directory."""
     shard = root / shard_dir_name(exam_id)
     shard.mkdir(parents=True, exist_ok=True)
     t = np.linspace(0.0, 1.0, _N_SAMPLES, dtype=np.float64)
@@ -133,11 +118,6 @@ def _write_record(root, exam_id: int, fs: int, lead_names=_LEADS) -> None:
 
 @pytest.fixture
 def code100_root(tmp_path):
-    """A tiny CODE-100 tree: one 300 Hz record, one 600 Hz record, one missing.
-
-    annotations.csv lists three exams; only exam 1 (300 Hz) and exam 2 (600 Hz)
-    have records on disk, exam 3 is annotated but absent.
-    """
     _write_record(tmp_path, exam_id=1, fs=300)
     _write_record(tmp_path, exam_id=2, fs=600)
     header = "id_exam,id_patient," + ",".join(CODE_6CLASS_LABEL_NAMES)
@@ -164,18 +144,11 @@ def test_keeps_only_configured_rate_300(code100_root) -> None:
     assert sample.label_taxonomy == CODE100_LABEL_TAXONOMY
     assert sample.labels[0] == 1
     assert sample.labels.sum() == 1
-
-
-@pytest.mark.integration
-def test_loader_yields_twelve_lead_in_standard_order(code100_root) -> None:
-    loader = Code100Loader(root_dir=code100_root, sampling_rate=300)
-    sig = next(iter(loader)).signal
-    assert sig.shape == (12, _N_SAMPLES)
-    di, dii = sig[0], sig[1]
-    np.testing.assert_allclose(sig[2], dii - di, atol=1e-5)
-    np.testing.assert_allclose(sig[3], -(di + dii) / 2.0, atol=1e-5)
-    np.testing.assert_allclose(sig[4], di - dii / 2.0, atol=1e-5)
-    np.testing.assert_allclose(sig[5], dii - di / 2.0, atol=1e-5)
+    di, dii = sample.signal[0], sample.signal[1]
+    np.testing.assert_allclose(sample.signal[2], dii - di, atol=1e-5)
+    np.testing.assert_allclose(sample.signal[3], -(di + dii) / 2.0, atol=1e-5)
+    np.testing.assert_allclose(sample.signal[4], di - dii / 2.0, atol=1e-5)
+    np.testing.assert_allclose(sample.signal[5], dii - di / 2.0, atol=1e-5)
 
 
 @pytest.mark.integration
@@ -189,6 +162,12 @@ def test_rate_threshold_is_config_driven(code100_root) -> None:
 
 
 @pytest.mark.integration
+def test_mixed_rate_loader_yields_every_record_at_its_native_rate(code100_root) -> None:
+    loader = Code100Loader(root_dir=code100_root, sampling_rate=None)
+    samples = list(loader)
+    assert [(s.exam_id, s.sampling_rate) for s in samples] == [("1", 300), ("2", 600)]
+
+
 def test_len_is_annotated_row_count(code100_root) -> None:
     loader = Code100Loader(root_dir=code100_root, sampling_rate=300)
     assert len(loader) == 3
@@ -222,26 +201,10 @@ def test_limit_exams_truncates_annotations(code100_root) -> None:
 
 @pytest.mark.integration
 def test_accepts_heterogeneous_boolean_integer_annotation_columns(code100_root) -> None:
-    import pandas as pd
+    header = "id_exam,id_patient," + ",".join(CODE_6CLASS_LABEL_NAMES)
+    (code100_root / "annotations.csv").write_text(f"{header}\n1,1001,True,0,1,False,0,1\n")
 
-    annotations = pd.DataFrame(
-        {
-            "id_exam": [1],
-            "id_patient": [1001],
-            CODE_6CLASS_LABEL_NAMES[0]: [True],
-            CODE_6CLASS_LABEL_NAMES[1]: [0],
-            CODE_6CLASS_LABEL_NAMES[2]: [1],
-            CODE_6CLASS_LABEL_NAMES[3]: [False],
-            CODE_6CLASS_LABEL_NAMES[4]: [0],
-            CODE_6CLASS_LABEL_NAMES[5]: [1],
-        }
-    )
-    assert annotations[list(CODE_6CLASS_LABEL_NAMES)].to_numpy().dtype == object
-
-    loader = Code100Loader(root_dir=code100_root, sampling_rate=300)
-    loader._df = annotations
-
-    sample = next(iter(loader))
+    sample = next(iter(Code100Loader(root_dir=code100_root, sampling_rate=300)))
 
     np.testing.assert_array_equal(sample.labels, np.array([1, 0, 1, 0, 0, 1], dtype=np.uint8))
 

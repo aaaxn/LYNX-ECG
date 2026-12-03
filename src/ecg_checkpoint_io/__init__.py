@@ -5,11 +5,6 @@ not bound ZIP expansion, container fan-out, tensor metadata, or storage size.
 This module validates the PyTorch ZIP directory without extracting members,
 then loads from the same open regular-file handle and validates the resulting
 object graph and tensor resources.
-
-This module is also the single owner of the checkpoint payload tree shape
-(tensors and primitive ``dict``/``list``/``tuple`` containers with scalar
-leaves): :func:`validate_tensor_payload` enforces it fail-closed, and
-:func:`map_tensor_leaves` is the canonical walker over it.
 """
 
 from __future__ import annotations
@@ -17,11 +12,12 @@ from __future__ import annotations
 import os
 import stat
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from ecg_artifact_io import sha256_stream
@@ -76,6 +72,20 @@ _ALLOWED_FIXED_MEMBERS = frozenset(
 )
 _ALLOWED_ZIP_FLAGS = 0x08 | 0x800
 _ALLOWED_KEY_TYPES = (str, int, bool, float)
+_LEGACY_NUMPY_PICKLE_GLOBALS = frozenset(
+    {
+        "numpy._core.multiarray._reconstruct",
+        "numpy.dtype",
+        "numpy.ndarray",
+    }
+)
+_LEGACY_NUMPY_SAFE_GLOBALS = (
+    np._core.multiarray._reconstruct,
+    np.ndarray,
+    np.dtype,
+    type(np.dtype(np.float32)),
+    type(np.dtype(np.float64)),
+)
 
 
 def _snapshot(fd: int) -> tuple[int, int, int, int, int]:
@@ -160,6 +170,18 @@ def map_tensor_leaves(value: Any, fn: Callable[[torch.Tensor], Any]) -> Any:
     if isinstance(value, tuple):
         return tuple(map_tensor_leaves(item, fn) for item in value)
     return value
+
+
+def iter_tensor_leaves(value: Any) -> Iterator[torch.Tensor]:
+    """Yield every tensor leaf of a primitive-container structure, depth-first."""
+    if torch.is_tensor(value):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from iter_tensor_leaves(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from iter_tensor_leaves(item)
 
 
 def validate_tensor_payload(
@@ -261,6 +283,95 @@ def load_bounded_weights_stream(
     return value
 
 
+def _canonicalize_legacy_numpy_thresholds(
+    value: Any,
+    *,
+    limits: CheckpointLimits,
+) -> Any:
+    if not isinstance(value, dict):
+        raise CheckpointFormatError("legacy checkpoint payload must be a dictionary")
+    thresholds = value.get("thresholds")
+    if not isinstance(thresholds, np.ndarray):
+        raise CheckpointFormatError("legacy NumPy compatibility requires a NumPy thresholds array")
+    if (
+        thresholds.dtype not in (np.dtype(np.float32), np.dtype(np.float64))
+        or thresholds.ndim != 1
+        or not thresholds.flags.c_contiguous
+        or thresholds.size > limits.max_tensor_numel
+        or thresholds.nbytes > limits.max_storage_bytes
+    ):
+        raise CheckpointFormatError(
+            "legacy NumPy thresholds must be a bounded contiguous rank-1 float32/float64 array"
+        )
+    canonical = dict(value)
+    canonical["thresholds"] = torch.from_numpy(thresholds.copy())
+    return canonical
+
+
+def load_bounded_legacy_numpy_threshold_stream(
+    handle: Any,
+    *,
+    limits: CheckpointLimits = DEFAULT_LIMITS,
+) -> Any:
+    """Explicitly load one historical checkpoint with NumPy thresholds.
+
+    This remains a ``weights_only=True`` path. It accepts only the three NumPy
+    pickle globals used to reconstruct a numeric ndarray, immediately converts
+    the root ``thresholds`` field to a dense CPU tensor, and then applies the
+    same primitive-container and tensor-resource validation as the canonical
+    loader.
+    """
+
+    before = _snapshot(handle.fileno())
+    if before[2] > limits.max_file_bytes:
+        raise CheckpointFormatError("checkpoint file exceeds the size limit")
+    handle.seek(0)
+    _validate_zip_directory(handle, limits)
+    try:
+        unsafe_globals = frozenset(torch.serialization.get_unsafe_globals_in_checkpoint(handle))
+    except Exception as exc:
+        raise CheckpointFormatError("failed to inspect legacy checkpoint pickle globals") from exc
+    unexpected_globals = unsafe_globals - _LEGACY_NUMPY_PICKLE_GLOBALS
+    if unexpected_globals:
+        raise CheckpointFormatError(
+            f"legacy checkpoint contains unsupported pickle globals: {sorted(unexpected_globals)}"
+        )
+
+    handle.seek(0)
+    try:
+        with torch.serialization.safe_globals(_LEGACY_NUMPY_SAFE_GLOBALS):
+            value = torch.load(handle, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise CheckpointFormatError(
+            "failed to deserialize the explicitly allowlisted legacy NumPy checkpoint"
+        ) from exc
+    if _snapshot(handle.fileno()) != before:
+        raise CheckpointFormatError("checkpoint file changed while it was being loaded")
+    canonical = _canonicalize_legacy_numpy_thresholds(value, limits=limits)
+    validate_tensor_payload(canonical, limits=limits)
+    return canonical
+
+
+def load_bounded_legacy_numpy_threshold_checkpoint_with_sha256(
+    path: str | os.PathLike[str],
+    *,
+    limits: CheckpointLimits = DEFAULT_LIMITS,
+) -> tuple[Any, str]:
+    """Hash and explicitly load one stable historical NumPy-threshold checkpoint."""
+
+    checkpoint_path = Path(path)
+    with checkpoint_path.open("rb") as handle:
+        info = _snapshot(handle.fileno())
+        if info[2] > limits.max_file_bytes:
+            raise CheckpointFormatError("checkpoint file exceeds the size limit")
+        digest = sha256_stream(handle)
+        if _snapshot(handle.fileno()) != info:
+            raise CheckpointFormatError("checkpoint file changed while it was being hashed")
+        handle.seek(0)
+        value = load_bounded_legacy_numpy_threshold_stream(handle, limits=limits)
+    return value, digest
+
+
 def load_bounded_weights_checkpoint_with_sha256(
     path: str | os.PathLike[str],
     *,
@@ -279,3 +390,16 @@ def load_bounded_weights_checkpoint_with_sha256(
         handle.seek(0)
         value = load_bounded_weights_stream(handle, limits=limits)
     return value, digest
+
+
+def load_bounded_weights_checkpoint(
+    path: str | os.PathLike[str],
+    *,
+    map_location: Any = "cpu",
+    limits: CheckpointLimits = DEFAULT_LIMITS,
+) -> Any:
+    """Safely load one resource-bounded PyTorch ZIP on CPU."""
+
+    del map_location
+    value, _digest = load_bounded_weights_checkpoint_with_sha256(path, limits=limits)
+    return value

@@ -1,15 +1,3 @@
-"""Replicate a forward-kwargs dict as independent batch copies.
-
-Integrated Gradients scores many variants of the SAME exam (its interpolation
-points). The attribution docstring (:mod:`explain.attribution`) states the
-property that makes batching those variants safe: because the model pools per
-exam, gradients (and, a fortiori, values) of one exam's logit are structurally
-independent of another exam's nodes. Tiling the SAME graph structure ``n``
-times as disjoint batch copies and only varying ``x`` per copy therefore scores
-``n`` variants in one forward pass, with copy ``i``'s output identical to what
-a standalone forward on copy ``i`` alone would produce.
-"""
-
 from __future__ import annotations
 
 from typing import Any
@@ -27,9 +15,7 @@ def replicate_inputs(inputs: dict[str, Any], n: int) -> dict[str, Any]:
     the copies are structurally disjoint; feature tensors are tiled. The
     caller then overwrites ``x`` rows per copy (rows ``i*N:(i+1)*N`` belong to
     copy ``i``, where ``N`` is the node count of the original input).
-    Gradients/probabilities of copy ``i``'s exams are unaffected by other
-    copies (per-exam pooling => cross-copy gradients are structurally zero;
-    see :mod:`explain.attribution`'s module docstring).
+    Gradients/probabilities of copy ``i``'s exams are unaffected by other copies.
 
     Offsets: node ids (``edge_index``, ``subgraph_node_batch``) are shifted by
     ``i * N`` (node count); subgraph ids (``super_edge_index``) by ``i * G``
@@ -38,8 +24,7 @@ def replicate_inputs(inputs: dict[str, Any], n: int) -> dict[str, Any]:
     ``subgraph_lead``, ``subgraph_beat``) are tiled unchanged since they carry
     no cross-copy identity. ``batch_size`` becomes ``n * batch_size``.
 
-    ``inputs`` must contain exactly the forward-kwargs keys
-    :func:`explain._inputs.validate_input_keys` accepts (``x``,
+    ``inputs`` must contain exactly the forward-kwargs keys (``x``,
     ``edge_index``, ``edge_attr``, ``subgraph_node_batch``,
     ``super_edge_index``, ``super_edge_step``, ``subgraph_lead``,
     ``subgraph_exam``, ``batch_size``, and optionally ``subgraph_beat``).

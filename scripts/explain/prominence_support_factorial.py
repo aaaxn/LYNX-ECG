@@ -3,16 +3,6 @@
 The selected Prominence candidate alone defines lead-beat availability. Fixed
 legacy, fixed standardized, and Prominence are evaluated on that same mask;
 DWT is not used.
-
-Usage:
-    uv run python scripts/explain/prominence_support_factorial.py \
-        --run 55555=results/code100_tp_s55555/best_f1_val.pt \
-        --run 55=results/code100_tp_s55/best_f1_val.pt \
-        --run 1111=results/code100_tp_s1111/best_f1_val.pt \
-        --dataset graph_datasets/codetest/DATASET.h5 \
-        --delineation-qc reports/region_delineation_qc/codetest_region_delineation_qc.json \
-        --device cuda \
-        --output reports/prominence_support_factorial/codetest.json
 """
 
 from __future__ import annotations
@@ -29,10 +19,9 @@ from cli.run_arguments import SeedPathArgument, seed_path_type
 from ecg_artifact_io import (
     preflight_artifact_package,
     publish_artifact_package,
-    sha256_file,
     staged_artifact,
 )
-from explain.delineation_workflow import load_delineation_qc_report
+from explain.delineation_workflow import DelineationQCReport, load_delineation_qc_report
 from explain.prominence_factorial_workflow import (
     ProminenceFactorialSeedRun,
     ProminenceSupportFactorialReport,
@@ -66,7 +55,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--bootstrap-seed", type=int, default=0)
     parser.add_argument("--bootstrap-resamples", type=int, default=100_000)
-    parser.add_argument("--allow-symmetrized-checkpoint", action="store_true")
+    parser.add_argument("--allow-legacy-numpy-thresholds", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     return parser
@@ -76,23 +65,18 @@ def _evaluate_run(
     argument: SeedPathArgument,
     *,
     dataset_path: Path,
-    delineation_qc_path: Path,
-    delineation_qc_report_sha256: str,
-    dataset_hdf5_sha256: str,
+    delineation: DelineationQCReport,
     device_name: str,
-    allow_symmetrized: bool,
+    allow_legacy_numpy_thresholds: bool,
 ) -> ProminenceFactorialSeedRun:
     checkpoint_path = argument.path.resolve()
-    delineation = load_delineation_qc_report(delineation_qc_path)
-    if sha256_file(delineation_qc_path) != delineation_qc_report_sha256:
-        raise ValueError(f"delineation QC changed while loading seed {argument.seed}")
     device = resolve_device(device_name)
     try:
         bundle = load_checkpoint_and_dataset(
             checkpoint_path,
             dataset_path,
             device,
-            allow_symmetrized=allow_symmetrized,
+            allow_legacy_numpy_thresholds=allow_legacy_numpy_thresholds,
         )
     except ValueError as exc:
         raise SystemExit(
@@ -104,13 +88,8 @@ def _evaluate_run(
             bundle.dataset,
             h5,
             delineation,
-            delineation_qc_path=delineation_qc_path,
-            delineation_qc_report_sha256=delineation_qc_report_sha256,
             checkpoint_path=checkpoint_path,
-            checkpoint_sha256=bundle.checkpoint_sha256,
-            checkpoint_state=bundle.state,
             dataset_meta=bundle.meta,
-            dataset_hdf5_sha256=dataset_hdf5_sha256,
             seed=argument.seed,
             device=device,
         )
@@ -217,7 +196,6 @@ def main() -> None:
     if output.suffix != ".json":
         raise SystemExit("--output must have a .json suffix")
     dataset_path = args.dataset.resolve()
-    delineation_qc_path = args.delineation_qc.resolve()
     summary_name = f"{output.stem}_summaries.csv"
     method_contrast_name = f"{output.stem}_method_contrasts.csv"
     segment_contrast_name = f"{output.stem}_segment_contrasts.csv"
@@ -229,20 +207,16 @@ def main() -> None:
     )
     preflight_artifact_package(output.parent, package_names, overwrite=args.overwrite)
 
-    delineation_qc_report_sha256 = sha256_file(delineation_qc_path)
-    delineation = load_delineation_qc_report(delineation_qc_path)
+    delineation = load_delineation_qc_report(args.delineation_qc)
     if delineation.dataset.path != str(dataset_path):
-        raise SystemExit("--dataset differs from the dataset bound by --delineation-qc")
-    dataset_hdf5_sha256 = sha256_file(dataset_path)
+        raise SystemExit("--dataset differs from the dataset of --delineation-qc")
     runs = [
         _evaluate_run(
             argument,
             dataset_path=dataset_path,
-            delineation_qc_path=delineation_qc_path,
-            delineation_qc_report_sha256=delineation_qc_report_sha256,
-            dataset_hdf5_sha256=dataset_hdf5_sha256,
+            delineation=delineation,
             device_name=args.device,
-            allow_symmetrized=args.allow_symmetrized_checkpoint,
+            allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
         )
         for argument in args.run
     ]

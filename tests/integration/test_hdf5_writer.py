@@ -1,7 +1,7 @@
-"""Integration tests for the current HDF5 writer contract."""
-
 from __future__ import annotations
 
+import json
+import zlib
 from dataclasses import replace
 
 import h5py
@@ -12,17 +12,18 @@ from config.models import DatasetConfig
 from dataset.hdf5_writer import DatasetWriter
 from dataset.labels import LabelContractError
 from dataset.records import ExamMetadata, GraphRecord, pack_graphs
-from tests.fixtures.synthetic_graph_hdf5 import write_exam
 
 pytestmark = pytest.mark.integration
 
 
 def _config(
     graph_leads=(0, 1),
-    method="uniform",
+    method="pip_anchored",
     target_nodes=30,
     edge_attr_names=("delta_t", "delta_y"),
     node_features=("amplitude", "t_norm_beat"),
+    temporal_edges=(),
+    include_edge_type=False,
 ) -> DatasetConfig:
     payload = {
         "dataset_source": "ptbxl",
@@ -33,7 +34,12 @@ def _config(
         "node_reduction": {"method": method, method: {"target_nodes": target_nodes}}
         if method != "none"
         else {"method": "none"},
-        "graph": {"edge_attr_names": list(edge_attr_names)},
+        "graph": {
+            "type": "natural",
+            "edge_attr_names": list(edge_attr_names),
+            "temporal_edges": list(temporal_edges),
+            "include_edge_type": include_edge_type,
+        },
     }
     return DatasetConfig.model_validate(payload)
 
@@ -51,7 +57,7 @@ def _make_graph(
     boundary_type: int = 0,
     rpeak_polarity: int = 1,
 ) -> GraphRecord:
-    rng = np.random.default_rng(seed=hash(exam_id + str(lead) + str(beat_index)) & 0xFFFF)
+    rng = np.random.default_rng(seed=zlib.crc32(f"{exam_id}:{lead}:{beat_index}".encode()))
     sample_indices = np.linspace(start, end, n_nodes).round().astype(np.int64)
     sample_indices[0] = start
     sample_indices[-1] = end
@@ -98,8 +104,9 @@ def _fake_metadata(exam_id: str, num_label_classes: int = 5) -> ExamMetadata:
         patient_id=f"patient_{exam_id}",
         strat_fold=1,
         labels=labels,
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF")[:num_label_classes],
-        label_taxonomy="synthetic_test_labels",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP")[:num_label_classes],
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        source_sampling_rate=500,
     )
 
 
@@ -111,7 +118,7 @@ def test_writer_rejects_invalid_global_label_definition_before_file_creation(tmp
             path,
             config=_config(),
             label_taxonomy="",
-            label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+            label_names=("NORM", "MI", "STTC", "CD", "HYP"),
             created_by_version="test",
         )
 
@@ -124,8 +131,8 @@ def test_writer_multiple_exams_multiple_leads(tmp_path):
     writer = DatasetWriter(
         out,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
     for exam_id in ("100", "200", "300"):
@@ -147,19 +154,19 @@ def test_writer_multiple_exams_multiple_leads(tmp_path):
                         boundary_type=1 if beat == 0 else (2 if beat == 2 else 0),
                     )
                 )
-        write_exam(writer, _fake_metadata(exam_id), graphs)
+        writer.add_exam(_fake_metadata(exam_id), graphs)
     writer.finalize()
 
     with h5py.File(out, "r") as f:
         assert int(f["exam_id"].shape[0]) == 3
-        assert int(f["graph_exam_index"].shape[0]) == 3 * 2 * 3
+        np.testing.assert_array_equal(f["graph_exam_index"][:], np.repeat([0, 1, 2], 6))
+        np.testing.assert_array_equal(f["graph_lead"][:], np.tile([0, 0, 0, 1, 1, 1], 3))
+        np.testing.assert_array_equal(np.diff(f["graph_node_ptr"][:]), np.full(18, 30))
         assert int(f["graph_node_ptr"][-1]) == int(f["node_x"].shape[0])
-        assert np.all(np.diff(np.asarray(f["graph_node_ptr"])) >= 0)
-        assert np.all(np.diff(np.asarray(f["graph_edge_ptr"])) >= 0)
+        assert int(f["graph_edge_ptr"][-1]) == int(f["edge_index"].shape[1])
 
 
-def test_writer_one_batch_matches_one_batch_per_exam(tmp_path):
-    """The build writes one batch per chunk; the chunk size must not change the file."""
+def test_writer_add_exam_batch_matches_repeated_add_exam(tmp_path):
     cfg = _config(graph_leads=(0, 1))
     separate = tmp_path / "separate.h5"
     batched = tmp_path / "batched.h5"
@@ -182,22 +189,22 @@ def test_writer_one_batch_matches_one_batch_per_exam(tmp_path):
     w = DatasetWriter(
         separate,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
     for metadata, graphs in exam_graphs:
-        w.add_packed_exam_batch([(metadata, pack_graphs(graphs))])
+        w.add_exam(metadata, graphs)
     w.finalize()
 
     w = DatasetWriter(
         batched,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
-    w.add_packed_exam_batch([(metadata, pack_graphs(graphs)) for metadata, graphs in exam_graphs])
+    w.add_exam_batch(exam_graphs)
     w.finalize()
 
     with h5py.File(separate, "r") as f_sep, h5py.File(batched, "r") as f_batch:
@@ -214,12 +221,11 @@ def test_writer_attrs_contain_required_fields(tmp_path):
     writer = DatasetWriter(
         out,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
-    write_exam(
-        writer,
+    writer.add_exam(
         _fake_metadata("1"),
         [_make_graph(exam_id="1", lead=0, beat_index=0, start=0, end=499, rpeak=250, n_nodes=20)],
     )
@@ -234,6 +240,8 @@ def test_writer_attrs_contain_required_fields(tmp_path):
             "source_sampling_rate",
             "segmentation_mode",
             "node_reduction_method",
+            "graph_type",
+            "graph_x_axis",
             "graph_leads",
             "node_feature_names",
             "edge_attr_names",
@@ -241,6 +249,7 @@ def test_writer_attrs_contain_required_fields(tmp_path):
             "exam_label_taxonomy",
             "exam_label_names",
             "config_json",
+            "rpeak_detection_method",
             "rpeak_polarity_mode",
         ):
             assert required in f.attrs, f"missing attr: {required}"
@@ -256,20 +265,19 @@ def test_writer_overwrite_protection(tmp_path):
         DatasetWriter(
             out,
             config=cfg,
-            label_taxonomy="synthetic_test_labels",
-            label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+            label_taxonomy="ptbxl_superclass_v1.0.3",
+            label_names=("NORM", "MI", "STTC", "CD", "HYP"),
             created_by_version="0.0.1",
         )
     w = DatasetWriter(
         out,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
         overwrite=True,
     )
-    write_exam(
-        w,
+    w.add_exam(
         _fake_metadata("1"),
         [_make_graph(exam_id="1", lead=0, beat_index=0, start=0, end=499, rpeak=250, n_nodes=20)],
     )
@@ -282,14 +290,12 @@ def test_writer_zero_graphs_raises_atomically(tmp_path):
     w = DatasetWriter(
         path,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
-    g = _make_graph(exam_id="1", lead=0, beat_index=0, start=0, end=499, rpeak=250, n_nodes=20)
-    empty = replace(pack_graphs([g]), n_graphs=0)
     with pytest.raises(ValueError, match="zero graphs"):
-        w.add_packed_exam_batch([(_fake_metadata("1"), empty)])
+        w.add_exam(_fake_metadata("1"), [])
     w.finalize()
 
     with h5py.File(path, "r") as f:
@@ -302,14 +308,14 @@ def test_writer_duplicate_exam_id_raises(tmp_path):
     w = DatasetWriter(
         tmp_path / "dup.h5",
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
     g = _make_graph(exam_id="1", lead=0, beat_index=0, start=0, end=499, rpeak=250, n_nodes=20)
-    write_exam(w, _fake_metadata("1"), [g])
+    w.add_exam(_fake_metadata("1"), [g])
     with pytest.raises(ValueError, match="Duplicate exam_id"):
-        write_exam(w, _fake_metadata("1"), [g])
+        w.add_exam(_fake_metadata("1"), [g])
     w.finalize()
 
 
@@ -319,7 +325,7 @@ def test_writer_duplicate_exam_id_raises(tmp_path):
         (
             lambda: replace(
                 _fake_metadata("bad-names"),
-                label_names=("RBBB", "1dAVb", "LBBB", "SB", "AF"),
+                label_names=("MI", "NORM", "STTC", "CD", "HYP"),
             ),
             "expected order",
         ),
@@ -345,8 +351,8 @@ def test_writer_rejects_invalid_exam_label_metadata(tmp_path, metadata, message)
     w = DatasetWriter(
         path,
         config=_config(),
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="test",
     )
     graph = _make_graph(
@@ -360,23 +366,22 @@ def test_writer_rejects_invalid_exam_label_metadata(tmp_path, metadata, message)
     )
 
     with pytest.raises(LabelContractError, match=message):
-        write_exam(w, metadata(), [graph])
+        w.add_exam(metadata(), [graph])
     w.finalize()
 
 
 def test_writer_preflights_whole_batch_before_any_append(tmp_path):
     path = tmp_path / "atomic-label-batch.h5"
-    label_names = ("1dAVb", "RBBB", "LBBB", "SB", "AF")
+    label_names = ("NORM", "MI", "STTC", "CD", "HYP")
     w = DatasetWriter(
         path,
         config=_config(),
-        label_taxonomy="synthetic_test_labels",
+        label_taxonomy="ptbxl_superclass_v1.0.3",
         label_names=label_names,
         created_by_version="test",
     )
     first = _fake_metadata("first")
-    write_exam(
-        w,
+    w.add_exam(
         first,
         [
             _make_graph(
@@ -384,7 +389,6 @@ def test_writer_preflights_whole_batch_before_any_append(tmp_path):
             )
         ],
     )
-    before = {name: w._h5[name].shape for name in w._h5}
     before_counts = (w.n_exams, w.n_graphs, w.n_nodes, w.n_edges)
     invalid = replace(
         _fake_metadata("invalid"),
@@ -407,24 +411,28 @@ def test_writer_preflights_whole_batch_before_any_append(tmp_path):
         )
 
     assert (w.n_exams, w.n_graphs, w.n_nodes, w.n_edges) == before_counts
-    assert {name: w._h5[name].shape for name in w._h5} == before
     w.finalize()
+
+    with h5py.File(path, "r") as f:
+        assert f["exam_id"].asstr()[:].tolist() == ["first"]
+        assert f["graph_exam_index"][:].tolist() == [0]
+        assert f["node_x"].shape[0] == 20
+        assert f["edge_index"].shape[1] == 20
+        assert f["exam_labels"].shape[0] == 1
 
 
 def test_writer_never_stores_edge_attr(tmp_path):
-    """edge_attr is derived at load time, never stored, but the names attr
-    still declares what loaders must derive."""
     cfg = _config(edge_attr_names=("delta_t", "delta_y"))
     out = tmp_path / "noattr.h5"
     w = DatasetWriter(
         out,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
     g = _make_graph(exam_id="1", lead=0, beat_index=0, start=0, end=499, rpeak=250, n_nodes=20)
-    write_exam(w, _fake_metadata("1"), [g])
+    w.add_exam(_fake_metadata("1"), [g])
     w.finalize()
     with h5py.File(out, "r") as f:
         assert "edge_attr" not in f
@@ -432,13 +440,12 @@ def test_writer_never_stores_edge_attr(tmp_path):
 
 
 def test_writer_rejects_graph_exceeding_int16_nodes(tmp_path):
-    """int16 edge_index requires every graph to have at most 32768 nodes."""
     cfg = _config()
     w = DatasetWriter(
         tmp_path / "too_big.h5",
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
     n_nodes = np.iinfo(np.int16).max + 2
@@ -453,12 +460,11 @@ def test_writer_rejects_graph_exceeding_int16_nodes(tmp_path):
     )
     assert g.node_x.shape[0] > np.iinfo(np.int16).max + 1
     with pytest.raises(ValueError, match="int16"):
-        write_exam(w, _fake_metadata("1"), [g])
+        w.add_exam(_fake_metadata("1"), [g])
     w.finalize()
 
 
 def test_writer_round_trip_data_integrity(tmp_path):
-    """Round-trip preserves exact node and graph data."""
     cfg = _config()
     out = tmp_path / "integrity.h5"
     g = _make_graph(
@@ -473,11 +479,11 @@ def test_writer_round_trip_data_integrity(tmp_path):
     w = DatasetWriter(
         out,
         config=cfg,
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="0.0.1",
     )
-    write_exam(w, _fake_metadata("42"), [g])
+    w.add_exam(_fake_metadata("42"), [g])
     w.finalize()
 
     with h5py.File(out, "r") as f:
@@ -494,14 +500,12 @@ def test_writer_round_trip_data_integrity(tmp_path):
 
 
 def test_exit_propagates_finalize_error_and_closes_handle(tmp_path):
-    """Regression: a failing finalize() on a clean exit must propagate the
-    error AND release the HDF5 handle, not swallow it and leak the file."""
     out = tmp_path / "boom.h5"
     writer = DatasetWriter(
         out,
         config=_config(),
-        label_taxonomy="synthetic_test_labels",
-        label_names=("1dAVb", "RBBB", "LBBB", "SB", "AF"),
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
         created_by_version="test",
     )
     handle = writer._h5
@@ -510,9 +514,73 @@ def test_exit_propagates_finalize_error_and_closes_handle(tmp_path):
     def _boom(*args, **kwargs):
         raise RuntimeError("disk full")
 
-    writer.finalize = _boom  # type: ignore[method-assign]
+    writer.finalize = _boom
 
     with pytest.raises(RuntimeError, match="disk full"), writer:
         pass
 
     assert not handle
+
+
+def _write_three_exams(out_path, *, compression: str) -> None:
+    config = _config()
+    config = config.model_copy(
+        update={"build": config.build.model_copy(update={"compression": compression})}
+    )
+    with DatasetWriter(
+        out_path,
+        config=config,
+        label_taxonomy="ptbxl_superclass_v1.0.3",
+        label_names=("NORM", "MI", "STTC", "CD", "HYP"),
+        created_by_version="test",
+    ) as w:
+        for exam_id in ("1", "2", "3"):
+            graphs = [
+                _make_graph(
+                    exam_id=exam_id,
+                    lead=lead,
+                    beat_index=b,
+                    start=500 * b,
+                    end=500 * b + 499,
+                    rpeak=500 * b + 250,
+                    n_nodes=25,
+                )
+                for lead in (0, 1)
+                for b in range(3)
+            ]
+            w.add_exam(_fake_metadata(exam_id), graphs)
+
+
+def test_writer_lzf_compression_identical_values_smaller_bulk(tmp_path):
+    raw_path = tmp_path / "raw.h5"
+    lzf_path = tmp_path / "lzf.h5"
+    _write_three_exams(raw_path, compression="none")
+    _write_three_exams(lzf_path, compression="lzf")
+
+    with h5py.File(raw_path, "r") as raw, h5py.File(lzf_path, "r") as lzf:
+        assert set(raw.keys()) == set(lzf.keys())
+        for name in raw:
+            np.testing.assert_array_equal(
+                np.asarray(raw[name]), np.asarray(lzf[name]), err_msg=name
+            )
+        raw_attrs = {k: v for k, v in raw.attrs.items()}
+        lzf_attrs = {k: v for k, v in lzf.attrs.items()}
+        assert set(raw_attrs) == set(lzf_attrs)
+        for k in raw_attrs:
+            if k == "created_at":
+                continue
+            if k == "config_json":
+                raw_cfg = json.loads(str(raw_attrs[k]))
+                lzf_cfg = json.loads(str(lzf_attrs[k]))
+                assert raw_cfg["build"].pop("compression") == "none"
+                assert lzf_cfg["build"].pop("compression") == "lzf"
+                assert raw_cfg == lzf_cfg
+                continue
+            np.testing.assert_array_equal(raw_attrs[k], lzf_attrs[k], err_msg=k)
+
+        for bulk in ("node_x", "node_t", "node_original_sample", "edge_index"):
+            assert lzf[bulk].compression == "lzf", bulk
+            assert lzf[bulk].shuffle is True, bulk
+            assert raw[bulk].compression is None, bulk
+        for hot in ("exam_id", "exam_labels", "graph_exam_index", "graph_lead"):
+            assert lzf[hot].compression is None, hot

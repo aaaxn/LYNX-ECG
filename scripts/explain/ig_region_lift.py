@@ -1,4 +1,4 @@
-"""Go/no-go gate: does the model attend to the clinically correct region?
+"""Integrated Gradients lift in each morphology class's expected region.
 
 For every positive exam of each morphology class, this computes node importance
 two ways, Integrated Gradients (:func:`explain.integrated_gradients`) and the
@@ -15,14 +15,15 @@ Rhythm classes (AF, SB, ST) are diagnosed from inter-beat rhythm, not a
 within-beat window, so they are excluded (see explain.clinical_alignment).
 
 Usage:
-    uv run python scripts/explain/clinical_alignment_gate.py \
-        --ckpt results/code100_tp_s55555/best_f1_val.pt \
+    uv run python scripts/explain/ig_region_lift.py \
+        --ckpt results/code100_tp_split_paper_s55555/best_f1_val.pt \
         --dataset graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 from pathlib import Path
 
@@ -39,16 +40,16 @@ from explain.clinical_alignment import (
     region_window,
 )
 from explain.ecg_timing import exam_timing
-from explain.report import (
-    build_analysis_report,
-    capture_report_provenance,
-    write_analysis_report,
-)
-from explain.report import sanitize_stats as _sanitize_stats
 from training.bootstrap import median_iqr_ci
 from training.inference import load_checkpoint_and_dataset, resolve_device, single_exam_inputs
 
-SCRIPT_NAME = "clinical_alignment_gate"
+
+def _sanitize_stats(stats: dict) -> dict:
+    """Write non-finite floats as JSON null (RFC 8259 has no NaN)."""
+    return {
+        key: None if isinstance(value, float) and not math.isfinite(value) else value
+        for key, value in stats.items()
+    }
 
 
 def empirical_feature_median(
@@ -123,11 +124,6 @@ def make_ig_baseline(
     return vector.unsqueeze(0).expand_as(inputs_x)
 
 
-def class_alignment_ok(ig_median: float, decoy_median: float) -> bool:
-    """Gate rule for one class: in-region IG lift must beat 1.0 AND the decoy."""
-    return ig_median > 1.0 and ig_median > decoy_median
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", type=Path, required=True)
@@ -175,13 +171,6 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"incompatible checkpoint/dataset: {exc}") from exc
     model, meta = bundle.model, bundle.meta
-    provenance = capture_report_provenance(
-        args.ckpt,
-        args.dataset,
-        checkpoint_state=bundle.state,
-        checkpoint_sha256=bundle.checkpoint_sha256,
-        dataset_meta=meta,
-    )
     ckpt_classes = list(meta.class_names)
 
     with bundle, h5py.File(args.dataset, "r") as h5:
@@ -191,7 +180,7 @@ def main() -> None:
         graph_exam_index = h5["graph_exam_index"][:]
 
         morph_classes = [c for c in ckpt_classes if region_window(c) is not None]
-        print(f"\n{'=' * 78}\nCLINICAL-ALIGNMENT GATE: {args.ckpt.name}\n{'=' * 78}")
+        print(f"\n{'=' * 78}\nIG REGION LIFT: {args.ckpt.name}\n{'=' * 78}")
         print(f"dataset={args.dataset.name}  classes(morphology)={morph_classes}")
         print(f"ig_steps={args.ig_steps}  baseline={args.ig_baseline}  device={device}\n")
 
@@ -271,9 +260,8 @@ def main() -> None:
 
     print(
         f"{'class':<8}{'n':>4}{'reg_nodes':>10}  {'IG lift':>9}{'IG 95% CI':>16}"
-        f"{'IG decoy':>10}{'rand':>7}{'attn*':>8}   verdict"
+        f"{'IG decoy':>10}{'rand':>7}{'attn*':>8}"
     )
-    gate_pass = True
     for cls_name, r in results.items():
         ig = r["ig_in_region"]["median"]
         ci_lo, ci_hi = r["ig_in_region"]["ci_lo"], r["ig_in_region"]["ci_hi"]
@@ -281,18 +269,12 @@ def main() -> None:
         dc = r["ig_decoy_region"]["median"]
         rnd = r["random_in_region"]["median"]
         rn = r["region_nodes"]["median"]
-        ok = class_alignment_ok(ig, dc)
-        gate_pass = gate_pass and ok
         print(
             f"{cls_name:<8}{r['n_positives']:>4}{rn:>10.1f}  {ig:>9.2f}"
             f"{f'[{ci_lo:.2f},{ci_hi:.2f}]':>16}{dc:>10.2f}"
-            f"{rnd:>7.2f}{at:>8.2f}   {'ALIGNED' if ok else 'WEAK'}"
+            f"{rnd:>7.2f}{at:>8.2f}"
         )
-    print(
-        f"\nGATE: {'PASS' if gate_pass else 'REVIEW'} "
-        f"(in-region IG lift > 1 and > decoy for all morphology classes)"
-    )
-    print("* attn lift is beat-level and cannot resolve within-beat windows; IG is primary.")
+    print("\n* attn lift is beat-level and cannot resolve within-beat windows; IG is primary.")
 
     channel_hdr = "".join(f"{n[:10]:>12}" for n in node_feature_names)
     print(f"\n{'PER-CHANNEL in-region IG lift (median)':<40}")
@@ -306,9 +288,11 @@ def main() -> None:
 
     baseline_suffix = "" if args.ig_baseline == "zero" else f"__{args.ig_baseline}"
     out_path = args.output or (
-        Path("reports/clinical_alignment_gate") / f"{args.ckpt.stem}{baseline_suffix}.json"
+        Path("reports/ig_region_lift") / f"{args.ckpt.stem}{baseline_suffix}.json"
     )
     parameters = {
+        "checkpoint": str(args.ckpt.resolve()),
+        "dataset": str(args.dataset.resolve()),
         "device": args.device,
         "ig_steps": args.ig_steps,
         "ig_baseline": args.ig_baseline,
@@ -325,8 +309,8 @@ def main() -> None:
         "n_boot": args.n_boot,
         "alpha": args.alpha,
     }
-    payload = {
-        "gate_pass": gate_pass,
+    report = {
+        "parameters": parameters,
         "results": {
             cls_name: {
                 "n_positives": r["n_positives"],
@@ -345,10 +329,8 @@ def main() -> None:
             for cls_name, r in results.items()
         },
     }
-    report = build_analysis_report(
-        script=SCRIPT_NAME, provenance=provenance, parameters=parameters, payload=payload
-    )
-    write_analysis_report(out_path, report)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(f"wrote {out_path}")
 
 

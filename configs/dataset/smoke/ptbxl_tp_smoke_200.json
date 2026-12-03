@@ -17,6 +17,7 @@
     10,
     11
   ],
+  "ptbxl_label_mapping": "code6_strict",
   "limit_exams": 200,
   "signal_filter": {
     "method": "bandpass_butterworth_zero_phase",
@@ -31,6 +32,7 @@
     "method": "turning_points",
     "turning_points": {
       "cutoff_hz": 40,
+      "amplitude_source": "original",
       "max_gap_ms": 80
     }
   },

@@ -1,12 +1,3 @@
-"""Shared exact-factorial result models and deterministic aggregation.
-
-The two factorial workflows differ in provenance and support construction, but
-not in how complete games are represented or how aligned checkpoint effects
-are summarized.  This module owns that common computation.  Callers adapt
-workflow records to the small immutable aggregation input and retain
-responsibility for workflow-specific provenance validation.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -228,7 +219,6 @@ def build_factorial_method_result(
 
 
 def validate_factorial_method_result_integrity(result: FactorialMethodResult) -> None:
-    """Verify stored factorial effects against raw states without model-parse side effects."""
     _validate_method_structure(result)
     if result.probability is None or result.logit is None:
         return
@@ -240,8 +230,6 @@ def validate_factorial_method_result_integrity(result: FactorialMethodResult) ->
 
 @dataclass(frozen=True)
 class SupportViewSpec:
-    """One ordered support view and its inclusive minimum support rate."""
-
     name: FactorialSupportView
     minimum_rate: float | None = None
 
@@ -269,8 +257,6 @@ class FactorialExamInput:
 
 @dataclass(frozen=True)
 class FactorialClassInput:
-    """Ordered exams for one class in one checkpoint run."""
-
     class_name: str
     exams: tuple[FactorialExamInput, ...]
 
@@ -284,8 +270,6 @@ class FactorialRunInput:
 
 @dataclass(frozen=True)
 class FactorialAggregation:
-    """All deterministic summaries requested by one aggregation call."""
-
     summaries: list[EffectDistributionSummary]
     method_contrasts: list[PairedMethodContrastSummary]
     term_contrasts: list[PairedTermContrastSummary]
@@ -379,8 +363,7 @@ def aggregate_factorial_effects(
 ) -> FactorialAggregation:
     """Aggregate aligned runs with stable ordering, identities, and float64 arithmetic.
 
-    The workflow adapters validate provenance before crossing this seam.  This
-    module validates the normalized alignment and every stored per-game effect,
+    This function validates the run alignment and every stored per-game effect,
     averages checkpoints within exam, then performs the deterministic
     exam-level bootstrap exactly once per requested statistic.
     """

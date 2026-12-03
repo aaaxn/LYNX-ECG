@@ -6,10 +6,9 @@ file, ``$ECG_DATASETS_ROOT/code15/codetest_raw.hdf5``, with the tracings, the
 cardiologist gold-standard labels, and their names. CODE-Test has no exam ids,
 so the row index is the exam id.
 
-Usage:
-    uv run python scripts/dataset/pack_codetest.py \\
-        --release-dir /path/to/codetest/data \\
-        --output "$ECG_DATASETS_ROOT/code15/codetest_raw.hdf5"
+The release stores the leads as DI, DII, DIII, AVL, AVF, AVR, V1..V6 (its
+README). The pack writes them in the order DI, DII, DIII, AVR, AVL, AVF,
+V1..V6 that the loaders read, and checks the limb-lead identities on the result.
 """
 
 from __future__ import annotations
@@ -21,6 +20,9 @@ import h5py
 import numpy as np
 import pandas as pd
 
+from dataset.limb_leads import require_limb_lead_identities
+
+RELEASE_LEAD_NAMES = ["DI", "DII", "DIII", "AVL", "AVF", "AVR", "V1", "V2", "V3", "V4", "V5", "V6"]
 LEAD_NAMES = ["DI", "DII", "DIII", "AVR", "AVL", "AVF", "V1", "V2", "V3", "V4", "V5", "V6"]
 LABEL_NAMES = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
 SAMPLING_RATE_HZ = 400
@@ -29,6 +31,8 @@ SAMPLING_RATE_HZ = 400
 def pack(release_dir: Path, output: Path) -> None:
     with h5py.File(release_dir / "ecg_tracings.hdf5", "r") as source:
         tracings = source["tracings"][()].astype(np.float32)
+    tracings = tracings[:, :, [RELEASE_LEAD_NAMES.index(name) for name in LEAD_NAMES]]
+    require_limb_lead_identities(tracings.transpose(0, 2, 1), context=str(release_dir))
     gold = pd.read_csv(release_dir / "annotations" / "gold_standard.csv")
     attributes = pd.read_csv(release_dir / "attributes.csv")
     if not len(tracings) == len(gold) == len(attributes):

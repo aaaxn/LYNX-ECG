@@ -35,7 +35,7 @@ for ckpt in "${ckpts[@]}"; do
     if ! uv run evaluate \
         --ckpt "$ckpt" \
         --dataset "$STRICT" \
-        --threshold 0.5 \
+        --threshold-mode per_class_val \
         --output "$out"; then
         echo "[eval] FAILED (see error above): ${ckpt} × code6strict" >&2
         fail=1

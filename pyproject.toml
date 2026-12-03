@@ -93,7 +93,7 @@ markers = [
     "unit: fast tests with no process-backed test bodies (default)",
     "integration: process-backed and pipeline tests with synthetic ECG (default)",
     "smoke: small real-data builds (skipped without ECG_DATASETS_ROOT)",
-    "slow: large/full-dataset tests (opt-in)",
+    "gpu: needs CUDA; run with GPU_INDEX=0 uv run pytest -m gpu",
 ]
 testpaths = ["tests"]
 
@@ -119,6 +119,7 @@ output-format = "concise"
 replace-imports-with-any = [
     "torch.**",
     "torch_geometric.**",
+    "triton.**",
     "numpy.**",
     "pandas.**",
     "matplotlib.**",

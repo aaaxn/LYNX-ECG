@@ -1,10 +1,6 @@
 """``train`` CLI: build dataset, model, run train + evaluate.
 
-Single-process:
-    uv run train --config configs/train/code100_tp.json --seed 1111
-
-DDP (auto-relaunches under ``torchrun`` for the user):
-    uv run train --config configs/train/code100_tp.json --launcher ddp --gpus 2
+Each run writes to ``<results_dir>/<run_name>_<split>_s<seed>/``.
 
 When ``--launcher ddp`` is set and the process is NOT already under
 ``torchrun`` (no ``RANK`` / ``WORLD_SIZE`` in env), the CLI re-exec's itself
@@ -20,16 +16,20 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, get_args
 
 import numpy as np
 import torch
 
 from config.train_models import TrainPreset, load_train_preset
+from config.vocabulary import SplitName
 from training import ddp
 from training.evaluate import evaluate_test, require_final_metrics
 from training.hdf5_meta import assert_model_meta_compatible, read_hdf5_meta
-from training.loaders import build_loaders, select_device
+from training.inference import resolve_device
+from training.loaders import build_loaders
 from training.run_summary import (
+    RepresentationProvenance,
     build_run_summary,
     format_run_summary,
     write_preset_snapshot,
@@ -78,10 +78,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--ddp-devices",
         type=str,
         default=None,
-        help="Comma-separated CUDA visible devices for DDP (informational; "
-        "actual device assignment uses torchrun's LOCAL_RANK).",
+        help="Comma-separated CUDA device ids, one per rank. The torchrun relaunch "
+        "exports them as CUDA_VISIBLE_DEVICES. Ignored when the process already runs "
+        "under torchrun.",
     )
     parser.add_argument("--seed", type=int, default=None, help="Override preset.optim.seed.")
+    parser.add_argument(
+        "--split",
+        choices=get_args(SplitName),
+        default=None,
+        help="Override preset.split. A file split reads its CSV from preset.split_paths.",
+    )
     parser.add_argument(
         "--device",
         choices=("auto", "cuda", "cpu"),
@@ -111,20 +118,14 @@ def _apply_overrides(preset: TrainPreset, args: argparse.Namespace) -> TrainPres
         payload["ddp"]["gpus"] = int(args.gpus)
     if args.seed is not None:
         payload["optim"]["seed"] = int(args.seed)
+    if args.split is not None:
+        payload["split"] = args.split
     return TrainPreset.model_validate(payload)
 
 
 def _relaunch_under_torchrun(
     args: argparse.Namespace, preset: TrainPreset, argv: Sequence[str] | None
 ) -> None:
-    """Replace this process with ``torchrun --nproc_per_node=<gpus> -m cli.train <argv>``.
-
-    Forwards every CLI argument the user originally passed (so the second pass
-    of ``main`` sees the same flags). Sets ``CUDA_VISIBLE_DEVICES`` from
-    ``--ddp-devices`` when provided. Does not return, since ``execvpe`` replaces the
-    process image; if the exec itself fails (e.g. ``torchrun`` not on PATH),
-    raises ``FileNotFoundError``.
-    """
     forwarded = list(argv) if argv is not None else sys.argv[1:]
     cmd = [
         "torchrun",
@@ -161,17 +162,6 @@ def _relaunch_under_torchrun(
 
 
 def _assert_world_size_matches(preset: TrainPreset) -> None:
-    """Fail fast when torchrun's ``WORLD_SIZE`` disagrees with ``preset.ddp.gpus``.
-
-    Called on every rank once the process is running under torchrun, before any
-    dataset/model setup and before the process group is created. ``WORLD_SIZE``
-    is read straight from the environment (the value torchrun sets and
-    :func:`training.ddp.init_distributed` keys on), so the check needs no live
-    process group. A mismatch means the run would shard loaders and record
-    ``run_summary`` across a different rank count than the preset assumes.
-    Single-node is the only supported topology, so ``WORLD_SIZE`` must equal
-    ``preset.ddp.gpus`` exactly.
-    """
     actual = int(os.environ["WORLD_SIZE"])
     expected = int(preset.ddp.gpus)
     if actual != expected:
@@ -195,14 +185,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     already_under_torchrun = "RANK" in os.environ and "WORLD_SIZE" in os.environ
     if preset.ddp.launcher == "ddp" and not already_under_torchrun:
         _relaunch_under_torchrun(args, preset, argv)
-        return 2  # pragma: no cover
+        return 2
 
     if preset.ddp.launcher == "ddp" and already_under_torchrun:
         _assert_world_size_matches(preset)
 
     distributed = ddp.init_distributed() if preset.ddp.launcher == "ddp" else False
 
-    device = select_device(args.device)
+    device = resolve_device(args.device)
 
     meta = read_hdf5_meta(Path(preset.dataset_path))
     assert_model_meta_compatible(preset.model, meta)
@@ -213,7 +203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     splits = resolve_splits(preset, meta)
     train_idx, val_idx, test_idx = splits.train_idx, splits.val_idx, splits.test_idx
     test_meta = splits.test_meta
-    test_dataset_path = Path(preset.test_dataset_path) if preset.test_dataset_path else None
+    test_dataset_path = None if preset.test_dataset_path is None else Path(preset.test_dataset_path)
 
     train_loader, val_loader, test_loader = build_loaders(
         dataset_path=Path(preset.dataset_path),
@@ -221,8 +211,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_idx=train_idx,
         val_idx=val_idx,
         test_idx=test_idx,
-        exam_labels=meta.exam_labels,
-        sampling=preset.sampling,
         batch_size=preset.optim.batch_size,
         num_workers=preset.optim.num_workers,
         distributed=distributed,
@@ -233,6 +221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         eval_batch_size=preset.optim.eval_batch_size,
         symmetrize_edges=preset.symmetrize_edges,
         subgraph_representation=preset.subgraph_representation,
+        sampling=preset.sampling,
     )
 
     torch.manual_seed(preset.optim.seed)
@@ -242,7 +231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_compile=preset.optim.compile,
     )
 
-    run_dir = Path(preset.results_dir) / f"{preset.run_name}_s{preset.optim.seed}"
+    run_dir = Path(preset.results_dir) / f"{preset.run_name}_{preset.split}_s{preset.optim.seed}"
     if ddp.is_main_process():
         run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -252,7 +241,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             np.int64
         )
         edges_per_exam = train_ds.effective_edges_per_exam()
-        summary_test_idx = np.empty(0, dtype=np.int64) if test_meta is not None else test_idx
         summary = build_run_summary(
             preset=preset,
             dataset_path=preset.dataset_path,
@@ -265,10 +253,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             graphs_per_exam=graphs_per_exam,
             train_idx=train_idx,
             val_idx=val_idx,
-            test_idx=summary_test_idx,
+            test_idx=np.empty(0, dtype=np.int64),
             device=str(device),
             world_size=ddp.world_size(),
-            node_reduction=meta.node_reduction,
+            representation_provenance=RepresentationProvenance(
+                graph_type=meta.graph_type,
+                graph_x_axis=meta.graph_x_axis,
+                node_reduction=dict(meta.node_reduction),
+            ),
             edges_per_exam=edges_per_exam,
             model_parameter_count=sum(parameter.numel() for parameter in base_model.parameters()),
             trainable_parameter_count=sum(
@@ -277,7 +269,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if parameter.requires_grad
             ),
         )
-        if test_meta is not None:
+        test_part_labels = meta.exam_labels[splits.test_part_idx]
+        split_summary: dict[str, Any] = {"name": splits.name}
+        if splits.name != "split_normal":
+            split_summary["path"] = preset.split_paths[splits.name]
+        split_summary["ids_absent_from_dataset"] = splits.ids_absent
+        split_summary["test_part"] = {
+            "exams": int(splits.test_part_idx.size),
+            "positives": {
+                cls_name: int(test_part_labels[:, cls_idx].sum())
+                for cls_idx, cls_name in enumerate(class_names)
+            },
+        }
+        summary["split"] = split_summary
+        if test_loader is not None and test_meta is not None:
             test_ds = test_loader.dataset
             test_graphs = (test_ds.exam_to_graph_end - test_ds.exam_to_graph_start).astype(np.int64)
             summary["splits"]["test"] = {
@@ -307,13 +312,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_loader=train_loader,
         val_loader=val_loader,
         optim=preset.optim,
-        threshold=preset.threshold,
         class_names=class_names,
         dataset_fingerprint=meta.fingerprint,
         device=device,
         ckpt_dir=run_dir,
         symmetrize_edges=preset.symmetrize_edges,
         subgraph_representation=preset.subgraph_representation,
+        split_record=splits.record,
     )
 
     if ddp.is_main_process():
@@ -332,13 +337,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         ddp.shutdown_distributed()
         return 1
 
+    if test_loader is None:
+        if ddp.is_main_process():
+            print(
+                f"[train] best val f1/macro={result.best_f1_val:.4f}, "
+                f"best val pr_auc/macro={result.best_pr_auc_val:.4f}; no test set"
+            )
+        ddp.shutdown_distributed()
+        return 0
+
     test_metrics = evaluate_test(
         model=model,
         test_loader=test_loader,
         ckpt_path=ckpt_path,
         class_names=class_names,
         device=device,
-        threshold=preset.threshold.value,
         out_json=run_dir / "test_metrics.json",
     )
     test_metrics = require_final_metrics(test_metrics, label="test metrics")

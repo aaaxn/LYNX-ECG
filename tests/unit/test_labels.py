@@ -1,5 +1,3 @@
-"""Tests for the shared label contract."""
-
 from __future__ import annotations
 
 import numpy as np

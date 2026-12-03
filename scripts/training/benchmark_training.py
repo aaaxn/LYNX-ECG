@@ -19,11 +19,6 @@ Results go to ``--out`` as JSON (env + git metadata included) and a summary
 table is printed. Sections run in a fixed order with fixed sampler epochs so
 two invocations of the same script version are directly comparable.
 
-Usage:
-    uv run python scripts/training/benchmark_training.py \
-        --config configs/train/code100_tp.json \
-        --batch-sizes 128 --out reports/bench_baseline.json
-
 Page-cache caveat: the ``loader`` section depends on how much of the HDF5 is
 already resident in the OS page cache. The script records ``Cached:`` from
 ``/proc/meminfo`` before and after so before/after comparisons can be judged
@@ -43,7 +38,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from torch_geometric.loader import DataLoader as PyGDataLoader
+from torch.utils.data import DataLoader
 
 from config.train_models import TrainPreset, load_train_preset
 from training.hdf5_meta import read_hdf5_meta
@@ -152,13 +147,10 @@ def _train_step(
     grad_clip_norm: float | None,
     device: torch.device,
 ) -> None:
-    """One training step. Delegates to :func:`training.train.run_training_step`,
-    the single source of truth for the real training loop's per-batch body, so
-    benchmark step timings always measure exactly what a real run does."""
     run_training_step(model, optimizer, batch, device, loss_fn, grad_clip_norm)
 
 
-def _fetch_batch_pool(loader: PyGDataLoader, pool_size: int) -> list[Any]:
+def _fetch_batch_pool(loader: DataLoader, pool_size: int) -> list[Any]:
     pool = list(itertools.islice(iter(loader), pool_size))
     if len(pool) < pool_size:
         raise RuntimeError(
@@ -187,8 +179,6 @@ def _peak_mem_gb(device: torch.device) -> dict[str, float]:
 
 
 class _LoaderFactory:
-    """Rebuild train/val loaders over shared datasets for a given batch size."""
-
     def __init__(
         self,
         preset: TrainPreset,
@@ -201,48 +191,39 @@ class _LoaderFactory:
         self.num_workers = num_workers
         splits = resolve_splits(preset, meta)
         self.train_idx = splits.train_idx
-        self.exam_labels = meta.exam_labels
         self.train_ds, self.val_ds, self.test_ds = build_datasets(
             dataset_path=Path(preset.dataset_path),
             num_leads=meta.num_leads,
             train_idx=splits.train_idx,
             val_idx=splits.val_idx,
             test_idx=splits.test_idx,
-            test_dataset_path=(
-                Path(preset.test_dataset_path) if preset.test_dataset_path else None
-            ),
+            test_dataset_path=Path(preset.test_dataset_path),
             symmetrize_edges=preset.symmetrize_edges,
+            subgraph_representation=preset.subgraph_representation,
         )
 
-    def train_loader(self, batch_size: int, *, epoch: int) -> PyGDataLoader:
-        train_loader, _, _ = build_loaders_from_datasets(
+    def _loaders(self, batch_size: int) -> tuple[DataLoader, DataLoader, DataLoader]:
+        return build_loaders_from_datasets(
             train_ds=self.train_ds,
             val_ds=self.val_ds,
             test_ds=self.test_ds,
-            train_idx=self.train_idx,
-            exam_labels=self.exam_labels,
-            sampling=self.preset.sampling,
             batch_size=batch_size,
             num_workers=self.num_workers,
             distributed=False,
             seed=self.preset.optim.seed,
             device=self.device,
             shuffle_block_exams=self.preset.optim.shuffle_block_exams,
+            sampling=self.preset.sampling,
         )
+
+    def train_loader(self, batch_size: int, *, epoch: int) -> DataLoader:
+        train_loader = self._loaders(batch_size)[0]
         if hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
             train_loader.sampler.set_epoch(epoch)
         return train_loader
 
-    def val_loader(self, batch_size: int) -> PyGDataLoader:
-        kwargs: dict[str, Any] = {
-            "batch_size": batch_size,
-            "num_workers": self.num_workers,
-            "pin_memory": self.device.type == "cuda",
-            "shuffle": False,
-        }
-        if self.num_workers > 0:
-            kwargs.update({"persistent_workers": True, "prefetch_factor": 4})
-        return PyGDataLoader(self.val_ds, **kwargs)
+    def val_loader(self, batch_size: int) -> DataLoader:
+        return self._loaders(batch_size)[1]
 
 
 def bench_loader(factory: _LoaderFactory, batch_size: int, n_batches: int) -> dict[str, Any]:
@@ -411,7 +392,6 @@ def bench_parity(
     device: torch.device,
     n_batches: int = 4,
 ) -> dict[str, Any]:
-    """Compare eager vs compiled logits on identical weights and inputs."""
     eager = _build_model(preset, meta.num_classes, meta.num_leads, device)
     compiled_base = _build_model(preset, meta.num_classes, meta.num_leads, device)
     compiled_base.load_state_dict(eager.state_dict())
@@ -486,8 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     def cuda_oom_guard(fn, *fn_args) -> dict[str, Any]:
         """Run one measurement; on CUDA OOM record the error instead of dying.
 
-        Larger batch sizes are *expected* to eventually OOM during sweeps; the
-        earlier measurements must survive. Anything other than OOM re-raises.
+        Anything other than OOM re-raises.
         """
         try:
             return fn(*fn_args)

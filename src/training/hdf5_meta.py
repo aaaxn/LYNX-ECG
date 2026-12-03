@@ -1,9 +1,3 @@
-"""Typed HDF5 dataset metadata reader.
-
-Single-open read of the current dataset contract: exam counts, class names,
-label arrays, split folds, and sampling parameters.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -26,9 +20,8 @@ class DatasetFingerprint:
 
     Captures everything that must match for a model trained on one dataset to
     be validly evaluated on another: label/lead space, sampling rate, feature
-    columns, amplitude normalization, and the canonical active node-reducer
-    signature. Excludes per-exam arrays so it is
-    cheap to persist in a checkpoint via ``dataclasses.asdict``.
+    columns, amplitude normalization, stored graph type/x-axis, and the
+    canonical active node-reducer signature.
     """
 
     num_classes: int
@@ -38,6 +31,8 @@ class DatasetFingerprint:
     node_feature_names: list[str]
     edge_attr_names: list[str]
     amplitude_normalization: str | None
+    graph_type: str
+    graph_x_axis: str
     node_reduction: dict[str, Any]
 
 
@@ -51,9 +46,12 @@ class HDF5Meta:
     sampling_rate: int
     total_exams: int
     total_graphs: int
+    exam_ids: np.ndarray
     patient_ids: np.ndarray | None
     node_feature_names: list[str]
     edge_attr_names: list[str]
+    graph_type: str
+    graph_x_axis: str
     node_reduction: dict[str, Any]
     amplitude_normalization: str | None = None
 
@@ -68,6 +66,8 @@ class HDF5Meta:
             node_feature_names=list(self.node_feature_names),
             edge_attr_names=list(self.edge_attr_names),
             amplitude_normalization=self.amplitude_normalization,
+            graph_type=self.graph_type,
+            graph_x_axis=self.graph_x_axis,
             node_reduction=dict(self.node_reduction),
         )
 
@@ -83,8 +83,7 @@ def assert_fingerprints_compatible(
 
     ``reference`` is the trusted baseline (the training dataset);
     ``candidate`` is the dataset being checked against it. The labels appear
-    in the error prose so the same comparator serves both the train-vs-test
-    split check and the checkpoint-vs-evaluation-dataset check.
+    in the error prose.
     """
     if candidate.num_classes != reference.num_classes:
         raise ValueError(
@@ -125,6 +124,16 @@ def assert_fingerprints_compatible(
             "node-amplitude features live on different scales, so threshold "
             "calibration would not transfer."
         )
+    if candidate.graph_type != reference.graph_type:
+        raise ValueError(
+            f"{candidate_label} graph_type {candidate.graph_type!r} does not match "
+            f"{reference_label} {reference.graph_type!r}; stored adjacency semantics differ."
+        )
+    if candidate.graph_x_axis != reference.graph_x_axis:
+        raise ValueError(
+            f"{candidate_label} graph_x_axis {candidate.graph_x_axis!r} does not match "
+            f"{reference_label} {reference.graph_x_axis!r}; visibility geometry differs."
+        )
     if candidate.node_reduction != reference.node_reduction:
         raise ValueError(
             f"{candidate_label} node_reduction {candidate.node_reduction!r} does not match "
@@ -133,24 +142,7 @@ def assert_fingerprints_compatible(
 
 
 def assert_test_meta_compatible(train_meta: HDF5Meta, test_meta: HDF5Meta) -> None:
-    """Raise ``ValueError`` if a separate test dataset is incompatible with train.
-
-    Training may load an optional second HDF5 for the test split. It must be structurally compatible with the training
-    dataset, or evaluation silently scores against wrong data:
-
-    * ``num_classes`` / ``num_leads`` mismatches are unusable;
-    * a differing ``class_names`` order evaluates predictions against the wrong
-      ground-truth columns;
-    * a differing ``sampling_rate`` changes the time scale of the graphs built
-      from the signal (the ``delta_t`` edge attribute scales with
-      1/sampling_rate), so the model would see an out-of-distribution test set;
-    * a differing ``amplitude_normalization`` changes the node-amplitude feature
-      scale. Raw and normalized builds live on different scales, so threshold
-      calibration from a normalized training set would not transfer to a raw test
-      set.
-
-    The invariant lives here so the two call sites cannot drift apart.
-    """
+    """Raise ``ValueError`` if a separate test dataset is incompatible with train."""
     assert_fingerprints_compatible(
         train_meta.fingerprint,
         test_meta.fingerprint,
@@ -163,10 +155,6 @@ def assert_model_meta_compatible(model_config: ModelConfig, meta: HDF5Meta) -> N
     """Raise ``ValueError`` when the model's input claims don't match the dataset.
 
     ``ModelConfig.in_channels`` / ``edge_dim`` declare what the HDF5 provides.
-    Unchecked, a mismatch only surfaces as an opaque shape error inside the
-    first GINEConv forward, after loaders and model are already up.
-    Both CLI entry points call this right after reading the metadata so the
-    failure is immediate and names both sides.
     """
     if model_config.in_channels != len(meta.node_feature_names):
         raise ValueError(
@@ -182,11 +170,11 @@ def assert_model_meta_compatible(model_config: ModelConfig, meta: HDF5Meta) -> N
         )
 
 
-def _read_node_reduction(
+def _read_representation_provenance(
     h5: h5py.File,
     h5_path: Path,
     config: DatasetConfig,
-) -> dict[str, Any]:
+) -> tuple[str, str, dict[str, Any]]:
     reducer = config.node_reduction
     if reducer.method == "none":
         node_reduction: dict[str, Any] = {"method": "none"}
@@ -209,11 +197,10 @@ def _read_node_reduction(
             f"{h5_path}: target_nodes={int(root_target_nodes)!r} disagrees with "
             f"config_json active reducer target_nodes={active_target_nodes!r}"
         )
-    return node_reduction
+    return config.graph.type, config.graph.x_axis, node_reduction
 
 
 def read_hdf5_meta(h5_path: Path) -> HDF5Meta:
-    """Read and validate dataset metadata in one h5py open."""
     with h5py.File(h5_path, "r") as f:
         config = require_dataset_contract(f, h5_path)
         graph_leads = list(f.attrs["graph_leads"])
@@ -230,7 +217,9 @@ def read_hdf5_meta(h5_path: Path) -> HDF5Meta:
             )
         norm_attr = f.attrs.get("amplitude_normalization")
         amplitude_normalization = str(norm_attr) if norm_attr is not None else None
-        node_reduction = _read_node_reduction(f, h5_path, config)
+        graph_type, graph_x_axis, node_reduction = _read_representation_provenance(
+            f, h5_path, config
+        )
         return HDF5Meta(
             num_classes=int(f["exam_labels"].shape[1]),
             num_leads=num_leads,
@@ -240,10 +229,13 @@ def read_hdf5_meta(h5_path: Path) -> HDF5Meta:
             sampling_rate=int(f.attrs["sampling_rate"]),
             total_exams=int(f["exam_id"].shape[0]),
             total_graphs=int(f["graph_exam_index"].shape[0]),
+            exam_ids=np.asarray(f["exam_id"].asstr()[:], dtype=str),
             patient_ids=patient_ids,
             node_feature_names=node_feature_names,
             edge_attr_names=[str(n) for n in f.attrs["edge_attr_names"]],
             amplitude_normalization=amplitude_normalization,
+            graph_type=graph_type,
+            graph_x_axis=graph_x_axis,
             node_reduction=node_reduction,
         )
 
@@ -253,39 +245,27 @@ def require_compatible_dataset(
     h5_path: Path,
     *,
     ckpt_label: str = "checkpoint",
-    allow_symmetrized: bool = False,
 ) -> HDF5Meta:
     """Validate that ``h5_path`` is semantically compatible with a checkpoint.
 
-    Runs the full guard the ``evaluate`` CLI pioneered: (1) the checkpoint must
-    carry a ``dataset_fingerprint`` payload; (2) the payload must parse into
-    :class:`DatasetFingerprint`; (3) the fingerprint must be compatible with the
-    dataset's (``assert_fingerprints_compatible``); (4) the checkpoint's
-    top-level ``class_names`` must match the dataset's class order (the
-    model's logit columns follow that order);
-    (5) unless ``allow_symmetrized=True``, the checkpoint must not have been
-    trained with ``symmetrize_edges=True``. A consumer that builds directed
-    (as-stored) graphs would silently score a model on a different receptive
-    field than it was trained with. Raises ``ValueError`` with an actionable
-    message on any failure; returns the parsed :class:`HDF5Meta` on success so
-    callers read the file once.
+    Runs the full guard: (1) the checkpoint must carry a ``dataset_fingerprint``
+    payload; (2) the payload must parse into :class:`DatasetFingerprint`; (3) the
+    fingerprint must be compatible with the dataset's
+    (``assert_fingerprints_compatible``); (4) the checkpoint's top-level
+    ``class_names`` must match the dataset's class order (the per-class
+    thresholds are keyed to that field, not to the fingerprint).
+    Raises ``ValueError`` with an actionable message on any failure; returns
+    the parsed :class:`HDF5Meta` on success.
     """
     meta = read_hdf5_meta(h5_path)
-
-    if ckpt_state["symmetrize_edges"] and not allow_symmetrized:
-        raise ValueError(
-            f"this {ckpt_label} was trained with symmetrize_edges=True, but this "
-            "consumer builds directed (as-stored) graphs; its numbers would be "
-            "invalid. Use the evaluate CLI, or update the consumer to construct "
-            "its ExamGraphDataset with symmetrize_edges=True."
-        )
 
     ckpt_fingerprint = ckpt_state.get("dataset_fingerprint")
     if ckpt_fingerprint is None:
         raise ValueError(
             f"this {ckpt_label} has no 'dataset_fingerprint' payload, so its "
             "training-data semantics (sampling rate, feature columns, amplitude "
-            "normalization) cannot be verified against the evaluation dataset."
+            "normalization) cannot be verified against the evaluation dataset. "
+            "Re-train to produce a checkpoint that records its dataset fingerprint."
         )
     try:
         ckpt_fp = DatasetFingerprint(**ckpt_fingerprint)
@@ -307,7 +287,7 @@ def require_compatible_dataset(
             f"{ckpt_label} class_names "
             f"{list(ckpt_class_names) if ckpt_class_names is not None else None} "
             f"do not match the dataset class order {list(meta.class_names)}; "
-            "the model's logit columns would be scored against the wrong labels."
+            "per-class thresholds would be applied to the wrong labels."
         )
 
     return meta

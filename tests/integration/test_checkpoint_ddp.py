@@ -1,5 +1,3 @@
-"""Checkpoint behavior that requires a real distributed process group."""
-
 from __future__ import annotations
 
 import pytest

@@ -1,5 +1,3 @@
-"""Unit tests for HierGNNModel, end-to-end forward + backward with a tiny batch."""
-
 from __future__ import annotations
 
 import pytest
@@ -14,13 +12,6 @@ pytestmark = pytest.mark.unit
 
 
 def _hand_batch(num_classes: int = 5, num_leads: int = 3):
-    """Build a tiny synthetic batch by hand:
-
-    - 2 exams (batch_size=2)
-    - exam 0: 2 leads with 2 beats each → 4 subgraphs
-    - exam 1: 1 lead with 1 beat → 1 subgraph (intentionally minimal)
-    Total 5 subgraphs, k_nodes=4 nodes per subgraph.
-    """
     k_nodes = 4
     x = torch.randn(5 * k_nodes, 2)
     edges = []
@@ -103,26 +94,7 @@ def test_hier_model_backward_updates_params():
     assert any(g.abs().sum() > 0 for g in grads)
 
 
-def test_hier_model_lead_mask_handles_absent_leads():
-    """Exam 1 only has lead 0. The inter-lead pool must not mix in absent leads."""
-    torch.manual_seed(0)
-    model = HierGNNModel(
-        num_classes=3,
-        num_leads=4,
-        hidden_channels=16,
-        beat_encoder_layers=1,
-        beat_encoder_mlp_hidden=16,
-        gatv2_heads=2,
-        gatv2_layers=1,
-    )
-    batch = _hand_batch(num_classes=3, num_leads=4)
-    out = model(**batch)
-    assert out.logits.shape == (2, 3)
-    assert torch.isfinite(out.logits).all()
-
-
 def test_inter_lead_pool_ignores_absent_lead_rows():
-    """Perturbing the rows of absent leads must not change the exam embedding."""
     torch.manual_seed(0)
     model = HierGNNModel(num_classes=3, num_leads=4, hidden_channels=16, beat_encoder_layers=1)
     model.eval()
@@ -146,7 +118,6 @@ def test_inter_lead_pool_ignores_absent_lead_rows():
 
 
 def test_intra_lead_pool_presence_mask_handles_duplicate_subgraphs():
-    """Multiple subgraphs in the same (exam, lead) slot must not corrupt the mask."""
     torch.manual_seed(0)
     model = HierGNNModel(num_classes=3, num_leads=4, hidden_channels=16, beat_encoder_layers=1)
     model.eval()
@@ -168,14 +139,6 @@ def test_intra_lead_pool_presence_mask_handles_duplicate_subgraphs():
 
 
 def test_intra_lead_gate_matches_attentional_aggregation():
-    """The re-derived intra-lead gate must reproduce PyG's AttentionalAggregation.
-
-    ``_intra_lead_pool`` recomputes the pool's gate weights (PyG does not expose
-    them) as ``softmax(gate_nn(x))`` grouped by ``(exam, lead)``. This test locks
-    that formula against the module itself: pooling ``gate * x`` by group must
-    equal the module's output. If a PyG version changes the gate formula, this
-    fails instead of silently returning wrong attention.
-    """
     torch.manual_seed(0)
     hidden = 16
     gate_nn = nn.Sequential(nn.Linear(hidden, 8), nn.ReLU(), nn.Linear(8, 1))
@@ -198,7 +161,6 @@ def test_intra_lead_gate_matches_attentional_aggregation():
 
 
 def test_hier_model_return_attention_invariance_and_shapes():
-    """return_attention surfaces faithful maps WITHOUT changing the logits."""
     torch.manual_seed(0)
     num_classes, num_leads = 5, 3
     model = HierGNNModel(

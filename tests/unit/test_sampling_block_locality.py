@@ -1,23 +1,9 @@
-"""Unit tests for the locality-preserving visit order in the pos/neg samplers.
-
-``_block_local_shuffle`` reorders an epoch index list so reads stay inside a
-sliding window of ``block_size`` dataset positions (page-cache friendly on
-HDF5 files larger than RAM) without changing the epoch *composition*. The
-dynamic sampler exposes it via ``block_size``; ``None`` keeps the fully
-random order.
-"""
-
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from config.train_models import SamplingConfig
-from training.sampling import (
-    DynamicPosNegSampler,
-    _block_local_shuffle,
-    build_train_sampler,
-)
+from training.sampling import DynamicPosNegSampler, _block_local_shuffle
 
 pytestmark = pytest.mark.unit
 
@@ -32,7 +18,6 @@ def test_block_local_shuffle_preserves_multiset():
 
 
 def test_block_local_shuffle_groups_each_block_contiguously():
-    """Every ``position // block_size`` bucket must occupy one contiguous run."""
     rng = np.random.default_rng(1)
     indices = np.arange(0, 1000, 3, dtype=np.int64)
     block_size = 100
@@ -73,7 +58,6 @@ def _dyn(block_size: int | None, seed: int = 42) -> DynamicPosNegSampler:
 
 
 def test_dynamic_block_size_changes_order_not_composition():
-    """Same (seed, epoch): identical epoch *set*, different visit order."""
     plain = _dyn(block_size=None)
     local = _dyn(block_size=128)
     plain.set_epoch(5)
@@ -94,18 +78,13 @@ def test_dynamic_block_size_is_deterministic():
     assert list(a) == list(b)
 
 
-def test_dynamic_block_size_bounds_position_jumps_within_blocks():
-    """Within one contiguous block run, positions span less than block_size."""
+def test_dynamic_block_size_visits_each_block_in_one_run():
     sampler = _dyn(block_size=128)
     sampler.set_epoch(0)
-    out = np.asarray(list(sampler))
+    buckets = np.asarray(list(sampler)) // 128
 
-    buckets = out // 128
-    starts = np.flatnonzero(np.r_[True, buckets[1:] != buckets[:-1]])
-    ends = np.r_[starts[1:], out.size]
-    for lo, hi in zip(starts, ends, strict=True):
-        seg = out[lo:hi]
-        assert seg.max() - seg.min() < 128
+    n_runs = 1 + int(np.count_nonzero(buckets[1:] != buckets[:-1]))
+    assert n_runs == np.unique(buckets).size
 
 
 def test_dynamic_block_size_ddp_shards_stay_disjoint_and_complete():
@@ -135,16 +114,16 @@ def test_dynamic_rejects_non_positive_block_size():
         _dyn(block_size=-1)
 
 
-def test_build_train_sampler_forwards_block_size():
-    exam_labels = np.zeros((300, 2), dtype=np.uint8)
-    exam_labels[:30, 0] = 1
-    train_idx = np.arange(300)
+def test_from_labels_splits_exams_with_any_positive_class_from_negatives():
+    labels = np.zeros((300, 2), dtype=np.uint8)
+    labels[:20, 0] = 1
+    labels[10:30, 1] = 1
 
-    dyn = build_train_sampler(
-        train_idx=train_idx,
-        exam_labels=exam_labels,
-        sampling=SamplingConfig(n_neg=100),
-        seed=1,
-        block_size=64,
-    )
-    assert dyn.block_size == 64
+    sampler = DynamicPosNegSampler.from_labels(labels, n_neg=100, seed=1, block_size=64)
+    sampler.set_epoch(0)
+    epoch = np.asarray(list(sampler))
+
+    assert sampler.block_size == 64
+    assert len(sampler) == sampler.epoch_size == 130
+    assert set(range(30)) <= set(epoch.tolist())
+    assert np.unique(epoch[epoch >= 30]).size == 100

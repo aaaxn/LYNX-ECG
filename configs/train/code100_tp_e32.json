@@ -1,0 +1,50 @@
+{
+  "run_name": "code100_tp_e32",
+  "dataset_path": "graph_datasets/code100/code100__turning_points__40hz-original-mgap80ms__wfdb__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5",
+  "test_dataset_path": "graph_datasets/codetest/codetest__turning_points__40hz-original-mgap80ms__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5",
+  "split": "split_patient_free",
+  "split_paths": {
+    "split_patient_free": "splits/code_v2/splits.csv.gz"
+  },
+  "results_dir": "results",
+  "model": {
+    "hidden_channels": 128,
+    "in_channels": 2,
+    "edge_dim": 2,
+    "beat_encoder": {
+      "method": "gine",
+      "layers": 3,
+      "gine": {
+        "mlp_hidden": 256
+      }
+    },
+    "dropout": 0.012003743014500115,
+    "gatv2_heads": 4,
+    "gatv2_layers": 2,
+    "gatv2_max_edge_step": 1,
+    "gatv2_edge_step_mode": "signed",
+    "head_hidden_multiplier": 0.5,
+    "head_dropout": 0.118031252595432
+  },
+  "optim": {
+    "epochs": 32,
+    "batch_size": 128,
+    "eval_batch_size": 256,
+    "compile": true,
+    "lr": 0.0013617205137000168,
+    "weight_decay": 0.000752026128050551,
+    "early_stop_patience": 15,
+    "scheduler_patience": 2,
+    "scheduler_factor": 0.588567418131539,
+    "eval_val_every_epochs": 1,
+    "grad_clip_norm": 1.522569047967572,
+    "log_every_steps": 50,
+    "num_workers": 12,
+    "seed": 55,
+    "shuffle_block_exams": 65536
+  },
+  "ddp": {
+    "launcher": "single",
+    "gpus": 1
+  }
+}

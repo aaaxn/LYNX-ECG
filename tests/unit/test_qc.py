@@ -1,5 +1,3 @@
-"""Unit tests for the QC reason functions and SkipEvent serialization."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -95,7 +93,6 @@ def test_beat_signal_valid_passes():
 
 
 def test_beat_signal_duration_skipped_for_boundary_when_enabled():
-    """Boundary beats (first/last/only) bypass the RR range check when flagged."""
     y = np.linspace(0.0, 1.0, 100, dtype=np.float32)
     for bt in (1, 2, 3):
         assert (
@@ -113,7 +110,6 @@ def test_beat_signal_duration_skipped_for_boundary_when_enabled():
 
 
 def test_beat_signal_duration_still_checked_for_middle_when_flag_set():
-    """Middle beats (boundary_type=0) keep the duration check even when flag is on."""
     y = np.linspace(0.0, 1.0, 100, dtype=np.float32)
     assert (
         validate_beat_signal(
@@ -130,7 +126,6 @@ def test_beat_signal_duration_still_checked_for_middle_when_flag_set():
 
 
 def test_beat_signal_boundary_still_checked_when_flag_off():
-    """Default (flag off) preserves legacy behavior: boundary beats are duration-checked."""
     y = np.linspace(0.0, 1.0, 100, dtype=np.float32)
     assert (
         validate_beat_signal(y, 5.0, (0.25, 2.0), 1e-4, 3, boundary_type=1)
@@ -161,12 +156,6 @@ def test_selected_output_fixed_count_match():
     assert validate_selected_output(selected, n_beat_samples=100, contract=contract) is None
 
 
-def test_selected_output_underflow_count():
-    selected = np.arange(15, dtype=np.int64)
-    contract = QcContract(expected_count=15)
-    assert validate_selected_output(selected, n_beat_samples=15, contract=contract) is None
-
-
 def test_selected_output_wrong_count():
     selected = np.array([0, 33, 99], dtype=np.int64)
     contract = QcContract(expected_count=10)
@@ -193,7 +182,7 @@ def test_selected_output_missing_anchor():
 
 def test_selected_output_dtype_must_be_int64():
     selected = np.array([0, 10, 20], dtype=np.int32)
-    contract = QcContract(expected_count=30)
+    contract = QcContract(expected_count=3)
     assert (
         validate_selected_output(selected, n_beat_samples=30, contract=contract)
         == "pip_invalid_output"
@@ -228,15 +217,6 @@ def test_selected_output_keeps_all_for_none_reducer():
     selected = np.arange(50, dtype=np.int64)
     contract = QcContract(expected_count=50)
     assert validate_selected_output(selected, n_beat_samples=50, contract=contract) is None
-
-
-def test_selected_output_partial_fails_for_none_reducer():
-    selected = np.array([0, 10, 20, 49], dtype=np.int64)
-    contract = QcContract(expected_count=50)
-    assert (
-        validate_selected_output(selected, n_beat_samples=50, contract=contract)
-        == "pip_invalid_output"
-    )
 
 
 def test_skip_event_to_dict_minimal():

@@ -1,13 +1,3 @@
-"""Seven- and eight-state PR-QRS-T structural-deletion games.
-
-A coalition names regions that have been deleted. Singleton/pair directional
-effects and exact Shapley contributions use marginal score drops. The complete
-eight-state game additionally supports an orthogonal 2^3 decomposition coded
-with +1 for region presence and -1 for deletion; its pair/triple terms are
-factorial contrasts, not single before/after marginals. The intentionally
-incomplete seven-state game cannot define Shapley or factorial effects.
-"""
-
 from __future__ import annotations
 
 import math
@@ -75,8 +65,7 @@ class FactorialEffects:
 
     ``effects`` are high-minus-low factorial effects, equal to twice the
     corresponding coefficient in a saturated model coded with +1 for a region
-    being present and -1 for it being deleted. This common normalization makes
-    main, pair, and triple terms directly comparable on the same score scale.
+    being present and -1 for it being deleted.
     """
 
     grand_mean: float
@@ -85,8 +74,6 @@ class FactorialEffects:
 
 @dataclass(frozen=True)
 class CoalitionStateScore:
-    """One raw coalition score and structural-deletion audit counts."""
-
     state: str
     regions: tuple[ECGRegion, ...]
     score: TargetScore | None
@@ -97,13 +84,7 @@ class CoalitionStateScore:
 
 @dataclass(frozen=True)
 class CoalitionEvaluation:
-    """Ordered raw coalition states for one exam and target class."""
-
     states: tuple[CoalitionStateScore, ...]
-
-    @property
-    def by_state(self) -> dict[str, CoalitionStateScore]:
-        return {state.state: state for state in self.states}
 
     def score_values(self, scale: str) -> dict[str, float]:
         """Return one complete raw score scale, rejecting undefined states."""
@@ -138,21 +119,17 @@ def _finite_scores(
     }
 
 
-def _evaluate_coalitions_multiclass(
+def evaluate_eight_state_coalitions_multiclass(
     model: HierGNNModel,
     inputs: dict[str, Any],
     masks: RegionNodeMasks,
     *,
     target_classes: tuple[int, ...],
-    target_exam: int,
-    state_order: tuple[str, ...],
-    state_regions: Mapping[str, tuple[ECGRegion, ...]],
+    target_exam: int = 0,
 ) -> dict[int, CoalitionEvaluation]:
-    """Walk the deletion states once and score every requested class.
+    """Evaluate every PR-QRS-T deletion coalition with cascade semantics.
 
-    The deletion states depend only on the region masks, so one structural
-    forward pass per state serves every requested class. Score finiteness and
-    failure codes are tracked per class.
+    Score finiteness and failure codes are tracked per class.
     """
     if not target_classes or len(set(target_classes)) != len(target_classes):
         raise ValueError("target_classes must be non-empty and unique")
@@ -197,8 +174,8 @@ def _evaluate_coalitions_multiclass(
         removed_subgraphs=0,
         failure=None,
     )
-    for state in state_order[1:]:
-        regions = state_regions[state]
+    for state in EIGHT_STATE_ORDER[1:]:
+        regions = EIGHT_STATE_REGIONS[state]
         remove_mask = masks.for_coalition(set(regions))
         try:
             deletion = delete_nodes_with_cascade(model, inputs, remove_mask)
@@ -231,27 +208,6 @@ def _evaluate_coalitions_multiclass(
     }
 
 
-def _evaluate_coalitions(
-    model: HierGNNModel,
-    inputs: dict[str, Any],
-    masks: RegionNodeMasks,
-    *,
-    target_class: int,
-    target_exam: int,
-    state_order: tuple[str, ...],
-    state_regions: Mapping[str, tuple[ECGRegion, ...]],
-) -> CoalitionEvaluation:
-    return _evaluate_coalitions_multiclass(
-        model,
-        inputs,
-        masks,
-        target_classes=(target_class,),
-        target_exam=target_exam,
-        state_order=state_order,
-        state_regions=state_regions,
-    )[target_class]
-
-
 def evaluate_eight_state_coalitions(
     model: HierGNNModel,
     inputs: dict[str, Any],
@@ -260,36 +216,13 @@ def evaluate_eight_state_coalitions(
     target_class: int,
     target_exam: int = 0,
 ) -> CoalitionEvaluation:
-    """Evaluate every PR-QRS-T deletion coalition with cascade semantics."""
-    return _evaluate_coalitions(
+    return evaluate_eight_state_coalitions_multiclass(
         model,
         inputs,
         masks,
-        target_class=target_class,
+        target_classes=(target_class,),
         target_exam=target_exam,
-        state_order=EIGHT_STATE_ORDER,
-        state_regions=EIGHT_STATE_REGIONS,
-    )
-
-
-def evaluate_eight_state_coalitions_multiclass(
-    model: HierGNNModel,
-    inputs: dict[str, Any],
-    masks: RegionNodeMasks,
-    *,
-    target_classes: tuple[int, ...],
-    target_exam: int = 0,
-) -> dict[int, CoalitionEvaluation]:
-    """Evaluate all eight coalitions once and read several class outputs."""
-    return _evaluate_coalitions_multiclass(
-        model,
-        inputs,
-        masks,
-        target_classes=target_classes,
-        target_exam=target_exam,
-        state_order=EIGHT_STATE_ORDER,
-        state_regions=EIGHT_STATE_REGIONS,
-    )
+    )[target_class]
 
 
 def _coalition_state(regions: frozenset[str]) -> str:

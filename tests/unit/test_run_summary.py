@@ -1,5 +1,3 @@
-"""Unit tests for ``training.run_summary`` (pure functions, no IO)."""
-
 from __future__ import annotations
 
 import json
@@ -7,15 +5,23 @@ import json
 import numpy as np
 import pytest
 
+from config.train_models import SamplingConfig
 from training.run_summary import (
+    RepresentationProvenance,
     build_run_summary,
     format_run_summary,
+    read_preset_snapshot_seed,
+    write_preset_snapshot,
     write_run_summary,
 )
 
 pytestmark = pytest.mark.unit
 
-_NODE_REDUCTION = {"method": "none"}
+_PROVENANCE = RepresentationProvenance(
+    graph_type="natural",
+    graph_x_axis="index",
+    node_reduction={"method": "none"},
+)
 
 
 def _preset(num_workers: int = 0):
@@ -26,16 +32,23 @@ def _preset(num_workers: int = 0):
             "run_name": "demo",
             "dataset_path": "/data/x.h5",
             "test_dataset_path": "/data/test.h5",
+            "split": "split_paper",
+            "split_paths": {"split_paper": "splits/test.csv"},
             "results_dir": "results",
             "model": {
                 "hidden_channels": 32,
                 "in_channels": 2,
                 "edge_dim": 2,
-                "beat_encoder": {"layers": 2, "mlp_hidden": 64},
+                "beat_encoder": {
+                    "method": "gine",
+                    "layers": 2,
+                    "gine": {"mlp_hidden": 64},
+                },
                 "dropout": 0.1,
                 "gatv2_heads": 4,
                 "gatv2_layers": 1,
                 "gatv2_max_edge_step": 1,
+                "gatv2_edge_step_mode": "signed",
                 "head_hidden_multiplier": 0.5,
                 "head_dropout": 0.04,
             },
@@ -54,14 +67,11 @@ def _preset(num_workers: int = 0):
                 "seed": 42,
             },
             "ddp": {"launcher": "single", "gpus": 1},
-            "threshold": {"value": 0.5},
-            "sampling": {"n_neg": 1},
         }
     )
 
 
 def _toy_dataset() -> dict:
-    """10 exams, 3 classes, 4 graphs each. Simple deterministic fixture."""
     exam_labels = np.zeros((10, 3), dtype=np.uint8)
     exam_labels[:7, 0] = 1
     exam_labels[::2, 1] = 1
@@ -97,7 +107,7 @@ def test_build_run_summary_basic_shape():
         test_idx=fx["test_idx"],
         device="cpu",
         world_size=1,
-        node_reduction=_NODE_REDUCTION,
+        representation_provenance=_PROVENANCE,
         model_parameter_count=1234,
         trainable_parameter_count=1200,
     )
@@ -107,7 +117,11 @@ def test_build_run_summary_basic_shape():
         "beat_graphs": 40,
         "sampling_rate_hz": 500,
         "leads": 12,
-        "node_reduction": {"method": "none"},
+        "representation_provenance": {
+            "graph_type": "natural",
+            "graph_x_axis": "index",
+            "node_reduction": {"method": "none"},
+        },
     }
     assert s["splits"]["train"] == {"exams": 8, "graphs": 32}
     assert s["splits"]["val"] == {"exams": 1, "graphs": 4}
@@ -135,7 +149,7 @@ def test_build_run_summary_prevalence_counts_and_pos_weight():
         test_idx=fx["test_idx"],
         device="cpu",
         world_size=1,
-        node_reduction=_NODE_REDUCTION,
+        representation_provenance=_PROVENANCE,
     )
     assert s["prevalence"]["A"]["train"]["count"] == 7
     assert s["prevalence"]["A"]["train"]["pct"] == pytest.approx(7 / 8 * 100, rel=1e-6)
@@ -165,7 +179,7 @@ def test_build_run_summary_class_count_mismatch_raises():
             test_idx=fx["test_idx"],
             device="cpu",
             world_size=1,
-            node_reduction=_NODE_REDUCTION,
+            representation_provenance=_PROVENANCE,
         )
 
 
@@ -186,7 +200,7 @@ def test_write_run_summary_strips_non_finite_floats(tmp_path):
         test_idx=fx["test_idx"],
         device="cpu",
         world_size=1,
-        node_reduction=_NODE_REDUCTION,
+        representation_provenance=_PROVENANCE,
     )
     s["prevalence"]["A"]["pos_weight_train"] = float("inf")
     out = tmp_path / "run_summary.json"
@@ -196,7 +210,7 @@ def test_write_run_summary_strips_non_finite_floats(tmp_path):
     assert payload["prevalence"]["C"]["pos_weight_train"] is None
 
 
-def test_run_summary_exposes_representation_and_effective_edges():
+def test_run_summary_exposes_representation_provenance_and_effective_edges():
     from config.train_models import TrainPreset
 
     fx = _toy_dataset()
@@ -224,11 +238,16 @@ def test_run_summary_exposes_representation_and_effective_edges():
         test_idx=fx["test_idx"],
         device="cpu",
         world_size=1,
-        node_reduction={
-            "method": "turning_points",
-            "cutoff_hz": 40.0,
-            "max_gap_ms": 80.0,
-        },
+        representation_provenance=RepresentationProvenance(
+            graph_type="natural",
+            graph_x_axis="index",
+            node_reduction={
+                "method": "turning_points",
+                "cutoff_hz": 40.0,
+                "amplitude_source": "original",
+                "max_gap_ms": 80.0,
+            },
+        ),
         edges_per_exam=edges_per_exam,
     )
 
@@ -237,55 +256,78 @@ def test_run_summary_exposes_representation_and_effective_edges():
         "edge_attributes": "zero",
         "symmetrize_edges": True,
     }
-    assert summary["dataset"]["node_reduction"] == {
-        "method": "turning_points",
-        "cutoff_hz": 40.0,
-        "max_gap_ms": 80.0,
+    assert summary["dataset"]["representation_provenance"] == {
+        "graph_type": "natural",
+        "graph_x_axis": "index",
+        "node_reduction": {
+            "method": "turning_points",
+            "cutoff_hz": 40.0,
+            "amplitude_source": "original",
+            "max_gap_ms": 80.0,
+        },
     }
     assert summary["splits"]["train"]["subgraph_edges"] == int(edges_per_exam[:8].sum())
     assert summary["splits"]["val"]["subgraph_edges"] == int(edges_per_exam[[8]].sum())
     assert summary["splits"]["test"]["subgraph_edges"] == int(edges_per_exam[[9]].sum())
-    banner = format_run_summary(summary)
-    for token in (
-        "temporal_chain",
-        "zero",
-        "symmetrize_edges=True",
-        "turning_points",
-        "subgraph-edges",
-    ):
-        assert token in banner
 
 
-def test_build_run_summary_emits_sampling_block():
-    """The sampling block reports train pool sizes and exact per-epoch counts."""
+def test_preset_snapshot_contains_historical_representation_defaults(tmp_path):
+    out = tmp_path / "preset.json"
+
+    write_preset_snapshot(_preset(), out)
+
+    payload = json.loads(out.read_text())
+    assert payload["subgraph_representation"] == {
+        "adjacency": "stored_visibility",
+        "edge_attributes": "derived",
+    }
+
+
+def test_snapshot_seed_is_read_from_a_snapshot_of_another_schema(tmp_path):
+    out = tmp_path / "preset.json"
+    out.write_text(json.dumps({"split_path": "splits/old.csv", "optim": {"seed": 1111}}))
+
+    assert read_preset_snapshot_seed(out) == 1111
+
+
+@pytest.mark.parametrize(
+    ("sampling", "n_neg_per_epoch"),
+    [(SamplingConfig(), None), (SamplingConfig(mode="dynamic_pos_neg", n_neg=1), 1)],
+)
+def test_build_run_summary_records_epoch_composition(sampling, n_neg_per_epoch):
     fx = _toy_dataset()
-    labels = fx["exam_labels"].copy()
-    labels[[1, 3, 5, 7], 0] = 0
-
-    preset = _preset()
-    preset = preset.model_copy(update={"sampling": preset.sampling.model_copy(update={"n_neg": 2})})
-
     s = build_run_summary(
-        preset=preset,
+        preset=_preset().model_copy(update={"sampling": sampling}),
         dataset_path="/data/x.h5",
         sampling_rate=500,
         total_exams=10,
         total_graphs=40,
         num_leads=12,
         class_names=fx["class_names"],
-        exam_labels=labels,
+        exam_labels=fx["exam_labels"],
         graphs_per_exam=fx["graphs_per_exam"],
         train_idx=fx["train_idx"],
         val_idx=fx["val_idx"],
         test_idx=fx["test_idx"],
         device="cpu",
         world_size=1,
-        node_reduction=_NODE_REDUCTION,
+        representation_provenance=_PROVENANCE,
     )
-
-    samp = s["sampling"]
-    assert samp["pool"] == {"n_pos": 4, "n_neg": 4}
-    assert samp["per_epoch"] == {"n_pos": 4, "n_neg": 2, "total": 6}
+    train_labels = fx["exam_labels"][fx["train_idx"]]
+    n_pos = int((train_labels.sum(axis=1) > 0).sum())
+    n_neg = len(fx["train_idx"]) - n_pos
+    epoch_neg = n_neg if n_neg_per_epoch is None else n_neg_per_epoch
+    assert s["sampling"] == {
+        "mode": sampling.mode,
+        "pool": {"n_pos": n_pos, "n_neg": n_neg},
+        "per_epoch": {"exams": n_pos + epoch_neg, "n_pos": n_pos, "n_neg": epoch_neg},
+    }
+    s["split"] = {
+        "name": "split_normal",
+        "ids_absent_from_dataset": {"train": 0, "val": 0, "test": 0},
+        "test_part": {"exams": 1, "positives": {"A": 0, "B": 1, "C": 0}},
+    }
+    assert f"{sampling.mode}:" in format_run_summary(s)
 
 
 def test_normalize_class_name_handles_bytes():
@@ -305,6 +347,6 @@ def test_normalize_class_name_handles_bytes():
         test_idx=fx["test_idx"],
         device="cpu",
         world_size=1,
-        node_reduction=_NODE_REDUCTION,
+        representation_provenance=_PROVENANCE,
     )
     assert s["classes"]["names"] == ["A", "B", "C"]

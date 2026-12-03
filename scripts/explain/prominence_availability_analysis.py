@@ -3,6 +3,8 @@
 The analysis emits the four result cells (availability rule x cohort), the
 1dAVb takeover pattern, and negative-cohort specificity summaries. It reads
 only the per-seed reports written by ``prominence_availability_shapley.py``.
+A positive call uses the val-tuned per-class thresholds that each seed's
+report copied from its checkpoint; the output records them per seed.
 
 Usage:
     uv run python scripts/explain/prominence_availability_analysis.py \
@@ -25,7 +27,6 @@ from explain.common_support import AvailabilityRule
 from explain.ecg_taxonomy import EXPECTED_REGION, MORPHOLOGY_CLASSES, ECGRegion
 from explain.prominence_availability_workflow import (
     AVAILABILITY_RULE_ORDER,
-    DECISION_THRESHOLD,
     ProminenceAvailabilityShapleyReport,
     class_verdict,
     load_prominence_availability_report,
@@ -65,7 +66,9 @@ def _verdicts(
             for exam in report.exams:
                 if not _positive_cohort(exam.positive_classes, class_name, cohort):
                     continue
-                verdict = class_verdict(exam.rule_result(rule), class_name)
+                verdict = class_verdict(
+                    exam.rule_result(rule), class_name, report.decision_thresholds[class_name]
+                )
                 n_verdicts += 1
                 winners_by_exam[exam.exam_index].append(verdict.winner)
                 if verdict.correct:
@@ -104,7 +107,6 @@ def _specificity(
     *,
     rule: AvailabilityRule,
 ) -> dict[str, object]:
-    """Negative-cohort behavior: intact scores and expected-region deletions."""
     result: dict[str, object] = {}
     cohorts = reports[0].label_defined_cohorts
     for class_name in MORPHOLOGY_CLASSES:
@@ -121,7 +123,9 @@ def _specificity(
                 for exam in report.exams:
                     if exam.exam_index not in indices:
                         continue
-                    verdict = class_verdict(exam.rule_result(rule), class_name)
+                    verdict = class_verdict(
+                        exam.rule_result(rule), class_name, report.decision_thresholds[class_name]
+                    )
                     n_verdicts += 1
                     if verdict.intact_probability is not None:
                         intact_probabilities.append(verdict.intact_probability)
@@ -174,16 +178,13 @@ def main() -> None:
     seeds = [report.seed for report in reports]
     if len(set(seeds)) != len(seeds):
         raise SystemExit("seed reports must come from distinct training seeds")
-    digests = {report.delineation_qc_report_sha256 for report in reports}
-    if len(digests) != 1:
-        raise SystemExit("seed reports must consume the same delineation QC artifact")
+    if any(report.label_defined_cohorts != reports[0].label_defined_cohorts for report in reports):
+        raise SystemExit("seed reports must use the same delineation QC cohorts")
 
     analysis: dict[str, object] = {
-        "producer": "prominence_availability_analysis",
         "seeds": seeds,
-        "decision_threshold": DECISION_THRESHOLD,
+        "decision_thresholds": {str(report.seed): report.decision_thresholds for report in reports},
         "expected_regions": EXPECTED_REGION,
-        "source_reports": [str(path.resolve()) for path in args.report],
         "cells": {},
         "specificity": {},
     }

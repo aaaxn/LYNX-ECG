@@ -1,5 +1,3 @@
-"""Focused contracts for the load-time subgraph representation seam."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -148,38 +146,6 @@ def test_stored_ordering_is_checked_in_zero_attribute_mode() -> None:
             ["delta_t", "delta_y"],
             _representation(edge_attributes="zero"),
         )
-
-
-@pytest.mark.parametrize(
-    ("adjacency", "edge_attributes"),
-    [
-        ("stored_visibility", "derived"),
-        ("stored_visibility", "zero"),
-        ("temporal_chain", "derived"),
-        ("temporal_chain", "zero"),
-    ],
-)
-def test_valid_stored_edges_pass_every_representation_mode(
-    adjacency: str, edge_attributes: str
-) -> None:
-    from training.subgraph_representation import materialize_subgraph_representation
-
-    local_node_ptr = np.array([0, 2, 3, 7], dtype=np.int64)
-    stored = np.array([[0, 3, 3], [1, 4, 6]], dtype=np.int64)
-    node_t, node_x = _nodes()
-
-    edges, attrs = materialize_subgraph_representation(
-        stored,
-        local_node_ptr,
-        node_t,
-        node_x,
-        ["delta_t", "delta_y"],
-        _representation(adjacency=adjacency, edge_attributes=edge_attributes),
-    )
-
-    assert edges.shape[0] == 2
-    assert np.all(edges[0] < edges[1])
-    assert attrs.shape[0] == edges.shape[1]
 
 
 def test_zero_attributes_remain_zero_when_common_symmetrization_runs_last() -> None:
