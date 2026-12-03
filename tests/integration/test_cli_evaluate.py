@@ -325,37 +325,6 @@ def test_evaluate_cli_rejects_invalid_checkpoint_thresholds(tmp_path, thresholds
         )
 
 
-def test_evaluate_cli_sweep_mode(tmp_path):
-    """Sweep mode exits 0 and labels its report as sweep: the thresholds are
-    oracle thresholds tuned on the evaluation dataset itself."""
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-    ckpt = _build_checkpoint(tmp_path, h5)
-    out = tmp_path / "metrics.json"
-
-    code = evaluate_main(
-        [
-            "--ckpt",
-            str(ckpt),
-            "--dataset",
-            str(h5),
-            "--threshold-mode",
-            "sweep",
-            "--device",
-            "cpu",
-            "--num-workers",
-            "0",
-            "--output",
-            str(out),
-        ]
-    )
-
-    assert code == 0
-    payload = json.loads(out.read_text())
-    assert payload["threshold_mode"] == "sweep"
-    assert len(payload["threshold"]) == _NUM_CLASSES
-    assert all(0.0 <= t <= 1.0 for t in payload["threshold"])
-
-
 def test_evaluate_cli_rejects_class_name_mismatch(tmp_path):
     h5 = _build_valid_dataset(tmp_path / "data.h5")
 

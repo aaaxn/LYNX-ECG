@@ -15,9 +15,6 @@ Usage examples::
     # One fixed threshold for every class:
     uv run evaluate --ckpt ... --dataset ... --threshold-mode fixed --threshold 0.5
 
-    # Oracle sweep (optimistic upper bound, NOT valid for model selection):
-    uv run evaluate --ckpt ... --dataset ... --threshold-mode sweep
-
     # The test part of the split of the checkpoint (the test rows of its split
     # file, or the 10% test draw of split_normal), on the training HDF5 of the
     # checkpoint:
@@ -83,16 +80,14 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--threshold-mode",
-        choices=("fixed", "per_class_val", "sweep"),
+        choices=("fixed", "per_class_val"),
         default="per_class_val",
         help=(
             "How to determine per-class classification thresholds. "
             "'per_class_val' (default, the paper protocol): use the per-class "
             "thresholds stored in the checkpoint (tuned on the validation split "
             "during training); exits 2 if the checkpoint contains none. "
-            "'fixed': apply the scalar --threshold to all classes. "
-            "'sweep': compute oracle F1-optimal thresholds on THIS dataset via a "
-            "grid search. Clearly optimistic and NOT valid for model selection."
+            "'fixed': apply the scalar --threshold to all classes."
         ),
     )
     parser.add_argument(
@@ -188,14 +183,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy: ThresholdPolicy
         if args.threshold_mode == "fixed":
             policy = float(args.threshold)
-        elif args.threshold_mode == "per_class_val":
-            policy = require_checkpoint_thresholds(state, num_classes=model.num_classes)
         else:
-            console.print(
-                "[yellow]sweep mode:[/yellow] computing oracle per-class thresholds on this "
-                "dataset. These are optimistic and NOT valid for model selection."
-            )
-            policy = "tune_f1"
+            policy = require_checkpoint_thresholds(state, num_classes=model.num_classes)
 
         loader = exam_loader(
             bundle.dataset,
