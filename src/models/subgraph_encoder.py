@@ -25,7 +25,8 @@ class SubgraphEncoder(nn.Module):
 
     A GINE encoder on CUDA whose sizes pass :func:`kernels_support` runs each
     block in the kernels of :mod:`models.gine_block`. All other encoders, sizes
-    and devices run the PyG modules.
+    and devices run the PyG modules. Node embeddings are float32 on both paths,
+    also under autocast, so the mean pool sums and counts in float32.
     """
 
     def __init__(
@@ -112,7 +113,7 @@ class SubgraphEncoder(nn.Module):
                 h = gine_block.gine_block(
                     h, graph, conv.lin, conv.eps, conv.nn[0], conv.nn[2], norm, drop_p
                 )
-            return global_mean_pool(h, batch, size=num_subgraphs)
+            return global_mean_pool(h.float(), batch, size=num_subgraphs)
         for conv, norm in zip(self.convs, self.norms, strict=True):
             if self.encoder == "gine":
                 h_out = conv(h, edge_index, edge_attr=edge_attr)

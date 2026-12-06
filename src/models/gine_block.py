@@ -8,8 +8,13 @@ A block of :class:`models.subgraph_encoder.SubgraphEncoder` is
 
 All kernel arithmetic is float32, whatever the storage type of a tensor. Under
 CUDA autocast the kernels store ``z``, ``relu(.)``, ``y`` and ``h'`` as
-bfloat16. Autocast returns ``h'`` from ``LayerNorm`` as float32, so here the
-input of the next block has bfloat16 rounding that the PyG path does not have.
+bfloat16, so the input of the next block has a bfloat16 rounding that
+``LayerNorm`` under autocast, which returns float32, does not have.
+:class:`models.subgraph_encoder.SubgraphEncoder` casts the ``h'`` of its last
+block to float32: a bfloat16 ``scatter_add_`` on CUDA stops counting at 256 and
+rounds its sum in the order of its atomic adds, so a mean pool of bfloat16 nodes
+is too large on a beat of more than 256 nodes and changes from run to run on
+any beat.
 
 Dropout takes its seed from the CPU generator of torch, one draw for each block
 call. ``torch.manual_seed`` thus makes a run repeatable, but the masks are not
