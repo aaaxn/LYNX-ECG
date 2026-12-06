@@ -101,6 +101,35 @@ def test_autocast_error_against_float64_is_near_the_error_of_the_pyg_modules() -
         assert error < limit, (name, error, pyg_errors[name])
 
 
+def test_autocast_pools_beats_over_256_nodes_in_float32() -> None:
+    sizes = (600, 300, 40)
+    gen = torch.Generator().manual_seed(4)
+    batch = torch.cat([torch.full((size,), i) for i, size in enumerate(sizes)])
+    first = [0, sizes[0], sizes[0] + sizes[1]]
+    src, dst = [], []
+    for start, size in zip(first, sizes, strict=True):
+        nodes = torch.arange(start, start + size)
+        src += [start + torch.randint(0, size, (24 * size,), generator=gen), nodes]
+        dst += [nodes.repeat_interleave(24), torch.full((size,), start)]
+    edge_index = torch.stack([torch.cat(src), torch.cat(dst)]).cuda()
+    x = torch.randn(len(batch), 2, generator=gen).cuda()
+    edge_attr = torch.randn(edge_index.shape[1], 2, generator=gen).cuda()
+    encoder = _encoder(dropout=0.0, hidden=128).cuda().eval()
+    batch = batch.cuda()
+
+    with torch.no_grad():
+        exact = encoder(x, edge_index, edge_attr, batch, num_subgraphs=3)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = encoder(x, edge_index, edge_attr, batch, num_subgraphs=3)
+
+    error = (out.float() - exact).norm(dim=1) / exact.norm(dim=1)
+    # Measured 0.0042 to 0.0045 for every beat size over ten graphs, about the bfloat16 unit
+    # roundoff 2**-8 that the stored tensors and weights carry; a bfloat16 pool gave 0.009,
+    # 0.24 and 0.51 for 40, 300 and 600 nodes.
+    assert (error < 2**-7).all(), error
+    assert out.dtype == torch.float32
+
+
 def test_dropout_uses_one_mask_for_values_and_gradients() -> None:
     x, edge_index, edge_attr, batch = (t.cuda() for t in _random_beat_graphs(203, 900, 17, seed=3))
     encoder = _encoder(dropout=0.5).cuda().train()
