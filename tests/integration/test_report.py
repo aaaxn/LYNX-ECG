@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 
 import pytest
 
@@ -18,7 +19,7 @@ def _cfg() -> DatasetConfig:
             "source_variant": "500hz",
             "sampling_rate": 500,
             "graph_leads": [1],
-            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 30}},
+            "node_reduction": {"method": "uniform", "uniform": {"target_nodes": 30}},
         }
     )
 
@@ -55,8 +56,9 @@ def test_report_json_contains_expected_keys(tmp_path):
         dataset_filename="test.h5",
         hdf5_path=tmp_path / "test.h5",
     )
-    rep.increment_exam(kept=True, leads_seen=1)
-    rep.record_lead(valid=True, candidate_beats=10, kept_beats=10)
+    rep.add_counts(
+        Counter(n_exams_seen=1, n_exams_kept=1, n_leads_seen=1, n_leads_kept=1, n_beats_kept=10)
+    )
     rep.record_writer_totals(n_graphs=10, n_nodes=300, n_edges=180)
     rep.close()
 
@@ -81,22 +83,3 @@ def test_skip_breakdown_aggregates(tmp_path):
     payload = json.loads(rep.report_path.read_text())
     assert payload["skip_breakdown"]["beat_flat_amplitude"] == 2
     assert payload["skip_breakdown"]["beat_duration_out_of_range"] == 1
-
-
-def test_no_summary_json_when_disabled(tmp_path):
-    cfg = DatasetConfig.model_validate(
-        {
-            "dataset_source": "ptbxl",
-            "source_variant": "500hz",
-            "sampling_rate": 500,
-            "graph_leads": [1],
-            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 30}},
-            "reporting": {"write_summary_json": False},
-        }
-    )
-    rep_dir = tmp_path / "reports" / "nosum"
-    rep = BuildReport(rep_dir, config=cfg, dataset_filename="x.h5", hdf5_path=tmp_path / "x.h5")
-    rep.append_skip(SkipEvent(level="exam", reason="exam_no_valid_leads"))
-    rep.close()
-    assert not rep.report_path.exists()
-    assert rep.skipped_path.exists()

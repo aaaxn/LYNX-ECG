@@ -7,7 +7,7 @@ import torch
 
 from explain._inputs import validate_input_keys
 from explain.replicate import replicate_inputs
-from models.hier_model import HierGNNModel
+from models.hier_model import LynxECGModel
 
 
 @dataclass
@@ -35,7 +35,7 @@ class NodeAttribution:
 
 
 def integrated_gradients(
-    model: HierGNNModel,
+    model: LynxECGModel,
     inputs: dict[str, Any],
     *,
     target_class: int,
@@ -47,7 +47,7 @@ def integrated_gradients(
     """Attribute the ``target_class`` logit of ``target_exam`` to input nodes.
 
     ``inputs`` is the keyword-argument dict accepted by
-    :meth:`HierGNNModel.forward` (``x``, ``edge_index``, ..., ``batch_size``).
+    :meth:`LynxECGModel.forward` (``x``, ``edge_index``, ..., ``batch_size``).
     Unknown keys are rejected.
     ``baseline`` defaults to an all-zeros node-feature tensor (a flat,
     origin-time reference beat); pass an explicit tensor of the same shape as

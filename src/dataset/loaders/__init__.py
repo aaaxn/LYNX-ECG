@@ -21,6 +21,8 @@ import numpy as np
 from dataset.sources import get_source_variant, resolve_source_path
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from config.models import AmplitudeNormalizationConfig, SignalFilterConfig
 
 
@@ -110,11 +112,14 @@ def get_loader(
     *,
     limit_exams: int | None = None,
     ptbxl_label_mapping: str = "superclass5",
+    packed_dir: Path | None = None,
 ) -> Iterable[ExamSample]:
     """Resolve and instantiate the loader for the given source/variant.
 
     ``ptbxl_label_mapping`` selects the PTB-XL label space; it is
     ignored by the CODE loaders, which carry the 6-class labels natively.
+    ``packed_dir`` is a pack of the CODE-100 records
+    (:func:`dataset.loaders.code100.write_pack`); other sources refuse it.
     """
     sv = get_source_variant(dataset_source, source_variant)
     path = resolve_source_path(dataset_source, source_variant)
@@ -126,7 +131,10 @@ def get_loader(
             root_dir=path,
             sampling_rate=sv.sampling_rate,
             limit_exams=limit_exams,
+            packed_dir=packed_dir,
         )
+    if packed_dir is not None:
+        raise ValueError(f"{sv.dataset_source}: only code100 reads a packed source")
 
     rate = sv.sampling_rate
     if rate is None:

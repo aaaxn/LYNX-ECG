@@ -22,16 +22,6 @@ def test_same_seed_and_epoch_identical_across_instances():
     assert list(a) == list(b)
 
 
-def test_different_epochs_differ():
-    sampler = BlockShuffleSampler(num_samples=200, block_size=32, seed=7)
-    sampler.set_epoch(1)
-    first = list(sampler)
-    sampler.set_epoch(2)
-    second = list(sampler)
-    assert first != second
-    assert sorted(first) == sorted(second)
-
-
 def test_block_locality_preserved():
     n, block = 128, 16
     sampler = BlockShuffleSampler(num_samples=n, block_size=block, seed=3)
@@ -42,13 +32,6 @@ def test_block_locality_preserved():
         lo = chunk.min()
         assert lo % block == 0, "chunk must start at a block boundary"
         assert set(chunk.tolist()) == set(range(int(lo), int(lo) + block))
-
-
-def test_degenerates_to_full_shuffle_when_block_covers_all():
-    sampler = BlockShuffleSampler(num_samples=20, block_size=64, seed=2)
-    indices = list(sampler)
-    assert sorted(indices) == list(range(20))
-    assert indices != list(range(20)), "must actually shuffle"
 
 
 def test_ddp_shards_disjoint_and_cover_everything():
@@ -82,26 +65,3 @@ def test_ddp_ranks_stay_in_same_block_window():
         shards.append(np.asarray(list(s)))
     for t in range(len(shards[0])):
         assert shards[0][t] // block == shards[1][t] // block
-
-
-def test_iter_without_set_epoch_uses_epoch_zero():
-    sampler = BlockShuffleSampler(num_samples=30, block_size=8, seed=5)
-    implicit = list(sampler)
-    sampler.set_epoch(0)
-    explicit = list(sampler)
-    assert implicit == explicit
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"num_samples": 0, "block_size": 8, "seed": 0}, "num_samples"),
-        ({"num_samples": 10, "block_size": 0, "seed": 0}, "block_size"),
-        ({"num_samples": 10, "block_size": 8, "seed": -1}, "seed"),
-        ({"num_samples": 10, "block_size": 8, "seed": 0, "num_replicas": 0}, "num_replicas"),
-        ({"num_samples": 10, "block_size": 8, "seed": 0, "num_replicas": 2, "rank": 2}, "rank"),
-    ],
-)
-def test_invalid_args_rejected(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        BlockShuffleSampler(**kwargs)

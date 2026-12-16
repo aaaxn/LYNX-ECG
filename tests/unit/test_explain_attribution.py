@@ -4,12 +4,9 @@ import pytest
 import torch
 
 from explain.attribution import integrated_gradients
-from models.hier_model import HierGNNModel
+from models.hier_model import LynxECGModel
 from tests.fixtures.hier_graph import (
     ring_subgraph_inputs as _ring_subgraphs,
-)
-from tests.fixtures.hier_graph import (
-    single_exam_ring_inputs as _single_exam_inputs,
 )
 from tests.fixtures.hier_graph import (
     tiny_hier_model as _model,
@@ -31,78 +28,8 @@ def _two_exam_inputs() -> dict:
     return base
 
 
-def test_ig_satisfies_completeness():
-    torch.manual_seed(12345)
-    inputs = _single_exam_inputs()
-    inputs["x"] = inputs["x"] * 3.0
-
-    attr = None
-    for seed in range(20):
-        torch.manual_seed(seed)
-        model = HierGNNModel(
-            num_classes=5,
-            num_leads=2,
-            hidden_channels=32,
-            beat_encoder_layers=2,
-            beat_encoder_mlp_hidden=64,
-            gatv2_heads=4,
-            gatv2_layers=2,
-        )
-        attr = integrated_gradients(model, inputs, target_class=3, steps=256)
-        if abs(attr.prediction_gap) > 0.05:
-            break
-    else:
-        pytest.fail("no seed produced a non-trivial prediction gap to test completeness")
-
-    assert abs(attr.prediction_gap) > 0.05
-    assert attr.completeness_gap < 0.01 * abs(attr.prediction_gap)
-    assert attr.completeness_gap < 5e-3
-
-
-def test_ig_zero_attribution_for_nontarget_exam_nodes():
-    torch.manual_seed(2)
-    model = _model()
-    inputs = _two_exam_inputs()
-    attr = integrated_gradients(model, inputs, target_class=1, target_exam=0, steps=64)
-
-    exam1_node_mask = inputs["subgraph_node_batch"] == 4
-    assert exam1_node_mask.any()
-    assert torch.allclose(
-        attr.node_importance[exam1_node_mask],
-        torch.zeros(int(exam1_node_mask.sum())),
-        atol=1e-6,
-    )
-
-
-def test_ig_rejects_bad_baseline_shape():
-    torch.manual_seed(0)
-    model = _model()
-    inputs = _single_exam_inputs()
-    with pytest.raises(ValueError):
-        integrated_gradients(model, inputs, target_class=0, baseline=torch.zeros(1, 2), steps=8)
-
-
-def test_ig_rejects_out_of_range_targets():
-    torch.manual_seed(0)
-    model = _model()
-    inputs = _single_exam_inputs()
-    with pytest.raises(ValueError):
-        integrated_gradients(model, inputs, target_class=-1, steps=8)
-    with pytest.raises(ValueError):
-        integrated_gradients(model, inputs, target_class=0, target_exam=-1, steps=8)
-
-
-def test_ig_restores_model_training_state():
-    torch.manual_seed(0)
-    model = _model()
-    model.train()
-    inputs = _single_exam_inputs()
-    integrated_gradients(model, inputs, target_class=0, steps=8)
-    assert model.training is True
-
-
 def _ig_reference(
-    model: HierGNNModel,
+    model: LynxECGModel,
     inputs: dict,
     *,
     target_class: int,

@@ -157,6 +157,7 @@ def build_run_summary(
         per_epoch = dict(pool)
     summary["sampling"] = {
         "mode": preset.sampling.mode,
+        "cyclic_ipw": bool(preset.sampling.cyclic_ipw),
         "pool": pool,
         "per_epoch": {"exams": per_epoch["n_pos"] + per_epoch["n_neg"], **per_epoch},
     }
@@ -285,11 +286,11 @@ def format_run_summary(summary: dict[str, Any]) -> str:
         "model",
         [
             (
-                f"HierGNNModel | hidden={m['hidden_channels']}  "
+                f"LynxECGModel | hidden={m['hidden_channels']}  "
                 f"beat_encoder={m['beat_encoder']['method']}  "
                 f"beat_encoder_layers={m['beat_encoder']['layers']}  "
-                f"gatv2_heads={m['gatv2_heads']}  gatv2_layers={m['gatv2_layers']}  "
-                f"edge_step={m['gatv2_edge_step_mode']}"
+                f"axial_layers={m['axial_layers']}  axial_lead_layers={m['axial_lead_layers']}  "
+                f"axial_heads={m['axial_heads']}"
                 + (f"  params={m['parameter_count']['total']:,}" if "parameter_count" in m else "")
             ),
         ],
@@ -298,10 +299,13 @@ def format_run_summary(summary: dict[str, Any]) -> str:
 
     samp = summary["sampling"]
     pool, epoch = samp["pool"], samp["per_epoch"]
-    description = {
-        "natural": "every train exam once per epoch",
-        "dynamic_pos_neg": "all positives + fresh negatives each epoch",
-    }[samp["mode"]]
+    if samp["mode"] == "dynamic_pos_neg" and samp.get("cyclic_ipw"):
+        description = "all positives + cyclic negative ring with exact IPW BCE"
+    else:
+        description = {
+            "natural": "every train exam once per epoch",
+            "dynamic_pos_neg": "all positives + fresh negatives each epoch",
+        }[samp["mode"]]
     section(
         "sampling",
         [

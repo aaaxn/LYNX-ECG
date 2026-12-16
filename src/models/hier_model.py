@@ -1,47 +1,57 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 import torch.nn as nn
-from torch.nn import functional as nn_func
-from torch_geometric.nn.aggr import AttentionalAggregation
-from torch_geometric.utils import softmax as group_softmax
 
 from config.vocabulary import BeatEncoder
-from models.heads import ClassificationHead
+from models.axial import (
+    EXTENDED_REGION_WINDOWS_S,
+    REGION_WINDOWS_S,
+    BeatLeadTransformer,
+    ClassQueryPool,
+    RegionalReadout,
+)
+from models.beat_graph_gps import (
+    NODE_GEOM_FEATURE_DIM,
+    BeatGraphGPS,
+    compute_node_geom_features,
+)
 from models.subgraph_encoder import SubgraphEncoder
-from models.supergraph_encoder import SupergraphEncoder
+from training.beat_timing import BEAT_FEATURE_NAMES
 
 
 @dataclass
 class AttentionMaps:
-    """Faithful, class-agnostic attention surfaced from one forward pass.
+    """Faithful attention surfaced from one forward pass.
 
     Fields (``B`` exams, ``L`` leads, ``N`` subgraphs = beats across leads):
 
-    - ``inter_lead`` ``[B, L]``: softmax weight per ``(exam, lead)`` from the
-      inter-lead pool, naming *which leads* the exam embedding is built from. Weights
-      sum to 1 over an exam's present leads; absent leads are 0. (An exam with no
-      present leads, which cannot arise from a real batch, yields a zero row.)
+    - ``inter_lead`` ``[B, L]``: mean of ``inter_lead_per_class`` over classes.
+      Weights sum to 1 over an exam's present leads; absent leads are 0.
+    - ``inter_lead_per_class`` ``[B, C, L]``: lead weights of each class query.
     - ``lead_present`` ``[B, L]`` bool: which ``(exam, lead)`` slots received any
-      subgraph (the mask the inter-lead softmax respects).
+      subgraph.
     - ``intra_lead_gate`` ``[N]``: attentional-pool gate weight per subgraph
-      within its ``(exam, lead)`` group, naming *which beats* within a lead matter.
-      Weights sum to 1 within each non-empty group.
-    - ``supergraph`` per GATv2 layer ``(edge_index [2, E], alpha [E, heads])``:
-      within-lead beat-to-beat attention.
-    - ``subgraph_exam`` / ``subgraph_lead`` ``[N]``: the index tensors needed to
-      map ``intra_lead_gate`` and ``supergraph`` node ids back to ``(exam, lead)``.
+      within its ``(exam, lead)`` group.
+    - ``supergraph``: empty list kept for explanation call-site compatibility.
+    - ``subgraph_exam`` / ``subgraph_lead`` ``[N]``: index tensors mapping
+      ``intra_lead_gate`` back to ``(exam, lead)``.
+    - ``intra_beat``: for ``beat_encoder='graph_gps'``, one ``[N, heads, K, K]``
+      tensor per layer giving intra-beat node-to-node attention weights; ``None``
+      for ``beat_encoder='gine'``.
     """
 
     inter_lead: torch.Tensor
     lead_present: torch.Tensor
     intra_lead_gate: torch.Tensor
-    supergraph: list[tuple[torch.Tensor, torch.Tensor]]
     subgraph_exam: torch.Tensor
     subgraph_lead: torch.Tensor
+    inter_lead_per_class: torch.Tensor | None = None
+    intra_beat: list[torch.Tensor] | None = None
+    supergraph: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
 
 
 @dataclass
@@ -50,17 +60,12 @@ class ModelOutput:
     attention: AttentionMaps | None = None
 
 
-def _gate_mlp(hidden_channels: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Linear(hidden_channels, max(hidden_channels // 2, 8)),
-        nn.ReLU(),
-        nn.Linear(max(hidden_channels // 2, 8), 1),
-    )
-
-
-class HierGNNModel(nn.Module):
+class LynxECGModel(nn.Module):
     """End-to-end hierarchical model for multi-label ECG classification.
 
+    Phase 1 embeds each beat visibility graph (``BeatGraphGPS`` or ``SubgraphEncoder``)
+    and pools nodes into one beat vector. Phase 2 and Phase 3 run ``BeatLeadTransformer``
+    over beats per lead and across the 12 leads, followed by ``ClassQueryPool``.
     The constructor arguments are captured verbatim in ``self.hparams``.
     """
 
@@ -71,17 +76,24 @@ class HierGNNModel(nn.Module):
         in_channels: int = 2,
         edge_dim: int = 2,
         hidden_channels: int = 128,
-        beat_encoder: BeatEncoder = "gine",
+        beat_encoder: BeatEncoder = "graph_gps",
         beat_encoder_layers: int = 3,
         beat_encoder_mlp_hidden: int = 256,
         beat_encoder_heads: int = 4,
         dropout: float = 0.10,
-        gatv2_heads: int = 4,
-        gatv2_layers: int = 2,
-        gatv2_max_edge_step: int = 1,
-        gatv2_edge_step_mode: str = "signed",
         head_hidden_multiplier: float = 0.5,
         head_dropout: float = 0.04,
+        node_rpeak_time: bool = True,
+        phase1_readout: str = "regional_v2",
+        axial_layers: int = 2,
+        axial_lead_layers: int = 1,
+        axial_heads: int = 4,
+        axial_dropout: float | None = None,
+        node_geom_features: bool | None = None,
+        beat_encoder_attn_dropout: float | None = None,
+        beat_encoder_layerscale_init: float | None = None,
+        beat_encoder_ffn_mult: float | None = None,
+        global_rhythm_features: bool | None = None,
     ) -> None:
         hparams = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         super().__init__()
@@ -89,79 +101,70 @@ class HierGNNModel(nn.Module):
         self.num_classes = num_classes
         self.num_leads = num_leads
         self.hidden_channels = hidden_channels
-
-        self.subgraph_encoder = SubgraphEncoder(
-            in_channels=in_channels,
-            hidden_channels=hidden_channels,
-            mlp_hidden=beat_encoder_mlp_hidden,
-            num_layers=beat_encoder_layers,
-            edge_dim=edge_dim,
-            dropout=dropout,
-            encoder=beat_encoder,
-            num_heads=beat_encoder_heads,
+        self.node_rpeak_time = node_rpeak_time
+        self.node_geom_features = bool(node_geom_features)
+        self.beat_timing = True
+        eff_in_channels = (
+            in_channels
+            + int(node_rpeak_time)
+            + (NODE_GEOM_FEATURE_DIM if self.node_geom_features else 0)
         )
-        self.supergraph_encoder = SupergraphEncoder(
+        self.subgraph_encoder: SubgraphEncoder | BeatGraphGPS
+        if beat_encoder == "graph_gps":
+            self.subgraph_encoder = BeatGraphGPS(
+                in_channels=eff_in_channels,
+                hidden_channels=hidden_channels,
+                mlp_hidden=beat_encoder_mlp_hidden,
+                num_layers=beat_encoder_layers,
+                edge_dim=edge_dim,
+                num_heads=beat_encoder_heads,
+                dropout=dropout,
+                attn_dropout=beat_encoder_attn_dropout,
+                layerscale_init=(
+                    0.1 if beat_encoder_layerscale_init is None else beat_encoder_layerscale_init
+                ),
+                ffn_mult=2.0 if beat_encoder_ffn_mult is None else beat_encoder_ffn_mult,
+            )
+        else:
+            self.subgraph_encoder = SubgraphEncoder(
+                in_channels=eff_in_channels,
+                hidden_channels=hidden_channels,
+                mlp_hidden=beat_encoder_mlp_hidden,
+                num_layers=beat_encoder_layers,
+                edge_dim=edge_dim,
+                dropout=dropout,
+                encoder=beat_encoder,
+            )
+        if phase1_readout == "regional":
+            self.regional_readout: RegionalReadout | None = RegionalReadout(
+                hidden_channels, windows=REGION_WINDOWS_S
+            )
+        elif phase1_readout == "regional_v2":
+            self.regional_readout = RegionalReadout(
+                hidden_channels, windows=EXTENDED_REGION_WINDOWS_S
+            )
+        elif phase1_readout == "mean":
+            self.regional_readout = None
+        else:
+            raise ValueError(f"unsupported phase1_readout: {phase1_readout!r}")
+
+        self.axial = BeatLeadTransformer(
             hidden_channels=hidden_channels,
-            num_heads=gatv2_heads,
-            num_layers=gatv2_layers,
-            max_edge_step=gatv2_max_edge_step,
-            edge_step_mode=gatv2_edge_step_mode,
             num_leads=num_leads,
-            dropout=dropout,
+            num_beat_features=len(BEAT_FEATURE_NAMES),
+            num_heads=axial_heads,
+            beat_layers=axial_layers,
+            lead_layers=axial_lead_layers,
+            dropout=dropout if axial_dropout is None else axial_dropout,
+            global_rhythm_features=bool(global_rhythm_features),
         )
-
-        self.intra_lead_pool = AttentionalAggregation(gate_nn=_gate_mlp(hidden_channels))
-        assert self.intra_lead_pool.gate_nn is not None
-        self.inter_lead_attn = nn.Sequential(
-            nn.Linear(hidden_channels, max(hidden_channels // 2, 8)),
-            nn.ReLU(),
-            nn.Linear(max(hidden_channels // 2, 8), 1),
-        )
-        self.head = ClassificationHead(
+        self.class_query_pool = ClassQueryPool(
             hidden_channels=hidden_channels,
             num_classes=num_classes,
+            num_heads=axial_heads,
             hidden_multiplier=head_hidden_multiplier,
             dropout=head_dropout,
         )
-
-    def _intra_lead_pool(
-        self,
-        super_emb: torch.Tensor,
-        subgraph_exam: torch.Tensor,
-        subgraph_lead: torch.Tensor,
-        batch_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``gate`` is re-derived with the *same* formula
-        :class:`AttentionalAggregation` uses internally (``softmax(gate_nn(x))``
-        grouped by ``(exam, lead)``). It is not exposed by the PyG module, so we
-        recompute it here rather than reaching into the module's internals.
-        """
-        flat_index = subgraph_exam * self.num_leads + subgraph_lead
-        dim_size = batch_size * self.num_leads
-        lead_emb_flat = self.intra_lead_pool(super_emb, flat_index, dim_size=dim_size)
-        lead_emb = lead_emb_flat.view(batch_size, self.num_leads, self.hidden_channels)
-
-        lead_present = torch.zeros(
-            (batch_size, self.num_leads), dtype=torch.bool, device=super_emb.device
-        )
-        lead_present.view(-1).index_fill_(0, flat_index, True)
-
-        gate_logits = self.intra_lead_pool.gate_nn(super_emb)
-        gate = group_softmax(gate_logits, flat_index, num_nodes=dim_size).squeeze(-1)
-        return lead_emb, lead_present, gate
-
-    def _inter_lead_pool(
-        self,
-        lead_emb: torch.Tensor,
-        lead_present: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        attn_logits = self.inter_lead_attn(lead_emb)
-        mask = lead_present.unsqueeze(-1)
-        attn_logits = attn_logits.masked_fill(~mask, float("-inf"))
-        attn_weights = nn_func.softmax(attn_logits, dim=1)
-        attn_weights = torch.nan_to_num(attn_weights, nan=0.0)
-        pooled = (attn_weights * lead_emb).sum(dim=1)
-        return pooled, attn_weights.squeeze(-1)
 
     def forward(
         self,
@@ -169,44 +172,84 @@ class HierGNNModel(nn.Module):
         edge_index: torch.Tensor,
         edge_attr: torch.Tensor,
         subgraph_node_batch: torch.Tensor,
-        super_edge_index: torch.Tensor,
-        super_edge_step: torch.Tensor,
-        subgraph_lead: torch.Tensor,
-        subgraph_exam: torch.Tensor,
-        batch_size: int,
+        super_edge_index: torch.Tensor | None = None,
+        super_edge_step: torch.Tensor | None = None,
+        subgraph_lead: torch.Tensor | None = None,
+        subgraph_exam: torch.Tensor | None = None,
+        batch_size: int = 1,
         subgraph_beat: torch.Tensor | None = None,
         return_attention: bool = False,
+        node_rpeak_t: torch.Tensor | None = None,
+        beat_feat: torch.Tensor | None = None,
+        beat_rpeak_t: torch.Tensor | None = None,
+        max_lead_beats: int | None = None,
+        max_beat_nodes: int | None = None,
     ) -> ModelOutput:
-        """Run the full hierarchy and return :class:`ModelOutput`.
+        """Run the full hierarchy and return :class:`ModelOutput`."""
+        del super_edge_index, super_edge_step, subgraph_beat
+        if subgraph_lead is None or subgraph_exam is None:
+            raise ValueError("subgraph_lead and subgraph_exam are required")
+        if node_rpeak_t is None or beat_feat is None or beat_rpeak_t is None:
+            raise ValueError("this model needs the beat timing inputs of the loader")
+        num_subgraphs = subgraph_lead.size(0)
+        node_in = x
+        if self.node_rpeak_time:
+            node_in = torch.cat([node_in, node_rpeak_t.unsqueeze(-1).to(x.dtype)], dim=-1)
+        if self.node_geom_features:
+            geom = compute_node_geom_features(x, node_rpeak_t, subgraph_node_batch)
+            node_in = torch.cat([node_in, geom], dim=-1)
 
-        ``return_attention`` is an opt-in explanation path: when set, the output
-        carries an :class:`AttentionMaps` with the inter-lead, intra-lead, and
-        supergraph attention the model used. It does not change the logits (in
-        eval mode).
-        """
-        subgraph_emb = self.subgraph_encoder(
-            x, edge_index, edge_attr, subgraph_node_batch, num_subgraphs=subgraph_lead.size(0)
-        )
+        intra_beat_attn: list[torch.Tensor] | None = None
+        if isinstance(self.subgraph_encoder, BeatGraphGPS):
+            if self.regional_readout is not None:
+                nodes, intra_beat_attn = self.subgraph_encoder.node_embeddings(
+                    node_in,
+                    edge_index,
+                    edge_attr,
+                    batch=subgraph_node_batch,
+                    num_subgraphs=num_subgraphs,
+                    node_rpeak_t=node_rpeak_t,
+                    node_y=x[:, 0],
+                    return_attention=return_attention,
+                    max_beat_nodes=max_beat_nodes,
+                )
+                subgraph_emb = self.regional_readout(
+                    nodes, node_rpeak_t, subgraph_node_batch, num_subgraphs
+                )
+            else:
+                subgraph_emb, intra_beat_attn = self.subgraph_encoder(
+                    node_in,
+                    edge_index,
+                    edge_attr,
+                    subgraph_node_batch,
+                    num_subgraphs=num_subgraphs,
+                    node_rpeak_t=node_rpeak_t,
+                    node_y=x[:, 0],
+                    return_attention=return_attention,
+                    max_beat_nodes=max_beat_nodes,
+                )
+        elif self.regional_readout is not None:
+            nodes = self.subgraph_encoder.node_embeddings(node_in, edge_index, edge_attr)
+            subgraph_emb = self.regional_readout(
+                nodes, node_rpeak_t, subgraph_node_batch, num_subgraphs
+            )
+        else:
+            subgraph_emb = self.subgraph_encoder(
+                node_in, edge_index, edge_attr, subgraph_node_batch, num_subgraphs=num_subgraphs
+            )
 
-        super_edge_attr = (
-            self.supergraph_encoder.embed_step(super_edge_step)
-            if super_edge_index.numel() > 0
-            else None
-        )
-        super_emb, supergraph_attn = self.supergraph_encoder(
+        lead_emb, lead_present, intra_gate = self.axial(
             subgraph_emb,
-            super_edge_index,
-            super_edge_attr,
+            beat_feat,
+            beat_rpeak_t,
             subgraph_lead,
+            subgraph_exam,
+            batch_size,
+            max_len=max_lead_beats,
         )
 
-        lead_emb, lead_present, intra_gate = self._intra_lead_pool(
-            super_emb, subgraph_exam, subgraph_lead, batch_size
-        )
-
-        exam_emb, inter_weights = self._inter_lead_pool(lead_emb, lead_present)
-
-        logits = self.head(exam_emb)
+        logits, per_class = self.class_query_pool(lead_emb, lead_present)
+        inter_weights = per_class.mean(dim=1)
 
         attention: AttentionMaps | None = None
         if return_attention:
@@ -214,9 +257,10 @@ class HierGNNModel(nn.Module):
                 inter_lead=inter_weights,
                 lead_present=lead_present,
                 intra_lead_gate=intra_gate,
-                supergraph=supergraph_attn,
                 subgraph_exam=subgraph_exam,
                 subgraph_lead=subgraph_lead,
+                inter_lead_per_class=per_class,
+                intra_beat=intra_beat_attn,
             )
 
         return ModelOutput(

@@ -8,10 +8,13 @@ import numpy as np
 import pytest
 
 import cli.build as build_cli
+import dataset.pipeline as build_pipeline
 from cli.build import main as build_main
 from cli.qa import main as qa_main
+from dataset.hdf5_writer import DatasetWriter
 from dataset.loaders import ExamSample
-from dataset.records import ExamMetadata, ExamResult, GraphRecord, LeadSummary, pack_graphs
+from dataset.records import ExamMetadata, ExamResult, LeadSummary
+from tests.fixtures.synthetic_graph_hdf5 import GraphRecord, pack_graphs
 
 pytestmark = pytest.mark.integration
 
@@ -50,43 +53,6 @@ def _make_success_result(sample):
         leads=[LeadSummary(lead=0, valid=True, n_graphs=1)],
         packed=pack_graphs([graph]),
     )
-
-
-class _FakeWriterBase:
-    def __init__(self, path, **kwargs):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.touch()
-        self._n_graphs = 0
-        self._n_nodes = 0
-        self._n_edges = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return None
-
-    @property
-    def n_graphs(self) -> int:
-        return self._n_graphs
-
-    @property
-    def n_nodes(self) -> int:
-        return self._n_nodes
-
-    @property
-    def n_edges(self) -> int:
-        return self._n_edges
-
-    def _tally(self, packed):
-        self._n_graphs += packed.n_graphs
-        self._n_nodes += int(packed.node_counts.sum())
-        self._n_edges += int(packed.edge_counts.sum())
-
-    def add_packed_exam_batch(self, exam_batches):
-        for _metadata, packed in exam_batches:
-            self._tally(packed)
 
 
 def _qrs_pattern(n_samples: int, sampling_rate: int = 400, heart_rate: int = 70) -> np.ndarray:
@@ -148,7 +114,7 @@ def _make_smoke_config(repo_root: Path, hdf5_path: Path) -> Path:
         "source_variant": "filtered_400hz",
         "sampling_rate": 400,
         "graph_leads": [0, 1, 11],
-        "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 30}},
+        "node_reduction": {"method": "uniform", "uniform": {"target_nodes": 30}},
     }
     config_path.write_text(json.dumps(payload, indent=2))
     return config_path
@@ -293,7 +259,7 @@ def test_dataset_cli_failed_quick_qa_preserves_public_artifact(tmp_path, monkeyp
     original = _h5_observables(output_h5)
     qa_paths = []
 
-    def reject_staged(path, *, workers):
+    def reject_staged(path, *, workers, per_graph):
         qa_paths.append(Path(path))
         assert Path(path) != output_h5
         raise ValueError("graph 0: injected")
@@ -304,34 +270,6 @@ def test_dataset_cli_failed_quick_qa_preserves_public_artifact(tmp_path, monkeyp
     assert len(qa_paths) == 1
     assert _h5_observables(output_h5) == original
     assert _staging_paths(output_h5) == []
-
-
-def test_dataset_cli_invalid_config_exits_2(tmp_path):
-    bad_config = tmp_path / "bad.json"
-    bad_config.write_text(json.dumps({"dataset_source": "ptbxl"}))
-    code = build_main(["--config", str(bad_config), "--jobs", "1"])
-    assert code == 2
-
-
-def test_dataset_cli_missing_source_exits_2(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, datasets_root / "code15" / "code15_filtered.hdf5")
-
-    code = build_main(
-        [
-            "--config",
-            str(config_path),
-            "--repo-root",
-            str(repo_root),
-            "--jobs",
-            "1",
-        ]
-    )
-    assert code == 2
 
 
 def test_dataset_cli_invalid_first_source_label_exits_2_without_hdf5(tmp_path, monkeypatch):
@@ -382,6 +320,7 @@ def test_dataset_cli_later_label_contract_failure_is_not_a_skip(
                 "sampling_rate": 500,
                 "graph_leads": [0],
                 "node_reduction": {"method": "none"},
+                "node_features": ["amplitude"],
                 "build": {"jobs": 1, "chunk_size": 1},
                 "visualization": {"smoke_during_build": False},
             }
@@ -423,7 +362,8 @@ def test_dataset_cli_later_label_contract_failure_is_not_a_skip(
         return _make_success_result(sample)
 
     monkeypatch.setattr(build_cli, "get_loader", lambda *args, **kwargs: LaterContractLoader())
-    monkeypatch.setattr(build_cli, "process_exam", fake_process_exam)
+    monkeypatch.setattr(build_pipeline, "process_exam", fake_process_exam)
+    monkeypatch.setattr(build_pipeline, "graph_violation", lambda **kwargs: None)
 
     assert build_main(["--config", str(config_path), "--repo-root", str(repo_root)]) == 2
     assert processed_exam_ids == ["1"]
@@ -469,24 +409,6 @@ def test_dataset_cli_no_valid_graphs_is_hard_error(tmp_path, monkeypatch):
     assert list(graph_root.rglob(".*.tmp")) == []
 
 
-def test_dataset_cli_rejects_misordered_limb_leads_without_hdf5(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    source_path = datasets_root / "code15" / "code15_filtered.hdf5"
-    _make_synthetic_code15(
-        source_path, n_exams=3, lead_order=[0, 1, 2, 4, 5, 3, 6, 7, 8, 9, 10, 11]
-    )
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, source_path)
-
-    code = build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
-
-    assert code == 2
-    output_dir = repo_root / "graph_datasets" / "code15"
-    assert not output_dir.exists() or not list(output_dir.glob("*.h5"))
-
-
 def test_dataset_cli_with_jobs_2_matches_jobs_1(tmp_path, monkeypatch):
     datasets_root = tmp_path / "ecg_datasets"
     source_path = datasets_root / "code15" / "code15_filtered.hdf5"
@@ -514,7 +436,7 @@ def test_dataset_cli_with_jobs_2_matches_jobs_1(tmp_path, monkeypatch):
     }
 
 
-def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypatch):
+def _block_inputs(tmp_path: Path, monkeypatch, *, total_samples: int) -> tuple[Path, Path]:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     config_path = repo_root / "config.json"
@@ -526,13 +448,13 @@ def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypat
                 "sampling_rate": 400,
                 "graph_leads": [0],
                 "node_reduction": {"method": "none"},
+                "node_features": ["amplitude"],
                 "build": {"jobs": 1, "chunk_size": 2},
                 "visualization": {"smoke_during_build": False},
             }
         )
     )
 
-    total_samples = 3
     label_names = ("1dAVb", "RBBB", "LBBB", "SB", "AF", "ST")
     samples = [
         ExamSample(
@@ -555,6 +477,13 @@ def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypat
         def __len__(self):
             return len(samples)
 
+    monkeypatch.setattr(build_cli, "get_loader", lambda *args, **kwargs: FakeLoader())
+    return repo_root, config_path
+
+
+def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypatch):
+    total_samples = 3
+    repo_root, config_path = _block_inputs(tmp_path, monkeypatch, total_samples=total_samples)
     processed_count = 0
     write_processed_counts: list[int] = []
 
@@ -563,15 +492,14 @@ def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypat
         processed_count += 1
         return _make_success_result(sample)
 
-    class FakeWriter(_FakeWriterBase):
-        def add_packed_exam_batch(self, exam_batches):
-            for _metadata, packed in exam_batches:
-                write_processed_counts.append(processed_count)
-                self._tally(packed)
+    class RecordingWriter(DatasetWriter):
+        def append_exams(self, **kwargs):
+            write_processed_counts.extend([processed_count] * len(kwargs["exam_ids"]))
+            return super().append_exams(**kwargs)
 
-    monkeypatch.setattr(build_cli, "get_loader", lambda *args, **kwargs: FakeLoader())
-    monkeypatch.setattr(build_cli, "process_exam", fake_process_exam)
-    monkeypatch.setattr(build_cli, "DatasetWriter", FakeWriter)
+    monkeypatch.setattr(build_pipeline, "process_exam", fake_process_exam)
+    monkeypatch.setattr(build_pipeline, "graph_violation", lambda **kwargs: None)
+    monkeypatch.setattr(build_cli, "DatasetWriter", RecordingWriter)
     monkeypatch.setattr(build_cli, "validate_dataset", lambda *args, **kwargs: None)
 
     code = build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])

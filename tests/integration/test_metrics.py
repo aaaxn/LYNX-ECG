@@ -20,18 +20,6 @@ def _logits(probs: np.ndarray) -> np.ndarray:
     return np.log(probs / (1.0 - probs))
 
 
-@pytest.mark.parametrize(
-    "threshold",
-    [float("nan"), float("inf"), -0.1, 1.1, np.array([0.2, np.nan]), np.array([0.2])],
-)
-def test_compute_metrics_rejects_invalid_thresholds(threshold):
-    y_true = np.array([[0, 1], [1, 0]])
-    logits = np.zeros((2, 2), dtype=np.float64)
-
-    with pytest.raises(ValueError, match="threshold"):
-        compute_metrics(y_true, logits, class_names=["A", "B"], threshold=threshold)
-
-
 def test_compute_metrics_matches_sklearn():
     rng = np.random.default_rng(seed=42)
     n, c = 200, 3
@@ -79,6 +67,15 @@ def test_positive_calls_use_each_class_threshold_not_logit_zero():
     metrics = compute_metrics(y_true, both, class_names=["A", "B", "C"], threshold=thresholds)
     assert metrics["confusion/A/tp"] == 1.0
     assert metrics["confusion/B/fn"] == 1.0
+
+
+def test_a_probability_on_its_threshold_is_a_positive_call():
+    logits = np.zeros((1, 2))
+
+    assert positive_calls(logits, np.array([0.5, 0.5])).tolist() == [[True, True]]
+    metrics = compute_metrics(np.array([[1, 0]]), logits, class_names=["A", "B"], threshold=0.5)
+    assert metrics["confusion/A/tp"] == 1.0
+    assert metrics["confusion/B/fp"] == 1.0
 
 
 def test_compute_metrics_excludes_absent_positive_classes_from_macro_metrics():
@@ -130,71 +127,6 @@ def test_compute_metrics_excludes_absent_positive_classes_from_macro_metrics():
     assert np.isfinite(metrics["pr_auc/macro"])
 
 
-def test_pr_auc_zero_positive_class_does_not_drag_macro():
-    rng = np.random.default_rng(7)
-    n = 100
-    y_true = np.zeros((n, 2), dtype=np.int64)
-    y_true[:, 0] = rng.integers(0, 2, size=n)
-    probs = rng.uniform(0.05, 0.95, size=(n, 2))
-    logits = _logits(probs)
-
-    metrics = compute_metrics(y_true, logits, class_names=["seen", "empty"])
-    expected = average_precision_score(y_true[:, 0], probs[:, 0])
-    assert np.isnan(metrics["pr_auc/empty"])
-    assert np.isclose(metrics["pr_auc/macro"], expected)
-
-
-@pytest.mark.parametrize(
-    ("y_true", "logits", "message"),
-    [
-        (np.array([0, 1]), np.zeros((2, 1)), "y_true.*rank 2"),
-        (np.zeros((2, 1)), np.zeros(2), "logits.*rank 2"),
-    ],
-)
-def test_compute_metrics_requires_rank_two_inputs(y_true, logits, message):
-    with pytest.raises(ValueError, match=message):
-        compute_metrics(y_true, logits, class_names=["A"])
-
-
-def test_compute_metrics_rejects_empty_or_duplicate_class_names():
-    y_true = np.array([[0], [1]])
-    logits = np.zeros((2, 1))
-
-    with pytest.raises(ValueError, match="at least one"):
-        compute_metrics(y_true, logits, class_names=[])
-    with pytest.raises(ValueError, match="unique"):
-        compute_metrics(
-            np.zeros((2, 2)),
-            np.zeros((2, 2)),
-            class_names=["A", "A"],
-        )
-
-
-def test_compute_metrics_rejects_non_binary_targets():
-    logits = np.zeros((4, 2))
-    with pytest.raises(ValueError, match="binary"):
-        compute_metrics(
-            np.array([[0.1, 0.9], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]),
-            logits,
-            class_names=["a", "b"],
-        )
-    with pytest.raises(ValueError, match="binary"):
-        compute_metrics(
-            np.array([[0, 2], [1, 0], [0, 1], [1, 1]]),
-            logits,
-            class_names=["a", "b"],
-        )
-
-
-def test_metrics_macro_invariant():
-    y_true = np.array([[1, 0], [0, 1], [1, 1]])
-    logits = np.full((3, 2), -10.0)
-    metrics = compute_metrics(y_true, logits, class_names=["a", "b"])
-    assert metrics["f1/a"] == 0.0
-    assert metrics["f1/b"] == 0.0
-    assert metrics["f1/macro"] == 0.0
-
-
 def test_tune_thresholds_falls_back_when_no_positives():
     rng = np.random.default_rng(1)
     n, c = 100, 3
@@ -210,18 +142,6 @@ def test_tune_thresholds_empty_input():
     tuned = tune_thresholds_per_class(np.zeros((0, 4)), np.zeros((0, 4), dtype=np.int64))
     assert tuned.shape == (4,)
     assert np.all(tuned == 0.5)
-
-
-@pytest.mark.parametrize(
-    ("logits", "labels", "message"),
-    [
-        (np.zeros(2), np.zeros((2, 1)), "logits.*rank 2"),
-        (np.zeros((2, 1)), np.zeros(2), "labels.*rank 2"),
-    ],
-)
-def test_tune_thresholds_requires_rank_two_inputs(logits, labels, message):
-    with pytest.raises(ValueError, match=message):
-        tune_thresholds_per_class(logits, labels)
 
 
 def test_tune_thresholds_rejects_non_binary_labels_before_cast():

@@ -92,33 +92,27 @@ ORDERING_RULES: tuple[OrderingRule, ...] = (
     OrderingRule("t_onset", "t_offset", DelineationFailureReason.T_ONSET_NOT_BEFORE_T_OFFSET),
 )
 
-_REGION_RULES: dict[ECGRegion, tuple[tuple[str, ...], frozenset[DelineationFailureReason]]] = {
+_REGION_RULES: dict[ECGRegion, tuple[tuple[str, ...], tuple[DelineationFailureReason, ...]]] = {
     ECGRegion.PR: (
         ("p_onset", "qrs_onset"),
-        frozenset(
-            {
-                DelineationFailureReason.P_ONSET_NOT_BEFORE_QRS_ONSET,
-                DelineationFailureReason.QRS_ONSET_NOT_BEFORE_R_PEAK,
-            }
+        (
+            DelineationFailureReason.P_ONSET_NOT_BEFORE_QRS_ONSET,
+            DelineationFailureReason.QRS_ONSET_NOT_BEFORE_R_PEAK,
         ),
     ),
     ECGRegion.QRS: (
         ("qrs_onset", "qrs_offset"),
-        frozenset(
-            {
-                DelineationFailureReason.QRS_ONSET_NOT_BEFORE_R_PEAK,
-                DelineationFailureReason.QRS_OFFSET_NOT_AFTER_R_PEAK,
-            }
+        (
+            DelineationFailureReason.QRS_ONSET_NOT_BEFORE_R_PEAK,
+            DelineationFailureReason.QRS_OFFSET_NOT_AFTER_R_PEAK,
         ),
     ),
     ECGRegion.T: (
         ("t_onset", "t_offset"),
-        frozenset(
-            {
-                DelineationFailureReason.T_ONSET_NOT_AFTER_R_PEAK,
-                DelineationFailureReason.T_ONSET_NOT_BEFORE_T_OFFSET,
-                DelineationFailureReason.QRS_OFFSET_NOT_BEFORE_T_ONSET,
-            }
+        (
+            DelineationFailureReason.T_ONSET_NOT_AFTER_R_PEAK,
+            DelineationFailureReason.T_ONSET_NOT_BEFORE_T_OFFSET,
+            DelineationFailureReason.QRS_OFFSET_NOT_BEFORE_T_ONSET,
         ),
     ),
 }
@@ -173,7 +167,7 @@ def region_availability(
     values = _landmark_values(landmarks, r_peak_sample=r_peak_sample)
     violated = frozenset(ordering_violations(landmarks, r_peak_sample=r_peak_sample))
     return {
-        region: all(values[name] is not None for name in required) and not (violated & blocking)
+        region: all(values[name] is not None for name in required) and violated.isdisjoint(blocking)
         for region, (required, blocking) in _REGION_RULES.items()
     }
 
@@ -223,52 +217,23 @@ class _WaveField:
     out_of_signal: DelineationFailureReason
 
 
-_WAVE_FIELDS = (
+_WAVE_FIELDS = tuple(
     _WaveField(
-        "p_onset",
-        "ECG_P_Onsets",
-        DelineationFailureReason.MISSING_P_ONSET_OUTPUT,
-        DelineationFailureReason.P_ONSET_OUTPUT_LENGTH_MISMATCH,
-        DelineationFailureReason.MISSING_P_ONSET,
-        DelineationFailureReason.INVALID_P_ONSET_SAMPLE,
-        DelineationFailureReason.P_ONSET_OUT_OF_SIGNAL,
-    ),
-    _WaveField(
-        "qrs_onset",
-        "ECG_R_Onsets",
-        DelineationFailureReason.MISSING_QRS_ONSET_OUTPUT,
-        DelineationFailureReason.QRS_ONSET_OUTPUT_LENGTH_MISMATCH,
-        DelineationFailureReason.MISSING_QRS_ONSET,
-        DelineationFailureReason.INVALID_QRS_ONSET_SAMPLE,
-        DelineationFailureReason.QRS_ONSET_OUT_OF_SIGNAL,
-    ),
-    _WaveField(
-        "qrs_offset",
-        "ECG_R_Offsets",
-        DelineationFailureReason.MISSING_QRS_OFFSET_OUTPUT,
-        DelineationFailureReason.QRS_OFFSET_OUTPUT_LENGTH_MISMATCH,
-        DelineationFailureReason.MISSING_QRS_OFFSET,
-        DelineationFailureReason.INVALID_QRS_OFFSET_SAMPLE,
-        DelineationFailureReason.QRS_OFFSET_OUT_OF_SIGNAL,
-    ),
-    _WaveField(
-        "t_onset",
-        "ECG_T_Onsets",
-        DelineationFailureReason.MISSING_T_ONSET_OUTPUT,
-        DelineationFailureReason.T_ONSET_OUTPUT_LENGTH_MISMATCH,
-        DelineationFailureReason.MISSING_T_ONSET,
-        DelineationFailureReason.INVALID_T_ONSET_SAMPLE,
-        DelineationFailureReason.T_ONSET_OUT_OF_SIGNAL,
-    ),
-    _WaveField(
-        "t_offset",
-        "ECG_T_Offsets",
-        DelineationFailureReason.MISSING_T_OFFSET_OUTPUT,
-        DelineationFailureReason.T_OFFSET_OUTPUT_LENGTH_MISMATCH,
-        DelineationFailureReason.MISSING_T_OFFSET,
-        DelineationFailureReason.INVALID_T_OFFSET_SAMPLE,
-        DelineationFailureReason.T_OFFSET_OUT_OF_SIGNAL,
-    ),
+        name=name,
+        neurokit_key=key,
+        missing_output=DelineationFailureReason(f"missing_{name}_output"),
+        length_mismatch=DelineationFailureReason(f"{name}_output_length_mismatch"),
+        missing_value=DelineationFailureReason(f"missing_{name}"),
+        invalid_value=DelineationFailureReason(f"invalid_{name}_sample"),
+        out_of_signal=DelineationFailureReason(f"{name}_out_of_signal"),
+    )
+    for name, key in (
+        ("p_onset", "ECG_P_Onsets"),
+        ("qrs_onset", "ECG_R_Onsets"),
+        ("qrs_offset", "ECG_R_Offsets"),
+        ("t_onset", "ECG_T_Onsets"),
+        ("t_offset", "ECG_T_Offsets"),
+    )
 )
 
 _PROMINENCE_KWARGS = frozenset(
@@ -351,11 +316,10 @@ def adapt_neurokit_waves(
     peaks = _stored_r_peaks(r_peak_samples, signal_length=signal_length)
     n_beats = peaks.size
 
-    values_by_field: dict[str, Any | None] = {}
+    aligned: list[tuple[_WaveField, Any]] = []
     sequence_reasons: list[DelineationFailureReason] = []
     for field in _WAVE_FIELDS:
         if field.neurokit_key not in waves:
-            values_by_field[field.name] = None
             sequence_reasons.append(field.missing_output)
             continue
         values = waves[field.neurokit_key]
@@ -364,19 +328,15 @@ def adapt_neurokit_waves(
         except TypeError:
             length = -1
         if length != n_beats:
-            values_by_field[field.name] = None
             sequence_reasons.append(field.length_mismatch)
             continue
-        values_by_field[field.name] = values
+        aligned.append((field, values))
 
     beats: list[BeatDelineation] = []
     for beat_idx, r_peak in enumerate(peaks):
         reasons = list(sequence_reasons)
         samples: dict[str, int] = {}
-        for field in _WAVE_FIELDS:
-            values = values_by_field[field.name]
-            if values is None:
-                continue
+        for field, values in aligned:
             sample, reason = _sample_value(
                 values[beat_idx], field=field, signal_length=signal_length
             )

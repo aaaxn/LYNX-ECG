@@ -19,16 +19,26 @@ pytestmark = pytest.mark.integration
 def _assert_equal_to_collation(batch: HierBatch, ds: ExamGraphDataset, items: list[int]) -> None:
     reference = Batch.from_data_list([ds[i] for i in items])
     assert batch.num_graphs == reference.num_graphs
+    groups = torch.stack([reference.subgraph_exam, reference.subgraph_lead], dim=1)
+    _, beats_per_lead = torch.unique(groups, dim=0, return_counts=True)
+    assert batch.max_lead_beats == int(beats_per_lead.max())
     for field in dataclasses.fields(batch):
-        if field.name == "num_graphs":
+        if field.name in ("num_graphs", "max_lead_beats"):
             continue
-        got, want = getattr(batch, field.name), getattr(reference, field.name)
+        got = getattr(batch, field.name)
+        if got is None:
+            assert field.name not in reference, field.name
+            continue
+        want = getattr(reference, field.name)
         assert got.dtype == want.dtype, field.name
         assert torch.equal(got, want), field.name
 
 
-def test_packed_batches_equal_pyg_collation_of_the_items(tmp_path) -> None:
-    ds = ExamGraphDataset(build_tiny_hdf5(tmp_path), exam_indices=[2, 0, 1], num_leads=2)
+@pytest.mark.parametrize("beat_timing", [False, True])
+def test_packed_batches_equal_pyg_collation_of_the_items(tmp_path, beat_timing: bool) -> None:
+    ds = ExamGraphDataset(
+        build_tiny_hdf5(tmp_path), exam_indices=[2, 0, 1], num_leads=2, beat_timing=beat_timing
+    )
     assert ds.packed
     for items in ([0, 1, 2], [2, 0], [1], [-1, 0]):
         packed = ds.__getitems__(items)
@@ -36,8 +46,16 @@ def test_packed_batches_equal_pyg_collation_of_the_items(tmp_path) -> None:
         _assert_equal_to_collation(packed.to("cpu"), ds, items)
 
 
-def test_loader_yields_the_batches_of_the_sampler_order(tmp_path) -> None:
-    ds = ExamGraphDataset(build_tiny_hdf5(tmp_path), exam_indices=[0, 1, 2], num_leads=2)
+@pytest.mark.parametrize(
+    "beat_timing",
+    [
+        False,
+    ],
+)
+def test_loader_yields_the_batches_of_the_sampler_order(tmp_path, beat_timing: bool) -> None:
+    ds = ExamGraphDataset(
+        build_tiny_hdf5(tmp_path), exam_indices=[0, 1, 2], num_leads=2, beat_timing=beat_timing
+    )
     order = [2, 0, 1]
     batches = list(exam_loader(ds, batch_size=2, sampler=order, num_workers=0))
     assert [b.to("cpu").num_graphs for b in batches] == [2, 1]

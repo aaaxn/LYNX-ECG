@@ -5,7 +5,6 @@ from pydantic import ValidationError
 
 from explain.delineation import DelineationFailureReason
 from explain.delineation_qc import (
-    DelineationQCConfig,
     DelineationRecord,
     build_qc_summary,
     select_review_sample,
@@ -13,28 +12,6 @@ from explain.delineation_qc import (
 from explain.ecg_taxonomy import ECGRegion
 
 pytestmark = pytest.mark.unit
-
-
-def _config_payload() -> dict:
-    return {
-        "prominence": {
-            "max_qrs_interval": 250,
-            "max_pr_interval": 500,
-            "max_r_rise_time": 200,
-            "typical_st_segment": 150,
-            "max_p_basepoint_interval": 100,
-            "max_r_basepoint_interval": 250,
-            "max_t_basepoint_interval": 200,
-        },
-        "selected_prominence_candidate": "pathology_permissive",
-        "selection_rationale": "Selected from delineation-only coverage and duration QC.",
-        "duration_flag_ranges_ms": {
-            "pr": {"minimum": 60.0, "maximum": 600.0},
-            "qrs": {"minimum": 30.0, "maximum": 300.0},
-            "t": {"minimum": 40.0, "maximum": 500.0},
-        },
-        "review_sample": {"exams_per_class": 1, "beats_per_exam": 2},
-    }
 
 
 def _record(
@@ -90,17 +67,6 @@ def _record(
         warning_messages=[],
         error_detail=None,
     )
-
-
-def test_delineation_qc_config_is_strict_and_requires_selected_candidate():
-    config = DelineationQCConfig.model_validate(_config_payload())
-
-    assert config.prominence.max_pr_interval == 500
-
-    missing = _config_payload()
-    missing["selected_prominence_candidate"] = ""
-    with pytest.raises(ValidationError, match="selected_prominence_candidate"):
-        DelineationQCConfig.model_validate(missing)
 
 
 def test_delineation_record_allows_no_positive_morphology_and_rejects_duplicates():

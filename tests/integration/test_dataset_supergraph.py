@@ -67,17 +67,6 @@ def test_dataset_rejects_num_leads_mismatch(tmp_path):
         ExamGraphDataset(h5_path, exam_indices=[0], num_leads=1)
 
 
-def test_dataset_uses_python_integer_index_semantics(tmp_path):
-    h5_path = _build_tiny_h5(tmp_path)
-    ds = ExamGraphDataset(h5_path, exam_indices=[0, 1], num_leads=2)
-
-    assert ds[np.int64(0)].subgraph_lead.numel() == 6
-    with pytest.raises(TypeError):
-        ds[0.5]
-    with pytest.raises(TypeError):
-        ds[np.float64(0)]
-
-
 def test_dataset_rejects_later_exam_graph_local_edge_corruption(tmp_path):
     h5_path = _build_tiny_h5(tmp_path)
     with h5py.File(h5_path, "r+") as f:
@@ -219,6 +208,25 @@ def test_graph_index_arrays_build_exact_boundaries_with_chunked_runs(tmp_path):
     np.testing.assert_array_equal(arrays.exam_to_graph_end, expected_ends)
     np.testing.assert_array_equal(starts, expected_starts)
     np.testing.assert_array_equal(ends, expected_ends)
+
+
+@pytest.mark.parametrize(
+    ("owners", "message"),
+    (
+        ([1, 0, 2**63 - 1, -1], f"graph_exam_index[2]={2**63 - 1} is outside [0, 3)"),
+        ([0, 2, 1, 0], "graph_exam_index must be non-decreasing (decreases at graph 2: 2 -> 1)"),
+        (
+            [0, 0, 2, 2],
+            "graph_exam_index must cover every exam in [0, 3); first missing exam index 1",
+        ),
+    ),
+)
+def test_graph_exam_boundaries_prioritize_errors_across_chunks(tmp_path, owners, message):
+    with h5py.File(tmp_path / "owners.h5", "w") as f:
+        index = f.create_dataset("graph_exam_index", data=owners, dtype=np.int64)
+        with pytest.raises(ValueError) as exc:
+            graph_exam_boundaries(index, num_exams=3, chunk_size=2)
+    assert str(exc.value) == message
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,4 @@
-"""Efficiency quantification for a HierGNNModel checkpoint.
+"""Efficiency quantification for a LynxECGModel checkpoint.
 
 FLOPs count only the ATen linear ops that ``FlopCounterMode`` sees, so they are
 a lower bound.
@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from training.efficiency import (
     count_parameters,
@@ -28,6 +30,73 @@ def _divider(title: str = "", width: int = 72) -> str:
     return "─" * width
 
 
+def _format_source_sr(source_sr: int | Sequence[int]) -> str:
+    """Format scalar or mixed-rate ``source_sampling_rate_hz`` for CLI output."""
+    if isinstance(source_sr, Sequence) and not isinstance(source_sr, (str, bytes)):
+        rates = "/".join(str(int(r)) for r in source_sr)
+        return f"mixed-rate ({rates} Hz)"
+    return f"{int(source_sr)} Hz"
+
+
+def _format_graph_reduction_section(red_stats: dict[str, Any]) -> list[str]:
+    """Render Section 2 (GRAPH REDUCTION) lines for scalar or mixed-rate datasets."""
+    n_graphs = int(red_stats["n_graphs"])
+    target_sr = int(red_stats["target_sampling_rate_hz"])
+    source_sr_label = _format_source_sr(red_stats["source_sampling_rate_hz"])
+    orig = red_stats["original_nodes_per_beat"]
+    reduced = red_stats["reduced_nodes_per_beat"]
+    rd_r = red_stats["reduction_fraction_resampled"]
+    rt_r = red_stats["retained_fraction_resampled"]
+    rd_n = red_stats["reduction_fraction_native"]
+    rt_n = red_stats["retained_fraction_native"]
+    epb = red_stats["edges_per_beat"]
+    npe = red_stats["nodes_per_exam"]
+    epe = red_stats["edges_per_exam"]
+
+    return [
+        f"  graphs (beats) in dataset  : {n_graphs:,}",
+        f"  exams  in dataset          : {int(red_stats['n_exams']):,}",
+        f"  post-resample rate         : {target_sr} Hz",
+        f"  native source rate         : {source_sr_label}",
+        f"\n  {'metric':<48}  {'mean':>8}  {'median':>8}  {'std':>8}",
+        f"  {'─' * 78}",
+        (
+            f"  {f'original nodes/beat ({target_sr} Hz, post-resample, pre-TP)':<48}"
+            f"  {orig['mean']:>8.1f}  {orig['median']:>8.1f}  {orig['std']:>8.1f}"
+        ),
+        (
+            f"  {'reduced nodes/beat (post-TP)':<48}"
+            f"  {reduced['mean']:>8.1f}  {reduced['median']:>8.1f}  {reduced['std']:>8.1f}"
+        ),
+        (
+            f"  {f'nodes REMOVED vs {target_sr} Hz post-resample (sparsity)':<48}"
+            f"  {rd_r['mean']:>8.4f}  {rd_r['median']:>8.4f}  {rd_r['std']:>8.4f}"
+        ),
+        (
+            f"  {f'  nodes KEPT vs {target_sr} Hz post-resample (retained)':<48}"
+            f"  {rt_r['mean']:>8.4f}  {rt_r['median']:>8.4f}  {rt_r['std']:>8.4f}"
+        ),
+        (
+            f"  {f'nodes REMOVED vs native {source_sr_label} (sparsity)':<48}"
+            f"  {rd_n['mean']:>8.4f}  {rd_n['median']:>8.4f}  {rd_n['std']:>8.4f}"
+        ),
+        (
+            f"  {f'  nodes KEPT vs native {source_sr_label} (retained)':<48}"
+            f"  {rt_n['mean']:>8.4f}  {rt_n['median']:>8.4f}  {rt_n['std']:>8.4f}"
+        ),
+        (
+            f"\n  C1 headline: {rd_r['mean'] * 100:.1f}% removed vs {target_sr} Hz post-resample,"
+            f" {rd_n['mean'] * 100:.1f}% removed vs native {source_sr_label}"
+        ),
+        f"  {'edges/beat':<48}  {epb['mean']:>8.1f}  {epb['median']:>8.1f}  {epb['std']:>8.1f}",
+        (
+            f"  {'nodes/exam (reduced)':<48}"
+            f"  {npe['mean']:>8.1f}  {npe['median']:>8.1f}  {npe['std']:>8.1f}"
+        ),
+        f"  {'edges/exam':<48}  {epe['mean']:>8.1f}  {epe['median']:>8.1f}  {epe['std']:>8.1f}",
+    ]
+
+
 def _positive_int(value: str) -> int:
     n = int(value)
     if n < 1:
@@ -44,7 +113,7 @@ def _non_negative_int(value: str) -> int:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Efficiency quantification for a HierGNNModel checkpoint."
+        description="Efficiency quantification for a LynxECGModel checkpoint."
     )
     ap.add_argument("--ckpt", type=Path, required=True, help="Path to checkpoint .pt file.")
     ap.add_argument(
@@ -125,66 +194,8 @@ def main() -> None:
 
         print(f"\n{_divider('2. GRAPH REDUCTION')}")
         red_stats = graph_reduction_stats(dataset)
-        n_graphs = int(red_stats["n_graphs"])
-        target_sr = int(red_stats["target_sampling_rate_hz"])
-        source_sr = int(red_stats["source_sampling_rate_hz"])
-        print(f"  graphs (beats) in dataset  : {n_graphs:,}")
-        print(f"  exams  in dataset          : {int(red_stats['n_exams']):,}")
-        print(f"  post-resample rate         : {target_sr} Hz")
-        print(f"  native source rate         : {source_sr} Hz")
-
-        orig = red_stats["original_nodes_per_beat"]
-        reduced = red_stats["reduced_nodes_per_beat"]
-        print(f"\n  {'metric':<48}  {'mean':>8}  {'median':>8}  {'std':>8}")
-        print(f"  {'─' * 78}")
-        print(
-            f"  {f'original nodes/beat ({target_sr} Hz, post-resample, pre-TP)':<48}"
-            f"  {orig['mean']:>8.1f}  {orig['median']:>8.1f}  {orig['std']:>8.1f}"
-        )
-        print(
-            f"  {'reduced nodes/beat (post-TP)':<48}"
-            f"  {reduced['mean']:>8.1f}  {reduced['median']:>8.1f}  {reduced['std']:>8.1f}"
-        )
-
-        rd_r = red_stats["reduction_fraction_resampled"]
-        rt_r = red_stats["retained_fraction_resampled"]
-        rd_n = red_stats["reduction_fraction_native"]
-        rt_n = red_stats["retained_fraction_native"]
-
-        print(
-            f"  {f'nodes REMOVED vs {target_sr} Hz post-resample (sparsity)':<48}"
-            f"  {rd_r['mean']:>8.4f}  {rd_r['median']:>8.4f}  {rd_r['std']:>8.4f}"
-        )
-        print(
-            f"  {f'  nodes KEPT vs {target_sr} Hz post-resample (retained)':<48}"
-            f"  {rt_r['mean']:>8.4f}  {rt_r['median']:>8.4f}  {rt_r['std']:>8.4f}"
-        )
-        print(
-            f"  {f'nodes REMOVED vs native {source_sr} Hz (sparsity)':<48}"
-            f"  {rd_n['mean']:>8.4f}  {rd_n['median']:>8.4f}  {rd_n['std']:>8.4f}"
-        )
-        print(
-            f"  {f'  nodes KEPT vs native {source_sr} Hz (retained)':<48}"
-            f"  {rt_n['mean']:>8.4f}  {rt_n['median']:>8.4f}  {rt_n['std']:>8.4f}"
-        )
-        print(
-            f"\n  C1 headline: {rd_r['mean'] * 100:.1f}% removed vs {target_sr} Hz post-resample,"
-            f" {rd_n['mean'] * 100:.1f}% removed vs native {source_sr} Hz"
-        )
-
-        epb = red_stats["edges_per_beat"]
-        npe = red_stats["nodes_per_exam"]
-        epe = red_stats["edges_per_exam"]
-        print(
-            f"  {'edges/beat':<48}  {epb['mean']:>8.1f}  {epb['median']:>8.1f}  {epb['std']:>8.1f}"
-        )
-        print(
-            f"  {'nodes/exam (reduced)':<48}"
-            f"  {npe['mean']:>8.1f}  {npe['median']:>8.1f}  {npe['std']:>8.1f}"
-        )
-        print(
-            f"  {'edges/exam':<48}  {epe['mean']:>8.1f}  {epe['median']:>8.1f}  {epe['std']:>8.1f}"
-        )
+        for line in _format_graph_reduction_section(red_stats):
+            print(line)
         results["graph_reduction"] = red_stats
 
         print(f"\n{_divider('3. LATENCY (batch_size=1)')}")

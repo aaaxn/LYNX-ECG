@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import math
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 from typing import Annotated, Literal, Self, cast
 
 import h5py
 import numpy as np
 import torch
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
 import explain.factorial_aggregation as factorial_aggregation
 from dataset.schema import decode_vlen_str
 from ecg_artifact_io import staged_artifact
+from explain._prominence import records_by_exam, validate_seed
+from explain._report import ReportModel
 from explain.coalition import (
     EIGHT_STATE_ORDER,
     FACTORIAL_TERM_ORDER,
@@ -24,7 +26,6 @@ from explain.common_support import (
     RegionDefinitionMethod,
     prominence_support_intervals_for_exam,
 )
-from explain.delineation_qc import DelineationRecord
 from explain.delineation_workflow import DelineationQCReport
 from explain.ecg_taxonomy import (
     MORPHOLOGY_CLASSES,
@@ -33,13 +34,12 @@ from explain.ecg_taxonomy import (
     ECGRegion,
     OutputScale,
 )
-from explain.ecg_timing import exam_timing
+from explain.ecg_timing import _indexed_timing
 from explain.region_intervention import graph_local_region_masks
-from models.hier_model import HierGNNModel
+from models.hier_model import LynxECGModel
 from training.dataset import ExamGraphDataset
 from training.hdf5_meta import HDF5Meta
 from training.inference import single_exam_inputs
-from training.run_summary import read_preset_snapshot_seed
 
 SCALE_ORDER = factorial_aggregation.SCALE_ORDER
 SUPPORT_VIEW_ORDER = (
@@ -52,10 +52,8 @@ SupportView = Literal[
 ]
 
 
-class ProminenceFactorialExamResult(BaseModel):
+class ProminenceFactorialExamResult(ReportModel):
     """One positive exam paired across the three region definitions."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     exam_index: Annotated[int, Field(ge=0)]
     exam_id: Annotated[str, Field(min_length=1)]
@@ -84,10 +82,8 @@ class ProminenceFactorialExamResult(BaseModel):
         return self
 
 
-class ProminenceFactorialClassResult(BaseModel):
+class ProminenceFactorialClassResult(ReportModel):
     """Factorial exam results for one morphology-positive cohort."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     class_name: Annotated[str, Field(min_length=1)]
     class_index: Annotated[int, Field(ge=0)]
@@ -103,14 +99,12 @@ class ProminenceFactorialClassResult(BaseModel):
         ):
             raise ValueError("Prominence factorial class counts disagree with exam records")
         indices = [exam.exam_index for exam in self.exams]
-        if indices != sorted(indices) or len(indices) != len(set(indices)):
+        if indices != sorted(set(indices)):
             raise ValueError("Prominence factorial exams must be sorted and unique")
         return self
 
 
-class ProminenceFactorialSeedRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ProminenceFactorialSeedRun(ReportModel):
     seed: Annotated[int, Field(ge=0)]
     checkpoint_path: str
     selected_prominence_candidate: Annotated[str, Field(min_length=1)]
@@ -124,14 +118,12 @@ class ProminenceFactorialSeedRun(BaseModel):
         return self
 
 
-class SegmentMainEffectContrastSummary(BaseModel):
+class SegmentMainEffectContrastSummary(ReportModel):
     """Paired contrast and data-derived equivalence-margin bound for two segments.
 
     The margin is the smallest symmetric margin around zero containing the pointwise 95%
     bootstrap interval.
     """
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     class_name: str
     support_view: SupportView
@@ -168,9 +160,7 @@ class SegmentMainEffectContrastSummary(BaseModel):
         return self
 
 
-class ProminenceSupportFactorialReport(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ProminenceSupportFactorialReport(ReportModel):
     seed_order: list[int]
     runs: list[ProminenceFactorialSeedRun]
     class_order: list[str]
@@ -204,105 +194,41 @@ class ProminenceSupportFactorialReport(BaseModel):
             [result.class_name for result in run.classes] != self.class_order for run in self.runs
         ):
             raise ValueError("all runs must share the declared class order")
-        expected_summary_keys = [
-            (class_name, support_view, method, scale, term)
-            for class_name in self.class_order
-            for support_view in SUPPORT_VIEW_ORDER
-            for method in PROMINENCE_SUPPORT_METHOD_ORDER
-            for scale in SCALE_ORDER
-            for term in FACTORIAL_TERM_ORDER
+        methods = PROMINENCE_SUPPORT_METHOD_ORDER
+        classes, views = self.class_order, SUPPORT_VIEW_ORDER
+        summary_keys = [
+            (row.class_name, row.support_view, row.method, row.scale, row.term)
+            for row in self.summaries
         ]
-        actual_summary_keys = [
-            (summary.class_name, summary.support_view, summary.method, summary.scale, summary.term)
-            for summary in self.summaries
-        ]
-        if actual_summary_keys != expected_summary_keys:
+        if summary_keys != list(
+            product(classes, views, methods, SCALE_ORDER, FACTORIAL_TERM_ORDER)
+        ):
             raise ValueError("factorial summaries require canonical identities and order")
-        expected_method_keys = [
-            (class_name, support_view, method_a, method_b, scale, term)
-            for class_name in self.class_order
-            for support_view in SUPPORT_VIEW_ORDER
-            for method_a, method_b in combinations(PROMINENCE_SUPPORT_METHOD_ORDER, 2)
-            for scale in SCALE_ORDER
-            for term in FACTORIAL_TERM_ORDER
+        method_keys = [
+            (row.class_name, row.support_view, (row.method_a, row.method_b), row.scale, row.term)
+            for row in self.paired_method_contrasts
         ]
-        actual_method_keys = [
-            (
-                contrast.class_name,
-                contrast.support_view,
-                contrast.method_a,
-                contrast.method_b,
-                contrast.scale,
-                contrast.term,
-            )
-            for contrast in self.paired_method_contrasts
-        ]
-        if actual_method_keys != expected_method_keys:
+        if method_keys != list(
+            product(classes, views, combinations(methods, 2), SCALE_ORDER, FACTORIAL_TERM_ORDER)
+        ):
             raise ValueError("paired method contrasts require canonical identities and order")
-        expected_segment_keys = [
-            (class_name, support_view, method, scale, segment_a, segment_b)
-            for class_name in self.class_order
-            for support_view in SUPPORT_VIEW_ORDER
-            for method in PROMINENCE_SUPPORT_METHOD_ORDER
-            for scale in SCALE_ORDER
-            for segment_a, segment_b in REGION_PAIRS
-        ]
-        actual_segment_keys = [
+        segment_keys = [
             (
-                contrast.class_name,
-                contrast.support_view,
-                contrast.method,
-                contrast.scale,
-                contrast.segment_a,
-                contrast.segment_b,
+                row.class_name,
+                row.support_view,
+                row.method,
+                row.scale,
+                (row.segment_a, row.segment_b),
             )
-            for contrast in self.segment_main_effect_contrasts
+            for row in self.segment_main_effect_contrasts
         ]
-        if actual_segment_keys != expected_segment_keys:
+        if segment_keys != list(product(classes, views, methods, SCALE_ORDER, REGION_PAIRS)):
             raise ValueError("segment contrasts require canonical identities and order")
         return self
 
 
-def _selected_prominence_records_by_exam(
-    h5: h5py.File,
-    report: DelineationQCReport,
-) -> tuple[np.ndarray, dict[int, list[DelineationRecord]]]:
-    if report.exam_scope != "morphology_positive":
-        raise ValueError("Prominence factorial analysis requires morphology-positive QC")
-    hdf5_path = str(Path(h5.filename).resolve())
-    if hdf5_path != report.dataset.path:
-        raise ValueError("open HDF5 differs from the delineation QC dataset")
-    records = report.records
-    graph_exam = np.asarray(h5["graph_exam_index"][:], dtype=np.int64)
-    labels = np.asarray(h5["exam_labels"][:], dtype=np.int64)
-    class_names = [str(name) for name in h5.attrs["exam_label_names"]]
-    missing = [name for name in MORPHOLOGY_CLASSES if name not in class_names]
-    if missing:
-        raise ValueError(f"HDF5 is missing morphology classes {missing}")
-    morphology_columns = [class_names.index(name) for name in MORPHOLOGY_CLASSES]
-    positive_exams = {
-        exam_index
-        for exam_index in range(labels.shape[0])
-        if any(labels[exam_index, column] == 1 for column in morphology_columns)
-    }
-    expected_graphs = {
-        graph_index
-        for graph_index, exam_index in enumerate(graph_exam)
-        if int(exam_index) in positive_exams
-    }
-    graph_indices = [record.graph_idx for record in records]
-    if len(graph_indices) != len(set(graph_indices)) or set(graph_indices) != expected_graphs:
-        raise ValueError(
-            "selected Prominence records must cover every morphology-positive graph exactly once"
-        )
-    records_by_exam: dict[int, list[DelineationRecord]] = {}
-    for record in records:
-        records_by_exam.setdefault(record.exam_idx, []).append(record)
-    return graph_exam, records_by_exam
-
-
 def analyze_prominence_factorial_seed(
-    model: HierGNNModel,
+    model: LynxECGModel,
     dataset: ExamGraphDataset,
     h5: h5py.File,
     delineation_report: DelineationQCReport,
@@ -313,31 +239,14 @@ def analyze_prominence_factorial_seed(
     device: torch.device,
 ) -> ProminenceFactorialSeedRun:
     """Evaluate all eight states for three methods on Prominence-only support."""
-    if seed < 0:
-        raise ValueError("seed must be non-negative")
-    checkpoint_path = checkpoint_path.resolve()
-    training_seed = read_preset_snapshot_seed(checkpoint_path.parent / "preset.json")
-    if training_seed != seed:
-        raise ValueError(f"declared seed {seed} differs from training preset seed {training_seed}")
-
-    if (
-        delineation_report.dataset.fingerprint != dataset_meta.fingerprint
-        or list(dataset_meta.class_names) != dataset_meta.fingerprint.class_names
-    ):
-        raise ValueError("checkpoint-compatible dataset differs from delineation QC")
-    if list(dataset_meta.class_names) != [str(name) for name in h5.attrs["exam_label_names"]]:
-        raise ValueError("HDF5 class order differs from validated dataset metadata")
-
-    graph_exam, records_by_exam = _selected_prominence_records_by_exam(
-        h5,
-        delineation_report,
+    checkpoint_path, class_names = validate_seed(
+        checkpoint_path, seed, h5, dataset_meta, delineation_report, check_fingerprint_classes=True
     )
-    if graph_exam.size == 0 or np.any(graph_exam[1:] < graph_exam[:-1]):
-        raise ValueError("graph_exam_index must be non-empty and sorted")
-    labels = np.asarray(h5["exam_labels"][:], dtype=np.int64)
+    graph_exam, labels, grouped = records_by_exam(
+        h5, delineation_report, class_names, scope="morphology_positive"
+    )
     exam_ids = h5["exam_id"][:]
     sampling_rate = int(h5.attrs["sampling_rate"])
-    class_names = list(dataset_meta.class_names)
     candidate = delineation_report.config.selected_prominence_candidate
 
     classes: list[ProminenceFactorialClassResult] = []
@@ -348,25 +257,18 @@ def analyze_prominence_factorial_seed(
         n_zero_support = 0
         for raw_exam_index in positive_exams:
             exam_index = int(raw_exam_index)
-            graph_start = int(np.searchsorted(graph_exam, exam_index, side="left"))
-            graph_end = int(np.searchsorted(graph_exam, exam_index, side="right"))
-            graph_indices = tuple(range(graph_start, graph_end))
-            timing = exam_timing(h5, exam_index, graph_exam_index=graph_exam)
+            graphs, timing = _indexed_timing(h5, exam_index, graph_exam)
+            graph_indices = tuple(graphs)
             interval_set = prominence_support_intervals_for_exam(
-                records_by_exam.get(exam_index, []),
+                grouped.get(exam_index, []),
                 graph_indices=graph_indices,
                 beat_r_peak_t=timing.beat_r_peak_t,
                 class_name=class_name,
                 sampling_rate=sampling_rate,
             )
+            supported = interval_set.common_mask.tolist()
             prominence_graph_indices = [
-                graph_index
-                for graph_index, available in zip(
-                    graph_indices,
-                    interval_set.common_mask.tolist(),
-                    strict=True,
-                )
-                if available
+                index for index, keep in zip(graph_indices, supported, strict=True) if keep
             ]
             if not prominence_graph_indices:
                 n_zero_support += 1
@@ -437,22 +339,14 @@ def _validate_aligned_runs(runs: list[ProminenceFactorialSeedRun]) -> None:
         if len(run.classes) != len(reference.classes):
             raise ValueError("Prominence factorial runs have different class counts")
         for candidate_class, reference_class in zip(run.classes, reference.classes, strict=True):
-            candidate_identity = (
-                candidate_class.class_name,
-                candidate_class.class_index,
-                candidate_class.n_positive_exams,
-                candidate_class.n_zero_prominence_support_exams,
-                candidate_class.n_not_evaluated_exams,
-            )
-            reference_identity = (
-                reference_class.class_name,
-                reference_class.class_index,
-                reference_class.n_positive_exams,
-                reference_class.n_zero_prominence_support_exams,
-                reference_class.n_not_evaluated_exams,
-            )
-            if candidate_identity != reference_identity or len(candidate_class.exams) != len(
-                reference_class.exams
+            if (
+                candidate_class.class_name != reference_class.class_name
+                or candidate_class.class_index != reference_class.class_index
+                or candidate_class.n_positive_exams != reference_class.n_positive_exams
+                or candidate_class.n_zero_prominence_support_exams
+                != reference_class.n_zero_prominence_support_exams
+                or candidate_class.n_not_evaluated_exams != reference_class.n_not_evaluated_exams
+                or len(candidate_class.exams) != len(reference_class.exams)
             ):
                 raise ValueError("Prominence factorial runs have incompatible class cohorts")
             for candidate_exam, reference_exam in zip(
@@ -505,22 +399,6 @@ def _aggregation_inputs(
     ]
 
 
-def _aggregate_prominence_factorial_runs(
-    runs: list[ProminenceFactorialSeedRun],
-    bootstrap: factorial_aggregation.BootstrapConfig,
-) -> factorial_aggregation.FactorialAggregation:
-    _validate_aligned_runs(runs)
-    return factorial_aggregation.aggregate_factorial_effects(
-        _aggregation_inputs(runs),
-        bootstrap,
-        support_views=_PROMINENCE_SUPPORT_VIEWS,
-        method_order=PROMINENCE_SUPPORT_METHOD_ORDER,
-        method_contrast_identity_namespace="method_contrast",
-        term_contrast_pairs=REGION_PAIRS,
-        term_contrast_identity_namespace="segment_contrast",
-    )
-
-
 def _segment_contrasts(
     aggregated: factorial_aggregation.FactorialAggregation,
 ) -> list[SegmentMainEffectContrastSummary]:
@@ -557,7 +435,16 @@ def build_prominence_factorial_report(
         confidence_level=0.95,
         resampling_unit="exam",
     )
-    aggregated = _aggregate_prominence_factorial_runs(runs, bootstrap)
+    _validate_aligned_runs(runs)
+    aggregated = factorial_aggregation.aggregate_factorial_effects(
+        _aggregation_inputs(runs),
+        bootstrap,
+        support_views=_PROMINENCE_SUPPORT_VIEWS,
+        method_order=PROMINENCE_SUPPORT_METHOD_ORDER,
+        method_contrast_identity_namespace="method_contrast",
+        term_contrast_pairs=REGION_PAIRS,
+        term_contrast_identity_namespace="segment_contrast",
+    )
     return ProminenceSupportFactorialReport(
         seed_order=[run.seed for run in runs],
         runs=runs,

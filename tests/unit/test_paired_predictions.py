@@ -27,7 +27,6 @@ def _sources(models: tuple[str, ...], seeds: tuple[int, ...]) -> list[dict[str, 
             "model": model,
             "seed": seed,
             "kind": "test_prediction",
-            "provenance": {"token": f"{model}-{seed}"},
         }
         for model in models
         for seed in seeds
@@ -183,13 +182,3 @@ def test_paired_bootstrap_reports_seed_mean_difference() -> None:
     assert summary["Baseline"]["mean"]["f1/macro"] == pytest.approx(2 / 3)
     assert intervals["Baseline"]["f1/macro"].point == pytest.approx(1 / 3)
     assert 0 < intervals["Baseline"]["f1/macro"].n_effective <= 50
-
-
-def test_threshold_metrics_use_each_seed_val_thresholds() -> None:
-    labels = np.array([[0], [0], [1], [1]], dtype=np.uint8)
-    probabilities = np.array([[0.1], [0.35], [0.4], [0.9]])
-    at_half = paper_metric_values(labels, probabilities, np.array([0.5]))
-    at_tuned = paper_metric_values(labels, probabilities, np.array([0.4]))
-    assert at_half["f1/macro"] == pytest.approx(2 / 3)
-    assert at_tuned["f1/macro"] == pytest.approx(1.0)
-    assert at_half["auroc/macro"] == at_tuned["auroc/macro"]

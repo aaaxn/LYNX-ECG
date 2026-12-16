@@ -5,7 +5,6 @@ from dataset.limb_leads import LeadOrderError, require_limb_lead_identities
 
 pytestmark = pytest.mark.unit
 
-# CODE-Test stores the augmented limb leads as AVL, AVF, AVR.
 CODETEST_STORED_ORDER = [0, 1, 2, 4, 5, 3, 6, 7, 8, 9, 10, 11]
 DI_DII_SWAPPED = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 AVR_AVL_SWAPPED = [0, 1, 2, 4, 3, 5, 6, 7, 8, 9, 10, 11]
@@ -20,10 +19,6 @@ def limb_consistent_exams(n_exams: int, n_samples: int = 2000, seed: int = 0) ->
     return np.concatenate([limb, precordial], axis=1).astype(np.float32)
 
 
-def test_canonical_limb_leads_pass():
-    require_limb_lead_identities(limb_consistent_exams(8), context="synthetic")
-
-
 @pytest.mark.parametrize("order", [CODETEST_STORED_ORDER, DI_DII_SWAPPED, AVR_AVL_SWAPPED])
 def test_misordered_limb_leads_fail(order):
     exams = limb_consistent_exams(8)[:, order]
@@ -32,8 +27,6 @@ def test_misordered_limb_leads_fail(order):
 
 
 def test_a_minority_of_exams_with_independent_augmented_leads_passes():
-    # 36 of the 827 CODE-Test exams have AVR, AVL and AVF that no order of the
-    # limb leads explains.
     rng = np.random.default_rng(1)
     exams = limb_consistent_exams(10)
     exams[:4, 3:6] = rng.standard_normal((4, 3, exams.shape[2]))

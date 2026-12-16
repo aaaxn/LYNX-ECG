@@ -12,13 +12,12 @@ from config.train_models import (
     OptimConfig,
     SubgraphRepresentationConfig,
 )
-from dataset.hdf5_writer import DatasetWriter
 from tests.fixtures.synthetic_graph_hdf5 import make_beat_graph as _make_graph
 from tests.fixtures.synthetic_graph_hdf5 import make_exam_metadata as _make_exam_metadata
 from tests.fixtures.synthetic_graph_hdf5 import tiny_dataset_config as _dataset_config
+from tests.fixtures.synthetic_graph_hdf5 import write_exams
 from tests.unit.fixtures import OTHER_FILE_SPLIT_RECORD
 from training.checkpoint import reconstruct_model_from_ckpt
-from training.dataset import ExamGraphDataset
 from training.hdf5_meta import DatasetFingerprint, HDF5Meta, read_hdf5_meta
 from training.loaders import build_loaders
 from training.train import TrainResult, train
@@ -37,13 +36,7 @@ VAL_IDX = np.arange(6, 8, dtype=np.int64)
 def _build_synthetic_h5(tmp_path: Path) -> Path:
     out = tmp_path / "synthetic_train.h5"
     cfg = _dataset_config()
-    writer = DatasetWriter(
-        out,
-        config=cfg,
-        label_taxonomy=_LABEL_TAXONOMY,
-        label_names=CLASS_NAMES,
-        created_by_version="test",
-    )
+    exams = []
     for i, positive_class in enumerate(_POSITIVE_CLASS_BY_EXAM):
         exam_id = f"E{i:03d}"
         fold = 1 if i < 6 else 9
@@ -55,20 +48,8 @@ def _build_synthetic_h5(tmp_path: Path) -> Path:
         metadata = _make_exam_metadata(
             exam_id, positive_class, fold, label_names=CLASS_NAMES, label_taxonomy=_LABEL_TAXONOMY
         )
-        writer.add_exam(metadata, graphs)
-    writer.finalize()
-    return out
-
-
-def test_synthetic_dataset_builds_and_iterates(tmp_path):
-    h5_path = _build_synthetic_h5(tmp_path)
-    ds = ExamGraphDataset(h5_path, exam_indices=list(range(8)), num_leads=2)
-    for i in range(8):
-        item = ds[i]
-        assert item.y.shape == (2,)
-        expected_class = _POSITIVE_CLASS_BY_EXAM[i]
-        assert item.y[expected_class].item() == 1.0
-        assert item.y[1 - expected_class].item() == 0.0
+        exams.append((metadata, graphs))
+    return write_exams(out, cfg, exams)
 
 
 def _build_model(seed: int) -> torch.nn.Module:
@@ -76,8 +57,9 @@ def _build_model(seed: int) -> torch.nn.Module:
     return ModelConfig(
         hidden_channels=16,
         beat_encoder={"method": "gine", "layers": 1, "gine": {"mlp_hidden": 16}},
-        gatv2_heads=2,
-        gatv2_layers=1,
+        axial_layers=1,
+        axial_lead_layers=1,
+        axial_heads=2,
     ).build(num_classes=2, num_leads=2)
 
 
@@ -99,42 +81,7 @@ def _build_loaders(
         device=torch.device("cpu"),
         test_dataset_path=h5_path,
         subgraph_representation=representation,
-    )
-
-
-def _run_training(
-    h5_path: Path,
-    meta: HDF5Meta,
-    ckpt_dir: Path,
-    *,
-    model_seed: int,
-    representation: SubgraphRepresentationConfig | None = None,
-) -> TrainResult:
-    representation = representation or SubgraphRepresentationConfig()
-    model = _build_model(model_seed)
-    train_loader, val_loader, _test_loader = _build_loaders(h5_path, meta, representation)
-    optim = OptimConfig(
-        epochs=2,
-        batch_size=2,
-        num_workers=0,
-        compile=False,
-        lr=1e-3,
-        eval_val_every_epochs=1,
-        log_every_steps=1000,
-        early_stop_patience=10,
-        seed=42,
-    )
-    return train(
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        optim=optim,
-        class_names=meta.class_names,
-        dataset_fingerprint=meta.fingerprint,
-        device=torch.device("cpu"),
-        ckpt_dir=ckpt_dir,
-        subgraph_representation=representation,
-        split_record=OTHER_FILE_SPLIT_RECORD,
+        beat_timing=True,
     )
 
 

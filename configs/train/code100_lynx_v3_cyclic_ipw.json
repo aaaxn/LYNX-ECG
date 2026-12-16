@@ -1,0 +1,75 @@
+{
+  "run_name": "code100_lynx_v3_cyclic_ipw",
+  "dataset_path": "graph_datasets/code100/code100__vw_pip__k20-p3-l2__wfdb__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5",
+  "test_dataset_path": "graph_datasets/codetest/codetest__vw_pip__k20-p3-l2__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5",
+  "split": "split_patient_free",
+  "split_paths": {
+    "split_patient_free": "splits/code_v2/splits.csv.gz"
+  },
+  "results_dir": "results",
+  "subgraph_representation": {
+    "adjacency": "dual_visibility",
+    "edge_attributes": "derived"
+  },
+  "model": {
+    "hidden_channels": 128,
+    "in_channels": 2,
+    "edge_dim": 2,
+    "beat_encoder": {
+      "method": "graph_gps",
+      "layers": 3,
+      "graph_gps": {
+        "mlp_hidden": 256,
+        "heads": 4,
+        "attn_dropout": 0.1,
+        "layerscale_init": 0.1,
+        "ffn_mult": 2.0
+      }
+    },
+    "dropout": 0.08,
+    "head_hidden_multiplier": 0.5,
+    "head_dropout": 0.12,
+    "node_rpeak_time": true,
+    "node_geom_features": true,
+    "phase1_readout": "regional_v2",
+    "axial_layers": 2,
+    "axial_lead_layers": 1,
+    "axial_heads": 4,
+    "global_rhythm_features": true
+  },
+  "optim": {
+    "epochs": 14,
+    "batch_size": 64,
+    "eval_batch_size": 512,
+    "lr": 0.0019257636264667275,
+    "weight_decay": 0.01,
+    "early_stop_patience": 16,
+    "scheduler_patience": 2,
+    "scheduler_factor": 0.588567418131539,
+    "eval_val_every_epochs": 1,
+    "grad_clip_norm": 1.522569047967572,
+    "compile": true,
+    "log_every_steps": 50,
+    "num_workers": 12,
+    "shuffle_block_exams": 65536,
+    "seed": 0,
+    "schedule": "cosine",
+    "warmup_epochs": 0.5,
+    "ema_decay": 0.9965
+  },
+  "ddp": {
+    "launcher": "ddp",
+    "gpus": 4
+  },
+  "sampling": {
+    "mode": "dynamic_pos_neg",
+    "n_neg": 266102,
+    "cyclic_ipw": true
+  },
+  "augment": {
+    "lead_dropout_p": 0.1,
+    "lead_dropout_max": 2,
+    "amplitude_scale": [0.85, 1.15],
+    "amplitude_noise_std": 0.015
+  }
+}

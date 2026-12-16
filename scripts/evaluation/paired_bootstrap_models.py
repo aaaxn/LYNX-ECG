@@ -7,7 +7,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from ecg_artifact_io import sha256_file, staged_artifact
+from ecg_artifact_io import staged_artifact
 from ecg_paired_predictions import (
     combine_paired_prediction_cohorts,
     load_paired_prediction_cohort,
@@ -91,15 +91,6 @@ def main() -> None:
             comparator: {key: asdict(interval) for key, interval in comparator_intervals.items()}
             for comparator, comparator_intervals in intervals.items()
         },
-        "source_cohorts": [
-            {
-                "path": str(path.resolve()),
-                "sha256": sha256_file(path),
-                "models": list(source.models),
-                "sources": list(source.sources),
-            }
-            for path, source in zip(args.cohort, loaded, strict=True)
-        ],
     }
     serialized = (
         json.dumps(

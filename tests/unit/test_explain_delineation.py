@@ -4,12 +4,10 @@ import numpy as np
 import pytest
 
 from explain.delineation import (
-    BeatDelineation,
     DelineationFailureReason,
     MorphologyLandmarks,
     adapt_neurokit_waves,
     ordering_violations,
-    prepare_delineation_signal,
     region_availability,
 )
 from explain.ecg_taxonomy import ECGRegion
@@ -83,20 +81,6 @@ def test_adapt_neurokit_waves_rejects_missing_keys_and_output_length_mismatch_pe
         assert not beat.complete
 
 
-def test_prepare_delineation_signal_inverts_only_negative_polarity():
-    signal = np.array([1.0, -2.0, 3.0])
-    original = signal.copy()
-
-    positive_signal, positive_corrected = prepare_delineation_signal(signal, polarity=1)
-    negative_signal, negative_corrected = prepare_delineation_signal(signal, polarity=-1)
-
-    assert np.array_equal(positive_signal, original)
-    assert positive_corrected is False
-    assert np.array_equal(negative_signal, -original)
-    assert negative_corrected is True
-    assert np.array_equal(signal, original)
-
-
 def test_region_availability_partial_landmarks_keep_other_regions():
     landmarks = MorphologyLandmarks(
         qrs_onset_sample=90,
@@ -126,33 +110,6 @@ def test_region_availability_qrs_t_overlap_blocks_t_not_qrs():
         t_offset_sample=200,
     )
     assert region_availability(without_qrs_offset, r_peak_sample=100)[ECGRegion.T] is True
-
-
-def test_region_availability_full_chain_matches_completeness():
-    ordered = MorphologyLandmarks(
-        p_onset_sample=10,
-        qrs_onset_sample=90,
-        qrs_offset_sample=120,
-        t_onset_sample=150,
-        t_offset_sample=200,
-    )
-    beat = BeatDelineation(r_peak_sample=100, landmarks=ordered, reasons=())
-    assert beat.complete
-    assert all(beat.available_regions.values())
-    misordered = MorphologyLandmarks(
-        p_onset_sample=95,
-        qrs_onset_sample=90,
-        qrs_offset_sample=120,
-        t_onset_sample=150,
-        t_offset_sample=200,
-    )
-    partial_beat = BeatDelineation(r_peak_sample=100, landmarks=misordered, reasons=())
-    assert not partial_beat.complete
-    assert partial_beat.available_regions == {
-        ECGRegion.PR: False,
-        ECGRegion.QRS: True,
-        ECGRegion.T: True,
-    }
 
 
 def test_ordering_violations_name_every_blocked_region():

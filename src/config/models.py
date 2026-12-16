@@ -5,9 +5,16 @@ from __future__ import annotations
 import json
 import warnings
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from config.vocabulary import RPeakPolarityMode
 
@@ -20,27 +27,7 @@ def _default_node_features() -> list[Literal["amplitude", "t_norm_beat", "dt_con
     return ["amplitude", "t_norm_beat"]
 
 
-class PipAnchoredConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    target_nodes: int = Field(gt=0)
-    normalize_distance_axes: bool = True
-
-    @model_validator(mode="after")
-    def _validate(self) -> PipAnchoredConfig:
-        if self.target_nodes < 3:
-            raise ValueError(
-                f"target_nodes must be >= 3 for pip_anchored: the start, r_peak, "
-                f"and end anchors are always preserved, got {self.target_nodes}"
-            )
-        return self
-
-
 class UniformConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    target_nodes: int = Field(gt=0)
-
-
-class MedianPoolConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target_nodes: int = Field(gt=0)
 
@@ -52,23 +39,49 @@ class TurningPointsConfig(BaseModel):
     max_gap_ms: float | None = Field(default=None, gt=0.0)
 
 
+class VwPipConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_nodes: int = Field(default=20, ge=7, le=255)
+    pip_steps: int = Field(default=3, ge=0)
+    metric: Literal["l1", "l2"] = "l2"
+    protect_p_t: bool = True
+    max_gap_ms: float | None = Field(default=None, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate(self) -> VwPipConfig:
+        min_base = 7 if self.protect_p_t else 5
+        if self.target_nodes - self.pip_steps < min_base:
+            raise ValueError(
+                f"vw_pip requires target_nodes - pip_steps >= {min_base}, got "
+                f"target_nodes={self.target_nodes}, pip_steps={self.pip_steps}"
+            )
+        return self
+
+
 class NodeReductionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["none", "uniform", "median_pool", "pip_anchored", "turning_points"]
+    method: Literal["none", "uniform", "turning_points", "vw_pip"]
 
-    pip_anchored: PipAnchoredConfig | None = None
+    pip_anchored: None = None
     uniform: UniformConfig | None = None
-    median_pool: MedianPoolConfig | None = None
+    median_pool: None = None
     turning_points: TurningPointsConfig | None = None
+    vw_pip: VwPipConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = dict(handler(self))
+        if self.vw_pip is None:
+            data.pop("vw_pip", None)
+        return data
 
     @model_validator(mode="after")
     def _validate_method_subconfig(self) -> NodeReductionConfig:
         method_to_field = {
-            "pip_anchored": "pip_anchored",
             "uniform": "uniform",
-            "median_pool": "median_pool",
             "turning_points": "turning_points",
+            "vw_pip": "vw_pip",
         }
 
         if self.method == "none":
@@ -153,13 +166,23 @@ class AmplitudeNormalizationConfig(BaseModel):
 class GraphConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["natural", "horizontal"] = "natural"
-    x_axis: Literal["index", "time"] = "index"
+    type: Literal["natural"] = "natural"
+    x_axis: Literal["index", "time_int"] = "index"
+    storage: Literal["stored_v1", "compact_nodes_v2"] = "stored_v1"
+    amplitude_quant_scale: int | None = Field(default=None, ge=1, le=1024)
     temporal_edges: list[int] = Field(default_factory=list)
     include_edge_type: bool = False
     edge_attr_names: list[Literal["delta_t", "delta_y"]] = Field(
         default_factory=_default_edge_attr_names
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = dict(handler(self))
+        if self.storage == "stored_v1":
+            data.pop("storage", None)
+            data.pop("amplitude_quant_scale", None)
+        return data
 
     @model_validator(mode="after")
     def _validate_graph(self) -> GraphConfig:
@@ -172,14 +195,58 @@ class GraphConfig(BaseModel):
                 "include_edge_type must be False; edge_type is only meaningful "
                 "with temporal_edges != [], which is not supported"
             )
+        if self.storage == "compact_nodes_v2":
+            if self.x_axis != "time_int":
+                raise ValueError("compact_nodes_v2 storage requires graph.x_axis='time_int'")
+            if self.amplitude_quant_scale is None:
+                raise ValueError(
+                    "compact_nodes_v2 storage requires a positive graph.amplitude_quant_scale"
+                )
+            if not self.edge_attr_names:
+                raise ValueError(
+                    "compact_nodes_v2 storage requires non-empty graph.edge_attr_names"
+                )
+        else:
+            if self.x_axis != "index":
+                raise ValueError("stored_v1 storage requires graph.x_axis='index'")
+            if self.amplitude_quant_scale is not None:
+                raise ValueError(
+                    "graph.amplitude_quant_scale is only valid with storage='compact_nodes_v2'"
+                )
         return self
+
+
+DEFAULT_POST_R_FRACTION = 0.55
 
 
 class RPeakDetectionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["neurokit", "hamilton2002", "elgendi2010"] = "neurokit"
+    method: Literal["neurokit", "global_vcg"] = "neurokit"
     polarity_mode: RPeakPolarityMode = "auto"
+    post_r_fraction: float | None = Field(default=None, gt=0.1, lt=0.9)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = dict(handler(self))
+        if self.method == "neurokit":
+            data.pop("post_r_fraction", None)
+        return data
+
+    @model_validator(mode="after")
+    def _validate_rpeaks(self) -> RPeakDetectionConfig:
+        if self.method == "global_vcg":
+            if self.polarity_mode != "auto":
+                raise ValueError(
+                    "rpeak_detection.method='global_vcg' only supports polarity_mode='auto'"
+                )
+            if self.post_r_fraction is None:
+                self.post_r_fraction = DEFAULT_POST_R_FRACTION
+        elif self.post_r_fraction is not None:
+            raise ValueError(
+                "post_r_fraction is only valid with rpeak_detection.method='global_vcg'"
+            )
+        return self
 
 
 class QCConfig(BaseModel):
@@ -276,6 +343,10 @@ class DatasetConfig(BaseModel):
     build: BuildConfig = Field(default_factory=BuildConfig)
 
     @property
+    def is_compact_v2(self) -> bool:
+        return self.graph.storage == "compact_nodes_v2"
+
+    @property
     def effective_sampling_rate(self) -> int:
         """The rate the built graphs live at: ``resample_to_hz`` if set, else the source rate."""
         rate = self.resample_to_hz if self.resample_to_hz is not None else self.sampling_rate
@@ -348,7 +419,39 @@ class DatasetConfig(BaseModel):
                     f"{self.sampling_rate})"
                 )
 
+        if self.is_compact_v2:
+            if self.rpeak_detection.method != "global_vcg":
+                raise ValueError(
+                    "compact_nodes_v2 storage requires rpeak_detection.method='global_vcg'"
+                )
+            if self.node_reduction.method != "vw_pip":
+                raise ValueError("compact_nodes_v2 storage requires node_reduction.method='vw_pip'")
+            if len(self.graph_leads) > 16:
+                raise ValueError(
+                    f"compact_nodes_v2 exam_lead_mask (uint16) supports at most 16 leads, "
+                    f"got {len(self.graph_leads)}"
+                )
+        else:
+            if self.rpeak_detection.method != "neurokit":
+                raise ValueError(
+                    "rpeak_detection.method='global_vcg' requires graph.storage='compact_nodes_v2'"
+                )
+            if self.node_reduction.method == "vw_pip":
+                raise ValueError(
+                    "node_reduction.method='vw_pip' requires graph.storage='compact_nodes_v2'"
+                )
+
         return self
+
+
+def canonical_config_dict(config: DatasetConfig) -> dict[str, Any]:
+    """Return the canonical JSON-serializable dict for ``config``."""
+    return json.loads(config.model_dump_json())
+
+
+def canonical_config_json(config: DatasetConfig) -> str:
+    """Return the canonical compact JSON string written to HDF5 ``config_json``."""
+    return config.model_dump_json()
 
 
 def load_config(path: Path | str) -> DatasetConfig:

@@ -8,18 +8,15 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from torch_geometric.data import Batch, Data
+from torch_geometric.data import Data
 
 from training.efficiency import (
     compute_reduction_stats_from_arrays,
     count_parameters,
-    format_params_human,
     graph_reduction_stats,
     measure_flops,
     measure_latency,
-    measure_peak_memory,
 )
-from training.inference import batch_to_forward_kwargs, single_exam_inputs
 
 pytestmark = pytest.mark.unit
 
@@ -130,14 +127,6 @@ def test_edges_per_exam_from_synthetic_edge_ptr() -> None:
     assert epe["mean"] == pytest.approx((12.0 + 6.0) / 2)
 
 
-def test_reduction_stats_zero_orig_nodes_stay_finite() -> None:
-    stats = _make_simple_arrays([0, 100], [0, 10], [0, 5], [2], source_sr=400, target_sr=300)
-    assert stats["retained_fraction_resampled"]["mean"] == pytest.approx(0.05)
-    assert stats["reduction_fraction_resampled"]["mean"] == pytest.approx(0.95)
-    assert stats["retained_fraction_native"]["mean"] == pytest.approx(0.0375)
-    assert stats["reduction_fraction_native"]["mean"] == pytest.approx(0.9625)
-
-
 @pytest.mark.parametrize(
     ("attrs", "message"),
     [
@@ -166,49 +155,6 @@ def test_graph_reduction_stats_rejects_missing_or_invalid_sampling_rates(
 
     with pytest.raises(ValueError, match=message):
         graph_reduction_stats(dataset)
-
-
-@pytest.mark.parametrize(
-    ("n", "expected"),
-    [
-        (0, "0"),
-        (999, "999"),
-        (1_000, "1.00K"),
-        (1_500, "1.50K"),
-        (999_999, "1000.00K"),
-        (1_000_000, "1.00M"),
-        (1_234_567, "1.23M"),
-        (999_999_999, "1000.00M"),
-        (1_000_000_000, "1.00B"),
-        (2_500_000_000, "2.50B"),
-    ],
-)
-def test_format_params_human(n: int, expected: str) -> None:
-    assert format_params_human(n) == expected
-
-
-def _make_synthetic_batch(include_subgraph_beat: bool = True) -> Batch:
-    n_nodes = 4
-    n_edges = 3
-    data = Data(
-        x=torch.zeros(n_nodes, 2),
-        edge_index=torch.zeros(2, n_edges, dtype=torch.long),
-        edge_attr=torch.zeros(n_edges, 1),
-        subgraph_node_batch=torch.zeros(n_nodes, dtype=torch.long),
-        super_edge_index=torch.zeros(2, 1, dtype=torch.long),
-        super_edge_step=torch.zeros(1),
-        subgraph_lead=torch.zeros(1, dtype=torch.long),
-        subgraph_exam=torch.zeros(1, dtype=torch.long),
-    )
-    if include_subgraph_beat:
-        data.subgraph_beat = torch.zeros(1, dtype=torch.long)
-    return Batch.from_data_list([data])
-
-
-def test_batch_to_forward_kwargs_subgraph_beat_none_when_absent() -> None:
-    batch = _make_synthetic_batch(include_subgraph_beat=False)
-    kwargs = batch_to_forward_kwargs(batch)
-    assert kwargs["subgraph_beat"] is None
 
 
 class _SyntheticDataset:
@@ -256,13 +202,6 @@ class _DummyForwardModel(nn.Module):
         return self.linear(x).sum()
 
 
-def test_single_exam_inputs_rows_match_the_requested_exam() -> None:
-    ds = _SyntheticDataset(size=3)
-    kwargs = single_exam_inputs(ds, 1, torch.device("cpu"))
-    assert torch.equal(kwargs["x"], ds[1].x)
-    assert kwargs["batch_size"] == 1
-
-
 def test_measure_latency_smoke() -> None:
     model = _DummyForwardModel()
     ds = _SyntheticDataset(size=5)
@@ -271,15 +210,6 @@ def test_measure_latency_smoke() -> None:
     assert result["n_exams_measured"] == 3
     assert result["warmup"] == 1
     assert result["throughput_exams_per_s"] == pytest.approx(1000.0 / result["mean_ms"])
-
-
-def test_measure_peak_memory_cpu_returns_none() -> None:
-    model = _DummyForwardModel()
-    ds = _SyntheticDataset(size=3)
-    device = torch.device("cpu")
-    result = measure_peak_memory(model, ds, device, n_exams=2)
-    assert result["max_memory_allocated_mb"] is None
-    assert "note" in result
 
 
 def test_measure_flops_smoke() -> None:

@@ -40,7 +40,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--delineation-qc", type=Path, required=True)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--allow-legacy-numpy-thresholds", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--progress", action="store_true")
@@ -53,12 +52,7 @@ def main() -> None:
     delineation = load_delineation_qc_report(args.delineation_qc)
     device = resolve_device(args.device)
     try:
-        bundle = load_checkpoint_and_dataset(
-            args.run.path.resolve(),
-            dataset_path,
-            device,
-            allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
-        )
+        bundle = load_checkpoint_and_dataset(args.run.path.resolve(), dataset_path, device)
     except ValueError as exc:
         raise SystemExit(
             f"incompatible checkpoint/dataset for seed {args.run.seed}: {exc}"

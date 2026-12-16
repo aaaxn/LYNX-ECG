@@ -144,7 +144,7 @@ def materialize_subgraph_representation(
     if validate:
         validate_stored_graphs(stored_edge_index, local_node_ptr, local_edge_ptr, num_nodes)
 
-    if representation.adjacency == "stored_visibility":
+    if representation.adjacency in ("stored_visibility", "dual_visibility"):
         edge_index = stored_edge_index
     else:
         edge_index = _temporal_chain_edge_index(local_node_ptr)

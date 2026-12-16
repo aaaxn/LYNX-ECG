@@ -12,6 +12,7 @@ on the relaunched process tree.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from collections.abc import Sequence
@@ -24,8 +25,13 @@ import torch
 from config.train_models import TrainPreset, load_train_preset
 from config.vocabulary import SplitName
 from training import ddp
+from training.checkpoint import load_checkpoint, load_model_state, validate_resume_checkpoint
 from training.evaluate import evaluate_test, require_final_metrics
-from training.hdf5_meta import assert_model_meta_compatible, read_hdf5_meta
+from training.hdf5_meta import (
+    assert_model_meta_compatible,
+    read_hdf5_meta,
+    require_compatible_dataset,
+)
 from training.inference import resolve_device
 from training.loaders import build_loaders
 from training.run_summary import (
@@ -36,7 +42,7 @@ from training.run_summary import (
     write_run_summary,
 )
 from training.splits import resolve_splits
-from training.train import train, write_history_json
+from training.train import train, validate_resume_optim_and_scheduler, write_history_json
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -83,6 +89,22 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "under torchrun.",
     )
     parser.add_argument("--seed", type=int, default=None, help="Override preset.optim.seed.")
+    parser.add_argument("--epochs", type=int, default=None, help="Override preset.optim.epochs.")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Path to a checkpoint (.pt) to resume training from (restores model, "
+        "optimizer, scheduler, and epoch counter; requires matching dataset, "
+        "representation, split, and model architecture).",
+    )
+    parser.add_argument(
+        "--resume-from-ema",
+        action="store_true",
+        help="Allow warm continuation from a pre-existing EMA checkpoint that lacks "
+        "'live_model_state' (initializes live & EMA weights from EMA and zeroes AdamW "
+        "first moments while keeping second-moment variance).",
+    )
     parser.add_argument(
         "--split",
         choices=get_args(SplitName),
@@ -118,6 +140,8 @@ def _apply_overrides(preset: TrainPreset, args: argparse.Namespace) -> TrainPres
         payload["ddp"]["gpus"] = int(args.gpus)
     if args.seed is not None:
         payload["optim"]["seed"] = int(args.seed)
+    if args.epochs is not None:
+        payload["optim"]["epochs"] = int(args.epochs)
     if args.split is not None:
         payload["split"] = args.split
     return TrainPreset.model_validate(payload)
@@ -205,6 +229,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     test_meta = splits.test_meta
     test_dataset_path = None if preset.test_dataset_path is None else Path(preset.test_dataset_path)
 
+    if args.resume_from_ema and args.resume is None:
+        raise ValueError("--resume-from-ema requires --resume")
+
     train_loader, val_loader, test_loader = build_loaders(
         dataset_path=Path(preset.dataset_path),
         num_leads=num_leads,
@@ -222,16 +249,68 @@ def main(argv: Sequence[str] | None = None) -> int:
         symmetrize_edges=preset.symmetrize_edges,
         subgraph_representation=preset.subgraph_representation,
         sampling=preset.sampling,
+        beat_timing=preset.model.beat_timing,
+        augment=preset.augment,
     )
 
     torch.manual_seed(preset.optim.seed)
     base_model = preset.model.build(num_classes=num_classes, num_leads=num_leads).to(device)
+    run_dir = Path(preset.results_dir) / f"{preset.run_name}_{preset.split}_s{preset.optim.seed}"
+
+    resume_state: dict[str, Any] | None = None
+    resume_epoch: int | None = None
+    if args.resume is not None:
+        resume_state = load_checkpoint(args.resume)
+        require_compatible_dataset(
+            resume_state,
+            Path(preset.dataset_path),
+            ckpt_label="resume checkpoint",
+        )
+        expected_hparams = getattr(base_model, "hparams", None)
+        resume_epoch = validate_resume_checkpoint(
+            resume_state,
+            target_epochs=preset.optim.epochs,
+            symmetrize_edges=preset.symmetrize_edges,
+            subgraph_representation=preset.subgraph_representation,
+            split_record=splits.record,
+            expected_hparams=expected_hparams,
+            ema_enabled=preset.optim.ema_decay is not None,
+            allow_ema_warm_resume=bool(args.resume_from_ema),
+        )
+        steps_per_epoch = math.ceil(len(train_loader) / preset.optim.gradient_accumulation_steps)
+        validate_resume_optim_and_scheduler(
+            resume_state,
+            optim=preset.optim,
+            steps_per_epoch=steps_per_epoch,
+        )
+        for fname in ("best_f1_val.pt", "best_pr_auc_val.pt"):
+            existing = run_dir / fname
+            if existing.exists():
+                existing_state = load_checkpoint(existing)
+                require_compatible_dataset(
+                    existing_state,
+                    Path(preset.dataset_path),
+                    ckpt_label=f"existing {fname}",
+                )
+                validate_resume_checkpoint(
+                    existing_state,
+                    target_epochs=resume_epoch,
+                    symmetrize_edges=preset.symmetrize_edges,
+                    subgraph_representation=preset.subgraph_representation,
+                    split_record=splits.record,
+                    expected_hparams=expected_hparams,
+                    ema_enabled=False,
+                    allow_equal_epoch=True,
+                    label=f"existing {fname}",
+                )
+        state_key = "live_model_state" if "live_model_state" in resume_state else "model_state"
+        load_model_state(base_model, resume_state, key=state_key)
+
     model = ddp.wrap_and_compile_model(
         base_model,
         use_compile=preset.optim.compile,
     )
 
-    run_dir = Path(preset.results_dir) / f"{preset.run_name}_{preset.split}_s{preset.optim.seed}"
     if ddp.is_main_process():
         run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -303,6 +382,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "count": count,
                     "pct": float(count) / test_total * 100.0 if test_total > 0 else 0.0,
                 }
+        if args.resume is not None and resume_epoch is not None:
+            summary["resumed_from"] = str(args.resume)
+            summary["resumed_epoch"] = resume_epoch
+            if args.resume_from_ema:
+                summary["resumed_from_ema_warm"] = True
         write_run_summary(summary, run_dir / "run_summary.json")
         write_preset_snapshot(preset, run_dir / "preset.json")
         print(format_run_summary(summary), flush=True)
@@ -319,6 +403,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         symmetrize_edges=preset.symmetrize_edges,
         subgraph_representation=preset.subgraph_representation,
         split_record=splits.record,
+        resume_state=resume_state,
+        resume_path=args.resume,
+        allow_ema_warm_resume=bool(args.resume_from_ema),
     )
 
     if ddp.is_main_process():

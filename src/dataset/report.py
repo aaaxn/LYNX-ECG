@@ -18,6 +18,35 @@ from typing import Any, TextIO
 
 from config.models import DatasetConfig
 from dataset.qc import SkipEvent
+from dataset.records import ExamResult
+
+_EXAM_COUNT_FIELDS = (
+    "n_exams_seen",
+    "n_exams_kept",
+    "n_exams_skipped",
+    "n_leads_seen",
+    "n_leads_kept",
+    "n_leads_skipped",
+    "n_candidate_beats",
+    "n_beats_kept",
+    "n_beats_skipped",
+)
+
+
+def exam_counts(result: ExamResult) -> Counter[str]:
+    counts: Counter[str] = Counter(n_exams_seen=1, n_leads_seen=len(result.leads))
+    counts["n_exams_kept" if result.success else "n_exams_skipped"] += 1
+    for lead in result.leads:
+        candidate = lead.n_graphs + sum(1 for skip in lead.skips if skip.level == "beat")
+        counts["n_leads_kept" if lead.valid else "n_leads_skipped"] += 1
+        counts["n_candidate_beats"] += candidate
+        counts["n_beats_kept"] += lead.n_graphs
+        counts["n_beats_skipped"] += candidate - lead.n_graphs
+    exam_beat_skips = sum(1 for skip in result.skips if skip.level == "beat")
+    if exam_beat_skips > 0:
+        counts["n_candidate_beats"] += exam_beat_skips
+        counts["n_beats_skipped"] += exam_beat_skips
+    return counts
 
 
 class BuildReport:
@@ -72,22 +101,9 @@ class BuildReport:
         for e in events:
             self.append_skip(e)
 
-    def increment_exam(self, *, kept: bool, leads_seen: int = 0) -> None:
-        self.n_exams_seen += 1
-        if kept:
-            self.n_exams_kept += 1
-        else:
-            self.n_exams_skipped += 1
-        self.n_leads_seen += int(leads_seen)
-
-    def record_lead(self, *, valid: bool, candidate_beats: int = 0, kept_beats: int = 0) -> None:
-        if valid:
-            self.n_leads_kept += 1
-        else:
-            self.n_leads_skipped += 1
-        self.n_candidate_beats += int(candidate_beats)
-        self.n_beats_kept += int(kept_beats)
-        self.n_beats_skipped += int(candidate_beats) - int(kept_beats)
+    def add_counts(self, counts: Counter[str]) -> None:
+        for name in _EXAM_COUNT_FIELDS:
+            setattr(self, name, getattr(self, name) + int(counts[name]))
 
     def record_writer_totals(
         self,
@@ -108,15 +124,7 @@ class BuildReport:
             "source_variant": self.config.source_variant,
             "config_json": json.loads(self.config.model_dump_json()),
             "counts": {
-                "n_exams_seen": int(self.n_exams_seen),
-                "n_exams_kept": int(self.n_exams_kept),
-                "n_exams_skipped": int(self.n_exams_skipped),
-                "n_leads_seen": int(self.n_leads_seen),
-                "n_leads_kept": int(self.n_leads_kept),
-                "n_leads_skipped": int(self.n_leads_skipped),
-                "n_candidate_beats": int(self.n_candidate_beats),
-                "n_beats_kept": int(self.n_beats_kept),
-                "n_beats_skipped": int(self.n_beats_skipped),
+                **{name: int(getattr(self, name)) for name in _EXAM_COUNT_FIELDS},
                 "n_graphs_written": int(self.n_graphs_written),
                 "n_nodes_written": int(self.n_nodes_written),
                 "n_edges_written": int(self.n_edges_written),
@@ -127,22 +135,6 @@ class BuildReport:
                 "hdf5": str(self.hdf5_path),
                 "skipped_jsonl": str(self.skipped_path),
             },
-        }
-
-    def hdf5_attrs(self) -> dict[str, Any]:
-        return {
-            "n_exams_seen": int(self.n_exams_seen),
-            "n_exams_kept": int(self.n_exams_kept),
-            "n_exams_skipped": int(self.n_exams_skipped),
-            "n_leads_seen": int(self.n_leads_seen),
-            "n_leads_kept": int(self.n_leads_kept),
-            "n_leads_skipped": int(self.n_leads_skipped),
-            "n_candidate_beats": int(self.n_candidate_beats),
-            "n_beats_kept": int(self.n_beats_kept),
-            "n_beats_skipped": int(self.n_beats_skipped),
-            "skipped_breakdown_json": json.dumps(dict(self._skip_breakdown)),
-            "report_json_path": str(self.report_path),
-            "skip_report_path": str(self.skipped_path),
         }
 
     def close(self) -> None:

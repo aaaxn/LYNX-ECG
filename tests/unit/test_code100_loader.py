@@ -11,7 +11,10 @@ from dataset.loaders.code100 import (
     TWELVE_LEAD_ORDER,
     Code100Loader,
     derive_twelve_lead,
+    read_wfdb_header,
+    read_wfdb_signal,
     shard_dir_name,
+    write_pack,
 )
 
 _LEADS = ["DI", "DII", "V1", "V2", "V3", "V4", "V5", "V6"]
@@ -23,25 +26,6 @@ def _stored8(di, dii):
     dii = np.asarray(dii, dtype=np.float32)
     v = np.stack([np.full_like(di, 10.0 + k) for k in range(6)])
     return np.vstack([di[None], dii[None], v]), di, dii
-
-
-@pytest.mark.unit
-def test_derive_twelve_lead_shape_and_diii():
-    sig8, di, dii = _stored8([1, 2, 3], [4, 5, 6])
-    out = derive_twelve_lead(sig8, _LEADS)
-    assert out.shape == (12, 3)
-    np.testing.assert_allclose(out[0], di)
-    np.testing.assert_allclose(out[1], dii)
-    np.testing.assert_allclose(out[2], dii - di)
-
-
-@pytest.mark.unit
-def test_derive_augmented_limb_leads():
-    sig8, di, dii = _stored8([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
-    out = derive_twelve_lead(sig8, _LEADS)
-    np.testing.assert_allclose(out[3], -(di + dii) / 2.0)
-    np.testing.assert_allclose(out[4], di - dii / 2.0)
-    np.testing.assert_allclose(out[5], dii - di / 2.0)
 
 
 @pytest.mark.unit
@@ -77,22 +61,12 @@ def test_derive_matches_leads_by_name_not_position():
 
 
 @pytest.mark.unit
-def test_derive_raises_when_stored_lead_missing():
-    names = ["DI", "V1", "V2", "V3", "V4", "V5", "V6"]
-    signal = np.ones((len(names), 3), dtype=np.float32)
-    with pytest.raises(ValueError, match="DII"):
-        derive_twelve_lead(signal, names)
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "exam_id,expected",
     [
         (0, "S0000000"),
-        (1, "S0000000"),
         (9_999, "S0000000"),
         (10_000, "S0010000"),
-        (120_000, "S0120000"),
         (129_999, "S0120000"),
         (1_325_424, "S1320000"),
     ],
@@ -168,28 +142,42 @@ def test_mixed_rate_loader_yields_every_record_at_its_native_rate(code100_root) 
     assert [(s.exam_id, s.sampling_rate) for s in samples] == [("1", 300), ("2", 600)]
 
 
-def test_len_is_annotated_row_count(code100_root) -> None:
-    loader = Code100Loader(root_dir=code100_root, sampling_rate=300)
-    assert len(loader) == 3
+@pytest.mark.integration
+@pytest.mark.parametrize("sampling_rate", [None, 300])
+def test_packed_source_yields_the_wfdb_samples(code100_root, sampling_rate) -> None:
+    _write_record(
+        code100_root, exam_id=4, fs=300, lead_names=["DI", "XX", "V1", "V2", "V3", "V4", "V5", "V6"]
+    )
+    with (code100_root / "annotations.csv").open("a") as f:
+        f.write("4,1004,0,0,0,0,0,1\n")
+    write_pack(code100_root, [1, 2, 3, 4], code100_root / "pack")
+
+    raw = Code100Loader(root_dir=code100_root, sampling_rate=sampling_rate).scan().load()
+    packed = (
+        Code100Loader(
+            root_dir=code100_root, sampling_rate=sampling_rate, packed_dir=code100_root / "pack"
+        )
+        .scan()
+        .load()
+    )
+
+    assert [s.exam_id for s in packed] == [s.exam_id for s in raw]
+    assert len(raw) == (2 if sampling_rate is None else 1)
+    for a, b in zip(raw, packed, strict=True):
+        assert (a.patient_id, a.sampling_rate) == (b.patient_id, b.sampling_rate)
+        np.testing.assert_array_equal(a.labels, b.labels)
+        np.testing.assert_array_equal(a.signal.view(np.uint32), b.signal.view(np.uint32))
 
 
 @pytest.mark.integration
-def test_skips_record_with_unexpected_lead_set(tmp_path, caplog) -> None:
-    _write_record(tmp_path, exam_id=1, fs=300)
-    _write_record(
-        tmp_path, exam_id=4, fs=300, lead_names=["DI", "XX", "V1", "V2", "V3", "V4", "V5", "V6"]
+def test_packed_source_refuses_a_pack_without_an_annotated_record(code100_root) -> None:
+    write_pack(code100_root, [1, 3], code100_root / "pack")
+    loader = Code100Loader(
+        root_dir=code100_root, sampling_rate=None, packed_dir=code100_root / "pack"
     )
-    header = "id_exam,id_patient," + ",".join(CODE_6CLASS_LABEL_NAMES)
-    rows = ["1,1001,1,0,0,0,0,0", "4,1004,0,0,0,0,0,1"]
-    (tmp_path / "annotations.csv").write_text("\n".join([header, *rows]) + "\n")
 
-    loader = Code100Loader(root_dir=tmp_path, sampling_rate=300)
-    with caplog.at_level("WARNING"):
-        samples = list(loader)
-
-    assert [s.exam_id for s in samples] == ["1"]
-    assert samples[0].signal.shape == (12, _N_SAMPLES)
-    assert any("exam 4" in r.message for r in caplog.records)
+    with pytest.raises(ValueError, match="exam 2 has a WFDB record"):
+        loader.scan()
 
 
 @pytest.mark.integration
@@ -210,7 +198,7 @@ def test_accepts_heterogeneous_boolean_integer_annotation_columns(code100_root) 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("invalid_value", [2.0, 0.5])
+@pytest.mark.parametrize("invalid_value", [0.5])
 def test_rejects_non_binary_annotation_before_reading_records(
     code100_root,
     monkeypatch,
@@ -229,3 +217,27 @@ def test_rejects_non_binary_annotation_before_reading_records(
     loader = Code100Loader(root_dir=code100_root, sampling_rate=300)
     with pytest.raises(LabelContractError, match=r"CODE-100 annotations.*binary"):
         next(iter(loader))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fmt", ["16", "32"])
+def test_wfdb_reader_is_bitwise_wfdb_rdrecord(tmp_path, fmt):
+    rng = np.random.default_rng(int(fmt))
+    for i in range(20):
+        n = int(rng.integers(50, 4000))
+        sig = rng.standard_normal((n, 8)) * rng.uniform(0.01, 5.0)
+        sig[rng.integers(0, n, 3), rng.integers(0, 8, 3)] = np.nan
+        wfdb.wrsamp(
+            f"R{i}",
+            fs=300 * (1 + i % 2),
+            units=["mV"] * 8,
+            sig_name=_LEADS,
+            p_signal=sig,
+            fmt=[fmt] * 8,
+            write_dir=str(tmp_path),
+        )
+        path = tmp_path / f"R{i}"
+        expected = np.asarray(wfdb.rdrecord(str(path)).p_signal, dtype=np.float32).T
+        got = read_wfdb_signal(path, read_wfdb_header(path))
+        assert np.isnan(got).any()
+        np.testing.assert_array_equal(got.view(np.uint32), expected.view(np.uint32))

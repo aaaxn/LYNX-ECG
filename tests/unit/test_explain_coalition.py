@@ -18,6 +18,7 @@ from explain.coalition import (
 )
 from explain.region_intervention import RegionNodeMasks
 from models.hier_model import ModelOutput
+from tests.fixtures.hier_graph import with_beat_timing
 
 pytestmark = pytest.mark.unit
 
@@ -33,18 +34,20 @@ class _SumNodeModel(nn.Module):
 
 
 def _analytic_inputs() -> dict:
-    return {
-        "x": torch.tensor([[0.25], [0.50], [1.00], [-0.25]]),
-        "edge_index": torch.tensor([[0, 1, 2], [1, 2, 3]]),
-        "edge_attr": torch.empty((3, 0)),
-        "subgraph_node_batch": torch.zeros(4, dtype=torch.long),
-        "super_edge_index": torch.empty((2, 0), dtype=torch.long),
-        "super_edge_step": torch.empty(0, dtype=torch.long),
-        "subgraph_lead": torch.zeros(1, dtype=torch.long),
-        "subgraph_exam": torch.zeros(1, dtype=torch.long),
-        "subgraph_beat": torch.zeros(1, dtype=torch.long),
-        "batch_size": 1,
-    }
+    return with_beat_timing(
+        {
+            "x": torch.tensor([[0.25], [0.50], [1.00], [-0.25]]),
+            "edge_index": torch.tensor([[0, 1, 2], [1, 2, 3]]),
+            "edge_attr": torch.empty((3, 0)),
+            "subgraph_node_batch": torch.zeros(4, dtype=torch.long),
+            "super_edge_index": torch.empty((2, 0), dtype=torch.long),
+            "super_edge_step": torch.empty(0, dtype=torch.long),
+            "subgraph_lead": torch.zeros(1, dtype=torch.long),
+            "subgraph_exam": torch.zeros(1, dtype=torch.long),
+            "subgraph_beat": torch.zeros(1, dtype=torch.long),
+            "batch_size": 1,
+        }
+    )
 
 
 def test_exact_regional_shapley_allocates_an_additive_deletion_game():
@@ -84,24 +87,6 @@ def test_exact_regional_shapley_splits_redundant_pair_evidence():
 
     assert result.contributions == pytest.approx({"pr": 0.5, "qrs": 0.5, "t": 0.0})
     assert result.pair_interactions == pytest.approx({"pr+qrs": 1.0, "pr+t": 0.0, "qrs+t": 0.0})
-
-
-def test_exact_regional_shapley_preserves_a_suppressive_region():
-    result = exact_regional_shapley(
-        {
-            "intact": 10.0,
-            "pr": 8.0,
-            "qrs": 9.0,
-            "t": 10.5,
-            "pr+qrs": 7.0,
-            "pr+t": 8.5,
-            "qrs+t": 9.5,
-            "pr+qrs+t": 7.5,
-        }
-    )
-
-    assert result.contributions == pytest.approx({"pr": 2.0, "qrs": 1.0, "t": -0.5})
-    assert result.joint_drop == pytest.approx(2.5)
 
 
 def test_exact_regional_shapley_includes_third_region_context():
@@ -187,27 +172,6 @@ def test_factorial_pair_effect_has_documented_relation_to_shapley_pair_interacti
     )
 
 
-def test_factorial_main_effect_equals_uniform_average_marginal_presence_effect():
-    values = {
-        "intact": 10.0,
-        "pr": 8.0,
-        "qrs": 7.0,
-        "t": 9.0,
-        "pr+qrs": 4.0,
-        "pr+t": 7.5,
-        "qrs+t": 6.0,
-        "pr+qrs+t": 2.0,
-    }
-
-    result = factorial_effects(values)
-
-    expected_pr = ((10.0 - 8.0) + (7.0 - 4.0) + (9.0 - 7.5) + (6.0 - 2.0)) / 4
-    assert result.effects["pr"] == pytest.approx(expected_pr)
-    assert result.effects["pr*qrs"] == pytest.approx(
-        ((10.0 - 8.0 - 7.0 + 4.0) + (9.0 - 7.5 - 6.0 + 2.0)) / 4
-    )
-
-
 def test_analytic_model_evaluates_triple_state_for_exact_shapley():
     masks = RegionNodeMasks(
         pr=torch.tensor([False, True, False, False]),
@@ -234,6 +198,7 @@ def test_triple_coalition_cascades_an_emptied_subgraph_but_keeps_exam_valid():
     inputs["subgraph_lead"] = torch.tensor([0, 1])
     inputs["subgraph_exam"] = torch.tensor([0, 0])
     inputs["subgraph_beat"] = torch.tensor([0, 0])
+    inputs = with_beat_timing(inputs)
     masks = RegionNodeMasks(
         pr=torch.tensor([True, False, False, False]),
         qrs=torch.tensor([False, True, False, False]),
@@ -259,6 +224,7 @@ def test_triple_that_empties_the_whole_exam_is_invalid_for_shapley():
     inputs["edge_index"] = inputs["edge_index"][:, :2]
     inputs["edge_attr"] = inputs["edge_attr"][:2]
     inputs["subgraph_node_batch"] = torch.zeros(3, dtype=torch.long)
+    inputs = with_beat_timing(inputs)
     masks = RegionNodeMasks(
         pr=torch.tensor([True, False, False]),
         qrs=torch.tensor([False, True, False]),

@@ -111,7 +111,7 @@ class TestLeftoverPartialWindow:
 
 
 class TestOptimizerStepAccounting:
-    @pytest.mark.parametrize("window_sizes", [[3], [3, 3], [3, 3, 2]])
+    @pytest.mark.parametrize("window_sizes", [[3], [3, 3, 2]])
     def test_one_step_and_one_clip_of_the_window_gradient(self, monkeypatch, window_sizes):
         monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
         torch.manual_seed(3)

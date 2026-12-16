@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from config.train_models import SubgraphRepresentationConfig
 from training.evaluate import EvalReport, evaluate_test
 
 pytestmark = pytest.mark.unit
@@ -24,6 +26,8 @@ def _write_ckpt(path: Path, class_names: list[str], thresholds: torch.Tensor) ->
         "scheduler_state": {},
         "epoch": 0,
         "metrics": {},
+        "symmetrize_edges": False,
+        "subgraph_representation": SubgraphRepresentationConfig().model_dump(),
         "thresholds": thresholds,
         "class_names": class_names,
     }
@@ -67,6 +71,8 @@ def test_evaluate_test_rejects_checkpoint_without_class_names(tmp_path: Path, mo
         "scheduler_state": {},
         "epoch": 0,
         "metrics": {},
+        "symmetrize_edges": False,
+        "subgraph_representation": SubgraphRepresentationConfig().model_dump(),
         "thresholds": torch.tensor([0.3, 0.4, 0.5]),
     }
     torch.save(state, ckpt)
@@ -90,6 +96,8 @@ def test_evaluate_test_rejects_missing_per_class_thresholds(tmp_path: Path) -> N
         "scheduler_state": {},
         "epoch": 0,
         "metrics": {},
+        "symmetrize_edges": False,
+        "subgraph_representation": SubgraphRepresentationConfig().model_dump(),
         "class_names": ["A", "B", "C"],
     }
     torch.save(state, ckpt)
@@ -102,3 +110,26 @@ def test_evaluate_test_rejects_missing_per_class_thresholds(tmp_path: Path) -> N
             class_names=["A", "B", "C"],
             device=torch.device("cpu"),
         )
+
+
+@pytest.mark.parametrize(("rank", "writes"), [(0, True), (1, False)])
+def test_only_rank_0_writes_test_metrics(tmp_path: Path, monkeypatch, rank, writes) -> None:
+    ckpt = tmp_path / "best.pt"
+    _write_ckpt(ckpt, ["A", "B", "C"], torch.tensor([0.3, 0.4, 0.5]))
+    _stub_complete_evaluation(monkeypatch)
+    monkeypatch.setattr("training.ddp.rank", lambda: rank)
+    out_json = tmp_path / "run" / "test_metrics.json"
+
+    metrics = evaluate_test(
+        model=_StubModel(),
+        test_loader=[],
+        ckpt_path=ckpt,
+        class_names=["A", "B", "C"],
+        device=torch.device("cpu"),
+        out_json=out_json,
+    )
+
+    assert metrics == _complete_report().metrics
+    assert out_json.exists() is writes
+    if writes:
+        assert json.loads(out_json.read_text())["metrics"] == metrics

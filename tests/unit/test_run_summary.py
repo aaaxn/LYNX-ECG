@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import json
+from typing import TypedDict, Unpack
 
 import numpy as np
 import pytest
 
-from config.train_models import SamplingConfig
+from config.train_models import SamplingConfig, TrainPreset
 from training.run_summary import (
     RepresentationProvenance,
     build_run_summary,
     format_run_summary,
-    read_preset_snapshot_seed,
-    write_preset_snapshot,
     write_run_summary,
 )
 
@@ -25,8 +24,6 @@ _PROVENANCE = RepresentationProvenance(
 
 
 def _preset(num_workers: int = 0):
-    from config.train_models import TrainPreset
-
     return TrainPreset.model_validate(
         {
             "run_name": "demo",
@@ -45,10 +42,9 @@ def _preset(num_workers: int = 0):
                     "gine": {"mlp_hidden": 64},
                 },
                 "dropout": 0.1,
-                "gatv2_heads": 4,
-                "gatv2_layers": 1,
-                "gatv2_max_edge_step": 1,
-                "gatv2_edge_step_mode": "signed",
+                "axial_layers": 1,
+                "axial_lead_layers": 1,
+                "axial_heads": 4,
                 "head_hidden_multiplier": 0.5,
                 "head_dropout": 0.04,
             },
@@ -90,10 +86,21 @@ def _toy_dataset() -> dict:
     }
 
 
-def test_build_run_summary_basic_shape():
-    fx = _toy_dataset()
-    s = build_run_summary(
-        preset=_preset(),
+class _SummaryOptions(TypedDict, total=False):
+    edges_per_exam: np.ndarray
+    model_parameter_count: int
+    trainable_parameter_count: int
+
+
+def _summary(
+    fx: dict,
+    *,
+    preset: TrainPreset,
+    representation_provenance: RepresentationProvenance = _PROVENANCE,
+    **options: Unpack[_SummaryOptions],
+) -> dict:
+    return build_run_summary(
+        preset=preset,
         dataset_path="/data/x.h5",
         sampling_rate=500,
         total_exams=10,
@@ -107,10 +114,14 @@ def test_build_run_summary_basic_shape():
         test_idx=fx["test_idx"],
         device="cpu",
         world_size=1,
-        representation_provenance=_PROVENANCE,
-        model_parameter_count=1234,
-        trainable_parameter_count=1200,
+        representation_provenance=representation_provenance,
+        **options,
     )
+
+
+def test_build_run_summary_basic_shape():
+    fx = _toy_dataset()
+    s = _summary(fx, preset=_preset(), model_parameter_count=1234, trainable_parameter_count=1200)
     assert s["dataset"] == {
         "path": "/data/x.h5",
         "exams": 10,
@@ -134,23 +145,7 @@ def test_build_run_summary_basic_shape():
 
 def test_build_run_summary_prevalence_counts_and_pos_weight():
     fx = _toy_dataset()
-    s = build_run_summary(
-        preset=_preset(),
-        dataset_path="/data/x.h5",
-        sampling_rate=500,
-        total_exams=10,
-        total_graphs=40,
-        num_leads=12,
-        class_names=fx["class_names"],
-        exam_labels=fx["exam_labels"],
-        graphs_per_exam=fx["graphs_per_exam"],
-        train_idx=fx["train_idx"],
-        val_idx=fx["val_idx"],
-        test_idx=fx["test_idx"],
-        device="cpu",
-        world_size=1,
-        representation_provenance=_PROVENANCE,
-    )
+    s = _summary(fx, preset=_preset())
     assert s["prevalence"]["A"]["train"]["count"] == 7
     assert s["prevalence"]["A"]["train"]["pct"] == pytest.approx(7 / 8 * 100, rel=1e-6)
     assert s["prevalence"]["A"]["pos_weight_train"] == pytest.approx(1 / 7, rel=1e-6)
@@ -164,44 +159,12 @@ def test_build_run_summary_class_count_mismatch_raises():
     fx = _toy_dataset()
     bad_labels = fx["exam_labels"][:, :2]
     with pytest.raises(ValueError, match=r"exam_labels.shape\[1\]"):
-        build_run_summary(
-            preset=_preset(),
-            dataset_path="/data/x.h5",
-            sampling_rate=500,
-            total_exams=10,
-            total_graphs=40,
-            num_leads=12,
-            class_names=fx["class_names"],
-            exam_labels=bad_labels,
-            graphs_per_exam=fx["graphs_per_exam"],
-            train_idx=fx["train_idx"],
-            val_idx=fx["val_idx"],
-            test_idx=fx["test_idx"],
-            device="cpu",
-            world_size=1,
-            representation_provenance=_PROVENANCE,
-        )
+        _summary({**fx, "exam_labels": bad_labels}, preset=_preset())
 
 
 def test_write_run_summary_strips_non_finite_floats(tmp_path):
     fx = _toy_dataset()
-    s = build_run_summary(
-        preset=_preset(),
-        dataset_path="/data/x.h5",
-        sampling_rate=500,
-        total_exams=10,
-        total_graphs=40,
-        num_leads=12,
-        class_names=fx["class_names"],
-        exam_labels=fx["exam_labels"],
-        graphs_per_exam=fx["graphs_per_exam"],
-        train_idx=fx["train_idx"],
-        val_idx=fx["val_idx"],
-        test_idx=fx["test_idx"],
-        device="cpu",
-        world_size=1,
-        representation_provenance=_PROVENANCE,
-    )
+    s = _summary(fx, preset=_preset())
     s["prevalence"]["A"]["pos_weight_train"] = float("inf")
     out = tmp_path / "run_summary.json"
     write_run_summary(s, out)
@@ -211,8 +174,6 @@ def test_write_run_summary_strips_non_finite_floats(tmp_path):
 
 
 def test_run_summary_exposes_representation_provenance_and_effective_edges():
-    from config.train_models import TrainPreset
-
     fx = _toy_dataset()
     payload = _preset().model_dump()
     payload["subgraph_representation"] = {
@@ -223,21 +184,9 @@ def test_run_summary_exposes_representation_provenance_and_effective_edges():
     preset = TrainPreset.model_validate(payload)
     edges_per_exam = np.arange(10, 20, dtype=np.int64)
 
-    summary = build_run_summary(
+    summary = _summary(
+        fx,
         preset=preset,
-        dataset_path="/data/x.h5",
-        sampling_rate=500,
-        total_exams=10,
-        total_graphs=40,
-        num_leads=12,
-        class_names=fx["class_names"],
-        exam_labels=fx["exam_labels"],
-        graphs_per_exam=fx["graphs_per_exam"],
-        train_idx=fx["train_idx"],
-        val_idx=fx["val_idx"],
-        test_idx=fx["test_idx"],
-        device="cpu",
-        world_size=1,
         representation_provenance=RepresentationProvenance(
             graph_type="natural",
             graph_x_axis="index",
@@ -271,54 +220,24 @@ def test_run_summary_exposes_representation_provenance_and_effective_edges():
     assert summary["splits"]["test"]["subgraph_edges"] == int(edges_per_exam[[9]].sum())
 
 
-def test_preset_snapshot_contains_historical_representation_defaults(tmp_path):
-    out = tmp_path / "preset.json"
-
-    write_preset_snapshot(_preset(), out)
-
-    payload = json.loads(out.read_text())
-    assert payload["subgraph_representation"] == {
-        "adjacency": "stored_visibility",
-        "edge_attributes": "derived",
-    }
-
-
-def test_snapshot_seed_is_read_from_a_snapshot_of_another_schema(tmp_path):
-    out = tmp_path / "preset.json"
-    out.write_text(json.dumps({"split_path": "splits/old.csv", "optim": {"seed": 1111}}))
-
-    assert read_preset_snapshot_seed(out) == 1111
-
-
 @pytest.mark.parametrize(
     ("sampling", "n_neg_per_epoch"),
-    [(SamplingConfig(), None), (SamplingConfig(mode="dynamic_pos_neg", n_neg=1), 1)],
+    [
+        (SamplingConfig(), None),
+        (SamplingConfig(mode="dynamic_pos_neg", n_neg=1), 1),
+        (SamplingConfig(mode="dynamic_pos_neg", n_neg=1, cyclic_ipw=True), 1),
+    ],
 )
 def test_build_run_summary_records_epoch_composition(sampling, n_neg_per_epoch):
     fx = _toy_dataset()
-    s = build_run_summary(
-        preset=_preset().model_copy(update={"sampling": sampling}),
-        dataset_path="/data/x.h5",
-        sampling_rate=500,
-        total_exams=10,
-        total_graphs=40,
-        num_leads=12,
-        class_names=fx["class_names"],
-        exam_labels=fx["exam_labels"],
-        graphs_per_exam=fx["graphs_per_exam"],
-        train_idx=fx["train_idx"],
-        val_idx=fx["val_idx"],
-        test_idx=fx["test_idx"],
-        device="cpu",
-        world_size=1,
-        representation_provenance=_PROVENANCE,
-    )
+    s = _summary(fx, preset=_preset().model_copy(update={"sampling": sampling}))
     train_labels = fx["exam_labels"][fx["train_idx"]]
     n_pos = int((train_labels.sum(axis=1) > 0).sum())
     n_neg = len(fx["train_idx"]) - n_pos
     epoch_neg = n_neg if n_neg_per_epoch is None else n_neg_per_epoch
     assert s["sampling"] == {
         "mode": sampling.mode,
+        "cyclic_ipw": sampling.cyclic_ipw,
         "pool": {"n_pos": n_pos, "n_neg": n_neg},
         "per_epoch": {"exams": n_pos + epoch_neg, "n_pos": n_pos, "n_neg": epoch_neg},
     }
@@ -327,26 +246,12 @@ def test_build_run_summary_records_epoch_composition(sampling, n_neg_per_epoch):
         "ids_absent_from_dataset": {"train": 0, "val": 0, "test": 0},
         "test_part": {"exams": 1, "positives": {"A": 0, "B": 1, "C": 0}},
     }
-    assert f"{sampling.mode}:" in format_run_summary(s)
+    formatted = format_run_summary(s)
+    assert f"{sampling.mode}:" in formatted
+    assert ("cyclic negative ring with exact IPW BCE" in formatted) is sampling.cyclic_ipw
 
 
 def test_normalize_class_name_handles_bytes():
     fx = _toy_dataset()
-    s = build_run_summary(
-        preset=_preset(),
-        dataset_path="/data/x.h5",
-        sampling_rate=500,
-        total_exams=10,
-        total_graphs=40,
-        num_leads=12,
-        class_names=[b"A", b"B", b"C"],
-        exam_labels=fx["exam_labels"],
-        graphs_per_exam=fx["graphs_per_exam"],
-        train_idx=fx["train_idx"],
-        val_idx=fx["val_idx"],
-        test_idx=fx["test_idx"],
-        device="cpu",
-        world_size=1,
-        representation_provenance=_PROVENANCE,
-    )
+    s = _summary({**fx, "class_names": [b"A", b"B", b"C"]}, preset=_preset())
     assert s["classes"]["names"] == ["A", "B", "C"]

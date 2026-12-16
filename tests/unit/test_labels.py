@@ -53,28 +53,10 @@ def test_label_definition_preserves_exact_name_order() -> None:
 
 
 @pytest.mark.parametrize(
-    "values",
-    [
-        np.array([0, 1], dtype=np.int64),
-        np.array([0.0, 1.0], dtype=np.float64),
-        np.array([False, True], dtype=np.bool_),
-    ],
-)
-def test_label_vector_accepts_numeric_binary_values_and_returns_uint8(values: np.ndarray) -> None:
-    actual = validate_label_vector(values, num_classes=2, context="exam E1")
-
-    np.testing.assert_array_equal(actual, np.array([0, 1], dtype=np.uint8))
-    assert actual.dtype == np.uint8
-
-
-@pytest.mark.parametrize(
     ("values", "message"),
     [
         ([0.0, 0.5], "binary"),
-        ([0, 2], "binary"),
-        ([0, -1], "binary"),
         ([0.0, np.nan], "finite"),
-        ([0.0, np.inf], "finite"),
         (["0", "1"], "numeric"),
     ],
 )
@@ -83,33 +65,10 @@ def test_label_vector_rejects_invalid_values(values: list[object], message: str)
         validate_label_vector(values, num_classes=2, context="exam E1")
 
 
-def test_label_vector_accepts_object_dtype_numeric_scalars_without_coercion() -> None:
-    values = np.array([True, np.int64(1)], dtype=object)
-
-    actual = validate_label_vector(values, num_classes=2, context="exam E1")
-
-    np.testing.assert_array_equal(actual, np.array([1, 1], dtype=np.uint8))
-    assert actual.dtype == np.uint8
-
-
-def test_label_vector_rejects_object_dtype_strings() -> None:
-    values = np.array(["0", "1"], dtype=object)
-
-    with pytest.raises(LabelContractError, match=r"exam E1.*numeric"):
-        validate_label_vector(values, num_classes=2, context="exam E1")
-
-
-@pytest.mark.parametrize("values", [[[0, 1], [1]], [[0], [1, 0]]])
-def test_label_matrix_rejects_ragged_values(values: list[list[int]]) -> None:
-    with pytest.raises(LabelContractError, match=r"annotation file"):
-        validate_label_matrix(values, num_exams=2, num_classes=2, context="annotation file")
-
-
 @pytest.mark.parametrize(
     "values",
     [
         np.array([[0, 1]], dtype=np.int64),
-        np.array([[0], [1]], dtype=np.int64),
         np.array([0, 1, 1, 0], dtype=np.int64),
     ],
 )

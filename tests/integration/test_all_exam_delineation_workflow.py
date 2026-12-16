@@ -6,7 +6,6 @@ import pytest
 
 import explain.delineation_workflow as workflow
 from config.models import DatasetConfig
-from dataset.hdf5_writer import DatasetWriter
 from dataset.loaders import CODE_6CLASS_LABEL_NAMES
 from dataset.raw_signal import ExamSignal
 from dataset.records import ExamMetadata
@@ -22,7 +21,7 @@ from explain.delineation_workflow import (
     load_delineation_qc_report,
     write_delineation_qc_report,
 )
-from tests.fixtures.synthetic_graph_hdf5 import make_beat_graph
+from tests.fixtures.synthetic_graph_hdf5 import make_beat_graph, write_exams
 
 pytestmark = pytest.mark.integration
 
@@ -60,8 +59,8 @@ def _dataset(path):
             "graph_leads": [0, 1],
             "node_features": ["amplitude", "t_norm_beat"],
             "node_reduction": {
-                "method": "pip_anchored",
-                "pip_anchored": {"target_nodes": 8},
+                "method": "uniform",
+                "uniform": {"target_nodes": 8},
             },
             "graph": {"type": "natural"},
         }
@@ -73,36 +72,32 @@ def _dataset(path):
     labels[3, 3] = 1
     labels[4, 4] = 1
     labels[5, 5] = 1
-    writer = DatasetWriter(
-        path,
-        config=config,
-        label_taxonomy="codetest_6class",
-        label_names=CODE_6CLASS_LABEL_NAMES,
-        created_by_version="test",
-    )
+    exams = []
     for exam_idx, label_row in enumerate(labels):
         exam_id = f"E{exam_idx}"
-        writer.add_exam(
-            ExamMetadata(
-                exam_id=exam_id,
-                patient_id=f"P{exam_idx}",
-                strat_fold=exam_idx + 1,
-                labels=label_row,
-                label_names=CODE_6CLASS_LABEL_NAMES,
-                label_taxonomy="codetest_6class",
-                source_sampling_rate=400,
-            ),
-            [
-                make_beat_graph(
+        exams.append(
+            (
+                ExamMetadata(
                     exam_id=exam_id,
-                    lead=lead,
-                    beat_index=0,
-                    sampling_rate=400.0,
-                )
-                for lead in (0, 1)
-            ],
+                    patient_id=f"P{exam_idx}",
+                    strat_fold=exam_idx + 1,
+                    labels=label_row,
+                    label_names=CODE_6CLASS_LABEL_NAMES,
+                    label_taxonomy="codetest_6class",
+                    source_sampling_rate=400,
+                ),
+                [
+                    make_beat_graph(
+                        exam_id=exam_id,
+                        lead=lead,
+                        beat_index=0,
+                        sampling_rate=400.0,
+                    )
+                    for lead in (0, 1)
+                ],
+            )
         )
-    writer.finalize()
+    write_exams(path, config, exams)
     with h5py.File(path, "r+") as h5:
         graph_exam = h5["graph_exam_index"][:]
         graph_lead = h5["graph_lead"][:]

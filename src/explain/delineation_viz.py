@@ -14,7 +14,7 @@ from dataset.raw_signal import load_preprocessed_exam_signal
 from ecg_artifact_io import staged_artifact
 from explain.common_support import RegionDefinitionMethod
 from explain.delineation_qc import DelineationRecord
-from explain.delineation_workflow import DelineationQCReport
+from explain.delineation_workflow import DelineationQCReport, _BeatIndex
 from explain.ecg_taxonomy import REGION_ORDER, TWELVE_LEAD_DISPLAY_NAMES
 from explain.region_intervention import FixedRegionProtocol, fixed_region_intervals
 
@@ -51,33 +51,16 @@ def _fixed_regions(
     }
 
 
-def _delineated_regions(record: DelineationRecord) -> dict[str, tuple[float, float]] | None:
-    if not record.complete:
-        return None
-    p_onset, qrs_onset, qrs_offset, t_onset, t_offset = record.fiducials.complete_triplet()
-    return {
-        "pr": (
-            float(p_onset - record.r_peak_sample),
-            float(qrs_onset - record.r_peak_sample),
-        ),
-        "qrs": (
-            float(qrs_onset - record.r_peak_sample),
-            float(qrs_offset - record.r_peak_sample),
-        ),
-        "t": (
-            float(t_onset - record.r_peak_sample),
-            float(t_offset - record.r_peak_sample),
-        ),
-    }
-
-
-def _seconds(
-    regions_in_samples: dict[str, tuple[float, float]], sampling_rate: int
+def _delineated_regions(
+    record: DelineationRecord, sampling_rate: int
 ) -> dict[str, tuple[float, float]]:
-    return {
-        name: (start / sampling_rate, end / sampling_rate)
-        for name, (start, end) in regions_in_samples.items()
-    }
+    r = record.r_peak_sample
+    regions = {}
+    for region, (start, end) in record.fiducials._bounds().items():
+        if start is None or end is None:
+            raise ValueError("complete triplet requires all five landmarks")
+        regions[region.value] = (float(start - r) / sampling_rate, float(end - r) / sampling_rate)
+    return regions
 
 
 def _draw_regions(ax: plt.Axes, regions: dict[str, tuple[float, float]]) -> None:
@@ -86,18 +69,13 @@ def _draw_regions(ax: plt.Axes, regions: dict[str, tuple[float, float]]) -> None
         ax.axvspan(start, end, color=REGION_COLORS[name], alpha=0.18, linewidth=0)
         ax.axvline(start, color=REGION_COLORS[name], linewidth=0.55, alpha=0.75)
         ax.axvline(end, color=REGION_COLORS[name], linewidth=0.55, alpha=0.75)
-
-
-def _duration_label(regions: dict[str, tuple[float, float]]) -> str:
-    values = {name: (end - start) * 1_000 for name, (start, end) in regions.items()}
-    return " | ".join(f"{name.upper()} {values[name]:.0f} ms" for name in REGION_ORDER)
-
-
-def _annotate_complete(ax: plt.Axes, regions: dict[str, tuple[float, float]]) -> None:
+    label = " | ".join(
+        f"{name.upper()} {(end - start) * 1_000:.0f} ms" for name, (start, end) in regions.items()
+    )
     ax.text(
         0.02,
         0.90,
-        f"complete | {_duration_label(regions)}",
+        f"complete | {label}",
         transform=ax.transAxes,
         ha="left",
         va="top",
@@ -120,10 +98,6 @@ def _annotate_incomplete(ax: plt.Axes, reasons: str) -> None:
     )
 
 
-def _draw_r_anchor(ax: plt.Axes) -> None:
-    ax.axvline(0.0, color="#555555", linestyle="--", linewidth=0.7)
-
-
 def _protocol_columns(report: DelineationQCReport) -> tuple[str, str, str]:
     return (
         METHOD_LABELS[RegionDefinitionMethod.FIXED_LEGACY],
@@ -131,10 +105,6 @@ def _protocol_columns(report: DelineationQCReport) -> tuple[str, str, str]:
         f"{METHOD_LABELS[RegionDefinitionMethod.PROMINENCE]}: "
         f"{report.config.selected_prominence_candidate}",
     )
-
-
-def _record_index(report: DelineationQCReport) -> dict[int, DelineationRecord]:
-    return {record.graph_idx: record for record in report.records}
 
 
 def write_delineation_review_pdf(
@@ -148,7 +118,7 @@ def write_delineation_review_pdf(
     if report.dataset.path != str(dataset_path):
         raise ValueError("report dataset path does not match the overlay dataset")
     protocol_columns = _protocol_columns(report)
-    records = _record_index(report)
+    records = {record.graph_idx: record for record in report.records}
     pages = 0
 
     with (
@@ -156,12 +126,7 @@ def write_delineation_review_pdf(
         staged_artifact(output_path, overwrite=overwrite) as staged,
     ):
         sampling_rate = int(h5.attrs["sampling_rate"])
-        graph_exam = np.asarray(h5["graph_exam_index"][:], dtype=np.int64)
-        graph_lead = np.asarray(h5["graph_lead"][:], dtype=np.int64)
-        graph_beat = np.asarray(h5["graph_beat_index"][:], dtype=np.int64)
-        graph_start = np.asarray(h5["graph_start_sample"][:], dtype=np.int64)
-        graph_end = np.asarray(h5["graph_end_sample"][:], dtype=np.int64)
-        graph_rpeak = np.asarray(h5["graph_r_peak_sample"][:], dtype=np.int64)
+        index = _BeatIndex(h5)
 
         with PdfPages(staged) as pdf:
             for sample in report.review_sample:
@@ -183,25 +148,23 @@ def write_delineation_review_pdf(
                     for column, title in enumerate(protocol_columns):
                         axes[0, column].set_title(title, fontsize=10)
 
-                    exam_mask = graph_exam == sample.exam_idx
+                    beat_mask = (index.exam == sample.exam_idx) & (index.beat == beat_index)
                     for lead, lead_name in enumerate(TWELVE_LEAD_DISPLAY_NAMES):
-                        graph_matches = np.flatnonzero(
-                            exam_mask & (graph_lead == lead) & (graph_beat == beat_index)
-                        )
-                        for column in range(len(protocol_columns)):
-                            ax = axes[lead, column]
-                            _draw_r_anchor(ax)
+                        graph_matches = np.flatnonzero(beat_mask & (index.lead == lead))
+                        row = axes[lead]
+                        for ax in row:
+                            ax.axvline(0.0, color="#555555", linestyle="--", linewidth=0.7)
                             ax.grid(axis="x", alpha=0.12)
                             ax.tick_params(labelsize=6)
-                        axes[lead, 0].set_ylabel(lead_name, rotation=0, labelpad=16, fontsize=8)
+                        row[0].set_ylabel(lead_name, rotation=0, labelpad=16, fontsize=8)
 
                         if graph_matches.size != 1:
-                            for column in range(len(protocol_columns)):
-                                axes[lead, column].text(
+                            for ax in row:
+                                ax.text(
                                     0.5,
                                     0.5,
                                     "stored beat unavailable",
-                                    transform=axes[lead, column].transAxes,
+                                    transform=ax.transAxes,
                                     ha="center",
                                     va="center",
                                     fontsize=7,
@@ -209,9 +172,9 @@ def write_delineation_review_pdf(
                             continue
 
                         graph_idx = int(graph_matches[0])
-                        start = int(graph_start[graph_idx])
-                        end = int(graph_end[graph_idx])
-                        r_peak = int(graph_rpeak[graph_idx])
+                        start = int(index.start[graph_idx])
+                        end = int(index.end[graph_idx])
+                        r_peak = int(index.r_peak[graph_idx])
                         samples = np.arange(start, end + 1)
                         x = (samples - r_peak) / sampling_rate
                         y = exam_signal.signal[lead, start : end + 1]
@@ -220,36 +183,25 @@ def write_delineation_review_pdf(
                                 f"exam {sample.exam_idx} graph {graph_idx}: waveform slice "
                                 "does not match stored beat bounds"
                             )
-                        for column in range(len(protocol_columns)):
-                            axes[lead, column].plot(x, y, color="#111111", linewidth=0.7)
-                            axes[lead, column].set_xlim(float(x[0]), float(x[-1]))
+                        for ax in row:
+                            ax.plot(x, y, color="#111111", linewidth=0.7)
+                            ax.set_xlim(float(x[0]), float(x[-1]))
 
-                        fixed_legacy = _fixed_regions(
-                            r_peak,
-                            sampling_rate=sampling_rate,
-                            class_name=sample.class_name,
-                            protocol=FixedRegionProtocol.LEGACY,
-                        )
-                        fixed_standardized = _fixed_regions(
-                            r_peak,
-                            sampling_rate=sampling_rate,
-                            class_name=sample.class_name,
-                            protocol=FixedRegionProtocol.STANDARDIZED,
-                        )
-                        _draw_regions(axes[lead, 0], fixed_legacy)
-                        _annotate_complete(axes[lead, 0], fixed_legacy)
-                        _draw_regions(axes[lead, 1], fixed_standardized)
-                        _annotate_complete(axes[lead, 1], fixed_standardized)
+                        for ax, protocol in zip(row[:2], FixedRegionProtocol, strict=True):
+                            regions = _fixed_regions(
+                                r_peak,
+                                sampling_rate=sampling_rate,
+                                class_name=sample.class_name,
+                                protocol=protocol,
+                            )
+                            _draw_regions(ax, regions)
 
                         record = records[graph_idx]
-                        delineated = _delineated_regions(record)
-                        if delineated is None:
-                            reasons = ", ".join(reason.value for reason in record.reasons)
-                            _annotate_incomplete(axes[lead, 2], reasons)
+                        if record.complete:
+                            _draw_regions(row[2], _delineated_regions(record, sampling_rate))
                         else:
-                            regions = _seconds(delineated, sampling_rate)
-                            _draw_regions(axes[lead, 2], regions)
-                            _annotate_complete(axes[lead, 2], regions)
+                            reasons = ", ".join(reason.value for reason in record.reasons)
+                            _annotate_incomplete(row[2], reasons)
 
                     legend = [
                         Patch(facecolor=color, alpha=0.25, label=name.upper())

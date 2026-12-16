@@ -39,6 +39,7 @@ from explain.clinical_alignment import (
     region_node_mask,
     region_window,
 )
+from explain.controls import random_weight_model
 from explain.ecg_timing import exam_timing
 from training.bootstrap import median_iqr_ci
 from training.inference import load_checkpoint_and_dataset, resolve_device, single_exam_inputs
@@ -147,6 +148,11 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0, help="seed for the random-importance control")
     ap.add_argument("--n-boot", type=int, default=2000, help="bootstrap resamples for median CIs")
     ap.add_argument("--alpha", type=float, default=0.05, help="two-sided CI level")
+    ap.add_argument(
+        "--random-weights",
+        action="store_true",
+        help="attribute a copy of the model with freshly initialized weights (seed --seed)",
+    )
     ap.add_argument("--output", type=Path, default=None)
     args = ap.parse_args()
 
@@ -171,6 +177,8 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"incompatible checkpoint/dataset: {exc}") from exc
     model, meta = bundle.model, bundle.meta
+    if args.random_weights:
+        model = random_weight_model(model, args.seed)
     ckpt_classes = list(meta.class_names)
 
     with bundle, h5py.File(args.dataset, "r") as h5:
@@ -306,6 +314,7 @@ def main() -> None:
         ),
         "max_exams_per_class": args.max_exams_per_class,
         "seed": args.seed,
+        "random_weights": args.random_weights,
         "n_boot": args.n_boot,
         "alpha": args.alpha,
     }

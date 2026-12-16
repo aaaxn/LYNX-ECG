@@ -61,7 +61,16 @@ def require_limb_lead_identities(signals: Iterable[np.ndarray], *, context: str)
     canonical order DI, DII, DIII, AVR, AVL, AVF, V1..V6. An exam with
     non-finite samples has no residual; the signal QC of the build owns it.
     """
-    residuals = np.array([limb_lead_residual(signal) for signal in signals])
+    check_limb_lead_residuals(
+        np.array([limb_lead_residual(signal) for signal in signals]), context=context
+    )
+
+
+def check_limb_lead_residuals(residuals: np.ndarray, *, context: str) -> None:
+    """Raise ``LeadOrderError`` when the median of the exam residuals is too large.
+
+    NaN residuals (exams with non-finite samples) are left out.
+    """
     residuals = residuals[~np.isnan(residuals)]
     if residuals.size == 0:
         raise LeadOrderError(f"{context}: no exams with finite signals to check")

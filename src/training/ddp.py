@@ -56,7 +56,6 @@ def wrap_model(
     model: torch.nn.Module,
     *,
     find_unused_parameters: bool = False,
-    static_graph: bool | None = None,
 ) -> torch.nn.Module:
     """Wrap ``model`` in DDP on the current CUDA device; no-op single-process.
 
@@ -66,21 +65,21 @@ def wrap_model(
     Pass ``find_unused_parameters=True`` for models that can leave some
     parameters out of the autograd graph on a given step.
 
-    ``static_graph``: ``None`` (default) resolves to
-    ``not find_unused_parameters``. A model whose autograd graph varies per
-    batch must pass ``find_unused_parameters=True`` and keep a dynamic reducer.
+    The reducer is never static (``static_graph=False``). A static reducer
+    delays the first all-reduce to a hook that DDP attaches to the tensors it
+    finds in the forward output with ``torch.utils._pytree``. The model returns
+    a ``ModelOutput`` dataclass, which that flatten treats as one opaque leaf,
+    so the hook never runs and the ranks step on their local gradients.
     """
     if not is_distributed():
         return model
-    if static_graph is None:
-        static_graph = not find_unused_parameters
     local_rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
     return torch.nn.parallel.DistributedDataParallel(
         model,
         device_ids=[local_rank] if local_rank is not None else None,
         find_unused_parameters=find_unused_parameters,
         gradient_as_bucket_view=True,
-        static_graph=static_graph,
+        static_graph=False,
     )
 
 
@@ -96,16 +95,9 @@ def wrap_and_compile_model(
     Ordering invariant (do not reorder): compile wraps OUTSIDE DDP. Dynamo's
     ``DDPOptimizer`` splits the compiled graph at gradient-bucket boundaries
     to keep allreduce overlapped with backward, which requires DDP to be the
-    innermost wrapper compile sees. Accordingly ``static_graph`` is forced
-    off (via :func:`wrap_model`'s ``static_graph=False`` when
-    ``use_compile=True``): dynamo's ``DDPOptimizer`` path is developed and
-    tested against the default (non-static) reducer.
+    innermost wrapper compile sees.
     """
-    model = wrap_model(
-        base_model,
-        find_unused_parameters=find_unused_parameters,
-        static_graph=False if use_compile else None,
-    )
+    model = wrap_model(base_model, find_unused_parameters=find_unused_parameters)
     if use_compile:
         model = torch.compile(model, dynamic=True)
     return model

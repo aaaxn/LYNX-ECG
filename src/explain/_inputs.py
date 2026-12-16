@@ -13,9 +13,12 @@ REQUIRED_INPUT_KEYS = frozenset(
         "subgraph_lead",
         "subgraph_exam",
         "batch_size",
+        "node_rpeak_t",
+        "beat_feat",
+        "beat_rpeak_t",
     }
 )
-ALLOWED_INPUT_KEYS = REQUIRED_INPUT_KEYS | {"subgraph_beat"}
+ALLOWED_INPUT_KEYS = REQUIRED_INPUT_KEYS | {"subgraph_beat", "max_lead_beats", "max_beat_nodes"}
 
 
 def validate_input_keys(inputs: dict[str, Any]) -> None:

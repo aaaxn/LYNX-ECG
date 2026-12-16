@@ -64,54 +64,6 @@ def test_temporal_chain_is_deterministic_graph_local_and_exact() -> None:
     np.testing.assert_array_equal(attrs, expected_attrs)
 
 
-def test_stored_visibility_preserves_edge_array_and_derives_selected_endpoints() -> None:
-    from training.subgraph_representation import materialize_subgraph_representation
-
-    local_node_ptr = np.array([0, 2, 3, 7], dtype=np.int64)
-    stored = np.array([[0, 3, 3, 4], [1, 4, 6, 6]], dtype=np.int64)
-    node_t, node_x = _nodes()
-
-    actual, attrs = materialize_subgraph_representation(
-        stored,
-        local_node_ptr,
-        node_t,
-        node_x,
-        ["delta_t", "delta_y"],
-        _representation(),
-    )
-
-    assert actual is stored
-    expected_attrs = np.column_stack(
-        [
-            node_t[stored[1]] - node_t[stored[0]],
-            node_x[stored[1], 0] - node_x[stored[0], 0],
-        ]
-    ).astype(np.float32)
-    np.testing.assert_array_equal(attrs, expected_attrs)
-
-
-@pytest.mark.parametrize("adjacency", ["stored_visibility", "temporal_chain"])
-def test_zero_attributes_keep_two_channel_float32_shape(adjacency: str) -> None:
-    from training.subgraph_representation import materialize_subgraph_representation
-
-    local_node_ptr = np.array([0, 2, 3, 7], dtype=np.int64)
-    stored = np.array([[0, 3, 3], [1, 4, 6]], dtype=np.int64)
-    node_t, node_x = _nodes()
-
-    edges, attrs = materialize_subgraph_representation(
-        stored,
-        local_node_ptr,
-        node_t,
-        node_x,
-        ["delta_t", "delta_y"],
-        _representation(adjacency=adjacency, edge_attributes="zero"),
-    )
-
-    assert attrs.shape == (edges.shape[1], 2)
-    assert attrs.dtype == np.float32
-    assert np.count_nonzero(attrs) == 0
-
-
 def test_stored_ordering_is_checked_without_edge_attributes() -> None:
     from training.subgraph_representation import materialize_subgraph_representation
 
@@ -127,24 +79,6 @@ def test_stored_ordering_is_checked_without_edge_attributes() -> None:
             node_x,
             [],
             _representation(edge_attributes="derived"),
-        )
-
-
-def test_stored_ordering_is_checked_in_zero_attribute_mode() -> None:
-    from training.subgraph_representation import materialize_subgraph_representation
-
-    local_node_ptr = np.array([0, 2, 3, 7], dtype=np.int64)
-    stored = np.array([[1], [0]], dtype=np.int64)
-    node_t, node_x = _nodes()
-
-    with pytest.raises(ValueError, match=r"src < dst"):
-        materialize_subgraph_representation(
-            stored,
-            local_node_ptr,
-            node_t,
-            node_x,
-            ["delta_t", "delta_y"],
-            _representation(edge_attributes="zero"),
         )
 
 

@@ -45,7 +45,12 @@ from training.hdf5_meta import read_hdf5_meta
 from training.inference import batch_to_forward_kwargs, bf16_autocast, forward_batch
 from training.loaders import build_datasets, build_loaders_from_datasets
 from training.splits import resolve_splits
-from training.train import build_optimizer, configure_matmul_precision, run_training_step
+from training.train import (
+    _training_loss,
+    build_optimizer,
+    configure_matmul_precision,
+    run_training_step,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -200,6 +205,8 @@ class _LoaderFactory:
             test_dataset_path=Path(preset.test_dataset_path),
             symmetrize_edges=preset.symmetrize_edges,
             subgraph_representation=preset.subgraph_representation,
+            beat_timing=preset.model.beat_timing,
+            augment=preset.augment,
         )
 
     def _loaders(self, batch_size: int) -> tuple[DataLoader, DataLoader, DataLoader]:
@@ -267,6 +274,7 @@ def bench_step(
 ) -> dict[str, Any]:
     loader = factory.train_loader(batch_size, epoch=1)
     pool = _fetch_batch_pool(loader, pool_size)
+    loss_fn = _training_loss(loader)
     del loader
     exams_per_cycle = sum(int(b.num_graphs) for b in pool)
 
@@ -274,7 +282,6 @@ def bench_step(
     if use_compile:
         model = torch.compile(model, dynamic=True)
     optimizer = _build_optimizer(model, preset, device)
-    loss_fn = nn.BCEWithLogitsLoss()
     model.train()
 
     cycle = itertools.cycle(pool)
@@ -312,10 +319,9 @@ def bench_e2e(
     if use_compile:
         model = torch.compile(model, dynamic=True)
     optimizer = _build_optimizer(model, preset, device)
-    loss_fn = nn.BCEWithLogitsLoss()
-    model.train()
-
     loader = factory.train_loader(batch_size, epoch=2)
+    loss_fn = _training_loss(loader)
+    model.train()
     it = iter(loader)
     for batch in itertools.islice(it, warmup):
         _train_step(model, batch, optimizer, loss_fn, preset.optim.grad_clip_norm, device)

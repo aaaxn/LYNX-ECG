@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from training.bootstrap import (
-    bootstrap_scalar_ci,
     median_iqr_ci,
     paired_bootstrap_model_differences,
 )
@@ -118,62 +117,6 @@ def test_paired_bootstrap_validates_model_score_shapes_and_reference():
         )
 
 
-def test_scalar_point_is_full_sample_mean():
-    rng = np.random.default_rng(0)
-    values = rng.standard_normal(300)
-    ci = bootstrap_scalar_ci(values, n_boot=300, seed=0)
-    assert ci.point == pytest.approx(float(values.mean()))
-    assert ci.n_effective == 300
-
-
-def test_scalar_point_matches_median_statistic():
-    rng = np.random.default_rng(1)
-    values = rng.standard_normal(201)
-    ci = bootstrap_scalar_ci(values, statistic=np.median, n_boot=300, seed=0)
-    assert ci.point == pytest.approx(float(np.median(values)))
-
-
-def test_scalar_ci_orders_and_brackets_mean_of_known_dist():
-    rng = np.random.default_rng(2)
-    values = rng.random(2000)
-    ci = bootstrap_scalar_ci(values, n_boot=1000, seed=0)
-    assert ci.lo < ci.hi
-    assert ci.lo <= 0.5 <= ci.hi
-
-
-def test_scalar_ci_narrows_with_more_data():
-    rng = np.random.default_rng(3)
-    small = bootstrap_scalar_ci(rng.standard_normal(30), n_boot=500, seed=0)
-    big = bootstrap_scalar_ci(rng.standard_normal(3000), n_boot=500, seed=0)
-    assert (big.hi - big.lo) < (small.hi - small.lo)
-
-
-def test_scalar_drops_nonfinite():
-    values = np.array([1.0, 2.0, np.nan, 3.0, np.inf])
-    ci = bootstrap_scalar_ci(values, n_boot=100, seed=0)
-    assert ci.n_effective == 3
-    assert ci.point == pytest.approx(2.0)
-
-
-def test_scalar_reproducible_with_seed():
-    rng = np.random.default_rng(4)
-    values = rng.standard_normal(120)
-    a = bootstrap_scalar_ci(values, n_boot=300, seed=9)
-    b = bootstrap_scalar_ci(values, n_boot=300, seed=9)
-    assert (a.lo, a.hi, a.point) == (b.lo, b.hi, b.point)
-
-
-def test_scalar_validation_errors():
-    with pytest.raises(ValueError, match="empty"):
-        bootstrap_scalar_ci(np.array([]), n_boot=10)
-    with pytest.raises(ValueError, match="empty"):
-        bootstrap_scalar_ci(np.array([np.nan, np.inf]), n_boot=10)
-    with pytest.raises(ValueError, match="n_boot"):
-        bootstrap_scalar_ci(np.arange(5.0), n_boot=0)
-    with pytest.raises(ValueError, match="alpha"):
-        bootstrap_scalar_ci(np.arange(5.0), alpha=0.0)
-
-
 def test_median_iqr_ci_fields_and_median():
     values = [1.0, 2.0, 3.0, 4.0, 5.0]
     r = median_iqr_ci(values, n_boot=200, seed=0)
@@ -195,23 +138,3 @@ def test_median_iqr_ci_empty_is_nan_with_zero_n():
     r = median_iqr_ci([np.nan, np.inf], n_boot=100, seed=0)
     assert r["n"] == 0
     assert all(math.isnan(r[k]) for k in ("median", "q25", "q75", "ci_lo", "ci_hi"))
-
-
-def test_median_iqr_ci_matches_scalar_ci_median_bounds():
-    rng = np.random.default_rng(7)
-    values = rng.standard_normal(80)
-    r = median_iqr_ci(values, n_boot=300, seed=3)
-    ci = bootstrap_scalar_ci(values, statistic=np.median, n_boot=300, seed=3)
-    assert (r["ci_lo"], r["ci_hi"]) == (ci.lo, ci.hi)
-
-
-def test_scalar_vectorized_matches_loop_path_exactly():
-    rng = np.random.default_rng(12)
-    values = rng.standard_normal(500)
-    looped = bootstrap_scalar_ci(
-        values, statistic=np.median, n_boot=4000, seed=13, statistic_axis=False
-    )
-    vectorized = bootstrap_scalar_ci(
-        values, statistic=np.median, n_boot=4000, seed=13, statistic_axis=True
-    )
-    assert looped == vectorized

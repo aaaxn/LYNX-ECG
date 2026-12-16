@@ -12,36 +12,24 @@ from explain.ecg_taxonomy import (
     ECGRegion,
 )
 from explain.occlusion import (
+    CascadingNodeDeletionResult,
     EmptyExamError,
     TargetScore,
     delete_nodes_with_cascade,
     target_scores,
 )
 from explain.region_intervention import RegionNodeMasks
-from models.hier_model import HierGNNModel
+from models.hier_model import LynxECGModel
 
 SINGLE_PAIR_STATE_REGIONS = {
-    "intact": (),
-    "pr": (ECGRegion.PR,),
-    "qrs": (ECGRegion.QRS,),
-    "t": (ECGRegion.T,),
-    "pr+qrs": (ECGRegion.PR, ECGRegion.QRS),
-    "pr+t": (ECGRegion.PR, ECGRegion.T),
-    "qrs+t": (ECGRegion.QRS, ECGRegion.T),
+    state: tuple(ECGRegion(part) for part in state.split("+")) if state != "intact" else ()
+    for state in SINGLE_PAIR_STATE_ORDER
 }
 EIGHT_STATE_ORDER = (*SINGLE_PAIR_STATE_ORDER, "pr+qrs+t")
-FACTORIAL_TERM_ORDER = (
-    "pr",
-    "qrs",
-    "t",
-    "pr*qrs",
-    "pr*t",
-    "qrs*t",
-    "pr*qrs*t",
-)
+FACTORIAL_TERM_ORDER = tuple(state.replace("+", "*") for state in EIGHT_STATE_ORDER[1:])
 EIGHT_STATE_REGIONS = {
     **SINGLE_PAIR_STATE_REGIONS,
-    "pr+qrs+t": (ECGRegion.PR, ECGRegion.QRS, ECGRegion.T),
+    "pr+qrs+t": tuple(ECGRegion),
 }
 _STATE_BY_REGIONS = {
     frozenset(region.value for region in regions): state
@@ -98,29 +86,8 @@ class CoalitionEvaluation:
         return values
 
 
-def _finite_scores(
-    model: HierGNNModel,
-    inputs: dict[str, Any],
-    *,
-    target_classes: tuple[int, ...],
-    target_exam: int,
-) -> dict[int, TargetScore | None]:
-    scores = target_scores(
-        model,
-        inputs,
-        target_classes=target_classes,
-        target_exam=target_exam,
-    )
-    return {
-        target_class: (
-            score if math.isfinite(score.logit) and math.isfinite(score.probability) else None
-        )
-        for target_class, score in scores.items()
-    }
-
-
 def evaluate_eight_state_coalitions_multiclass(
-    model: HierGNNModel,
+    model: LynxECGModel,
     inputs: dict[str, Any],
     masks: RegionNodeMasks,
     *,
@@ -138,70 +105,37 @@ def evaluate_eight_state_coalitions_multiclass(
         target_class: [] for target_class in target_classes
     }
 
-    def append_state(
-        state: str,
-        regions: tuple[ECGRegion, ...],
-        scores: dict[int, TargetScore | None] | None,
-        *,
-        removed_nodes: int,
-        removed_subgraphs: int | None,
-        failure: Literal["empty_exam"] | None,
-    ) -> None:
-        for target_class in target_classes:
-            score = None if scores is None else scores[target_class]
-            if failure is not None:
-                class_failure: Literal["empty_exam", "non_finite_score"] | None = failure
-            elif score is None:
-                class_failure = "non_finite_score"
-            else:
-                class_failure = None
+    for state in EIGHT_STATE_ORDER:
+        regions = EIGHT_STATE_REGIONS[state]
+        if regions:
+            remove_mask = masks.for_coalition(set(regions))
+            try:
+                deletion = delete_nodes_with_cascade(inputs, remove_mask)
+            except EmptyExamError:
+                removed = int(remove_mask.sum().item())
+                for states in states_by_class.values():
+                    states.append(
+                        CoalitionStateScore(state, regions, None, removed, None, "empty_exam")
+                    )
+                continue
+        else:
+            deletion = CascadingNodeDeletionResult(inputs, 0, 0)
+
+        scores = target_scores(
+            model, deletion.inputs, target_classes=target_classes, target_exam=target_exam
+        )
+        for target_class, score in scores.items():
+            finite = math.isfinite(score.logit) and math.isfinite(score.probability)
             states_by_class[target_class].append(
                 CoalitionStateScore(
                     state=state,
                     regions=regions,
-                    score=score,
-                    removed_nodes=removed_nodes,
-                    removed_subgraphs=removed_subgraphs,
-                    failure=class_failure,
+                    score=score if finite else None,
+                    removed_nodes=deletion.removed_nodes,
+                    removed_subgraphs=deletion.removed_subgraphs,
+                    failure=None if finite else "non_finite_score",
                 )
             )
-
-    append_state(
-        "intact",
-        (),
-        _finite_scores(model, inputs, target_classes=target_classes, target_exam=target_exam),
-        removed_nodes=0,
-        removed_subgraphs=0,
-        failure=None,
-    )
-    for state in EIGHT_STATE_ORDER[1:]:
-        regions = EIGHT_STATE_REGIONS[state]
-        remove_mask = masks.for_coalition(set(regions))
-        try:
-            deletion = delete_nodes_with_cascade(model, inputs, remove_mask)
-        except EmptyExamError:
-            append_state(
-                state,
-                regions,
-                None,
-                removed_nodes=int(remove_mask.sum().item()),
-                removed_subgraphs=None,
-                failure="empty_exam",
-            )
-            continue
-        append_state(
-            state,
-            regions,
-            _finite_scores(
-                model,
-                deletion.inputs,
-                target_classes=target_classes,
-                target_exam=target_exam,
-            ),
-            removed_nodes=deletion.removed_nodes,
-            removed_subgraphs=deletion.removed_subgraphs,
-            failure=None,
-        )
     return {
         target_class: CoalitionEvaluation(states=tuple(states))
         for target_class, states in states_by_class.items()
@@ -209,7 +143,7 @@ def evaluate_eight_state_coalitions_multiclass(
 
 
 def evaluate_eight_state_coalitions(
-    model: HierGNNModel,
+    model: LynxECGModel,
     inputs: dict[str, Any],
     masks: RegionNodeMasks,
     *,
@@ -225,19 +159,7 @@ def evaluate_eight_state_coalitions(
     )[target_class]
 
 
-def _coalition_state(regions: frozenset[str]) -> str:
-    return _STATE_BY_REGIONS[regions]
-
-
-def exact_regional_shapley(values: Mapping[str, float]) -> ExactRegionalShapley:
-    """Allocate an exact eight-state PR-QRS-T deletion game.
-
-    Each contribution is the average marginal drop across all six deletion
-    orders. Pair interaction is the change in one region's marginal drop after
-    its partner is deleted, averaged without and with the third region already
-    deleted. Positive interaction therefore means the partner's absence makes
-    the region's deletion more consequential; negative means less consequential.
-    """
+def _checked_scores(values: Mapping[str, float]) -> dict[str, float]:
     expected = set(EIGHT_STATE_ORDER)
     missing = expected - values.keys()
     extra = values.keys() - expected
@@ -251,10 +173,23 @@ def exact_regional_shapley(values: Mapping[str, float]) -> ExactRegionalShapley:
     score = {state: float(values[state]) for state in EIGHT_STATE_ORDER}
     if any(not math.isfinite(value) for value in score.values()):
         raise ValueError("all eight coalition scores must be finite")
+    return score
+
+
+def exact_regional_shapley(values: Mapping[str, float]) -> ExactRegionalShapley:
+    """Allocate an exact eight-state PR-QRS-T deletion game.
+
+    Each contribution is the average marginal drop across all six deletion
+    orders. Pair interaction is the change in one region's marginal drop after
+    its partner is deleted, averaged without and with the third region already
+    deleted. Positive interaction therefore means the partner's absence makes
+    the region's deletion more consequential; negative means less consequential.
+    """
+    score = _checked_scores(values)
 
     def marginal(region: str, context: frozenset[str]) -> float:
-        before = score[_coalition_state(context)]
-        after = score[_coalition_state(context | {region})]
+        before = score[_STATE_BY_REGIONS[context]]
+        after = score[_STATE_BY_REGIONS[context | {region}]]
         return before - after
 
     contributions: dict[str, float] = {}
@@ -278,18 +213,13 @@ def exact_regional_shapley(values: Mapping[str, float]) -> ExactRegionalShapley:
         interactions[pair] = (without_third + with_third) / 2.0
 
     joint_drop = score["intact"] - score["pr+qrs+t"]
-    efficiency_error = sum(contributions.values()) - joint_drop
-    if not math.isclose(
-        sum(contributions.values()),
-        joint_drop,
-        rel_tol=1e-10,
-        abs_tol=1e-12,
-    ):
+    allocated = sum(contributions.values())
+    if not math.isclose(allocated, joint_drop, rel_tol=1e-10, abs_tol=1e-12):
         raise ArithmeticError("regional Shapley efficiency check failed")
     return ExactRegionalShapley(
         contributions=contributions,
         joint_drop=joint_drop,
-        efficiency_error=efficiency_error,
+        efficiency_error=allocated - joint_drop,
         pair_interactions=interactions,
     )
 
@@ -301,26 +231,13 @@ def factorial_effects(values: Mapping[str, float]) -> FactorialEffects:
     structural deletion is the low level (-1). For every non-empty term, the
     reported effect is ``mean(x_term=+1) - mean(x_term=-1)``.
     """
-    expected = set(EIGHT_STATE_ORDER)
-    missing = expected - values.keys()
-    extra = values.keys() - expected
-    if missing or extra:
-        parts = []
-        if missing:
-            parts.append(f"missing states: {', '.join(sorted(missing))}")
-        if extra:
-            parts.append(f"unexpected states: {', '.join(sorted(extra))}")
-        raise ValueError("; ".join(parts))
-    scores = {state: float(values[state]) for state in EIGHT_STATE_ORDER}
-    if any(not math.isfinite(value) for value in scores.values()):
-        raise ValueError("all eight coalition scores must be finite")
-
+    scores = _checked_scores(values)
     effects: dict[str, float] = {}
     for term in FACTORIAL_TERM_ORDER:
         regions = term.split("*")
         contrast = 0.0
         for state, score in scores.items():
-            deleted = frozenset() if state == "intact" else frozenset(state.split("+"))
+            deleted = EIGHT_STATE_REGIONS[state]
             sign = math.prod(-1.0 if region in deleted else 1.0 for region in regions)
             contrast += sign * score
         effects[term] = contrast / 4.0

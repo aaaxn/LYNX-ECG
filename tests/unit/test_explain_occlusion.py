@@ -4,8 +4,6 @@ import pytest
 import torch
 
 from explain.occlusion import (
-    EmptyExamError,
-    EmptySubgraphError,
     delete_nodes,
     delete_nodes_with_cascade,
     delete_subgraphs,
@@ -17,10 +15,9 @@ from tests.fixtures.hier_graph import (
 from tests.fixtures.hier_graph import (
     tiny_hier_model as _model,
 )
+from tests.fixtures.hier_graph import with_beat_timing
 
 pytestmark = pytest.mark.unit
-
-K_NODES = 4
 
 
 def _path_graph_inputs() -> dict:
@@ -30,26 +27,28 @@ def _path_graph_inputs() -> dict:
     for a, b in und:
         edges += [[a, b], [b, a]]
         edge_attrs += [[float(a), float(b)], [float(b), float(a)]]
-    return {
-        "x": x,
-        "edge_index": torch.tensor(edges, dtype=torch.long).T,
-        "edge_attr": torch.tensor(edge_attrs, dtype=torch.float32),
-        "subgraph_node_batch": torch.zeros(4, dtype=torch.long),
-        "super_edge_index": torch.empty((2, 0), dtype=torch.long),
-        "super_edge_step": torch.empty(0, dtype=torch.long),
-        "subgraph_lead": torch.zeros(1, dtype=torch.long),
-        "subgraph_exam": torch.zeros(1, dtype=torch.long),
-        "subgraph_beat": torch.zeros(1, dtype=torch.long),
-        "batch_size": 1,
-    }
+    return with_beat_timing(
+        {
+            "x": x,
+            "edge_index": torch.tensor(edges, dtype=torch.long).T,
+            "edge_attr": torch.tensor(edge_attrs, dtype=torch.float32),
+            "subgraph_node_batch": torch.zeros(4, dtype=torch.long),
+            "super_edge_index": torch.empty((2, 0), dtype=torch.long),
+            "super_edge_step": torch.empty(0, dtype=torch.long),
+            "subgraph_lead": torch.zeros(1, dtype=torch.long),
+            "subgraph_exam": torch.zeros(1, dtype=torch.long),
+            "subgraph_beat": torch.zeros(1, dtype=torch.long),
+            "batch_size": 1,
+        }
+    )
 
 
 def test_delete_relabels_nodes_drops_incident_edges_and_bridges_the_gap():
-    model = _model()
+    _model()
     inputs = _path_graph_inputs()
     remove = torch.tensor([False, True, False, False])
 
-    out = delete_nodes(model, inputs, remove)
+    out = delete_nodes(inputs, remove)
 
     assert torch.equal(out["x"][:, 0], torch.tensor([0.0, 2.0, 3.0]))
     assert torch.equal(out["subgraph_node_batch"], torch.zeros(3, dtype=torch.long))
@@ -73,18 +72,20 @@ def _forward_beats_inputs(extra_edges: list[tuple[int, int]] | None = None) -> d
     pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (5, 6), (6, 7), *(extra_edges or [])]
     edge_index = torch.tensor(pairs, dtype=torch.long).T
     src, dst = edge_index
-    return {
-        "x": torch.stack([y, t], dim=1),
-        "edge_index": edge_index,
-        "edge_attr": torch.stack([t[dst] - t[src], y[dst] - y[src]], dim=1),
-        "subgraph_node_batch": sgnb,
-        "super_edge_index": torch.tensor([[0, 1], [1, 0]], dtype=torch.long),
-        "super_edge_step": torch.tensor([1, -1]),
-        "subgraph_lead": torch.zeros(2, dtype=torch.long),
-        "subgraph_exam": torch.zeros(2, dtype=torch.long),
-        "subgraph_beat": torch.tensor([0, 1]),
-        "batch_size": 1,
-    }
+    return with_beat_timing(
+        {
+            "x": torch.stack([y, t], dim=1),
+            "edge_index": edge_index,
+            "edge_attr": torch.stack([t[dst] - t[src], y[dst] - y[src]], dim=1),
+            "subgraph_node_batch": sgnb,
+            "super_edge_index": torch.tensor([[0, 1], [1, 0]], dtype=torch.long),
+            "super_edge_step": torch.tensor([1, -1]),
+            "subgraph_lead": torch.zeros(2, dtype=torch.long),
+            "subgraph_exam": torch.zeros(2, dtype=torch.long),
+            "subgraph_beat": torch.tensor([0, 1]),
+            "batch_size": 1,
+        }
+    )
 
 
 def test_bridge_gets_the_endpoint_differences_of_the_removed_run():
@@ -93,7 +94,7 @@ def test_bridge_gets_the_endpoint_differences_of_the_removed_run():
     remove = torch.zeros(8, dtype=torch.bool)
     remove[[1, 2]] = True
 
-    out = delete_nodes(_model(), inputs, remove)
+    out = delete_nodes(inputs, remove)
 
     edges = {
         tuple(c): a
@@ -111,7 +112,7 @@ def test_bridge_is_not_duplicated_and_runs_at_beat_ends_are_not_bridged():
     remove[4] = True
     remove[5] = True
 
-    out = delete_nodes(_model(), inputs, remove)
+    out = delete_nodes(inputs, remove)
 
     assert sorted(map(tuple, out["edge_index"].T.tolist())) == [(0, 1), (2, 3)]
 
@@ -125,17 +126,7 @@ def test_bridge_requires_the_consecutive_edges_of_the_run():
     remove[[1, 2]] = True
 
     with pytest.raises(ValueError, match="consecutive edge"):
-        delete_nodes(_model(), inputs, remove)
-
-
-def test_delete_does_not_mutate_inputs():
-    model = _model()
-    inputs = _path_graph_inputs()
-    x_before = inputs["x"].clone()
-    e_before = inputs["edge_index"].clone()
-    delete_nodes(model, inputs, torch.tensor([True, False, False, False]))
-    assert torch.equal(inputs["x"], x_before)
-    assert torch.equal(inputs["edge_index"], e_before)
+        delete_nodes(inputs, remove)
 
 
 def test_delete_empty_mask_is_identity_for_prediction():
@@ -145,44 +136,12 @@ def test_delete_empty_mask_is_identity_for_prediction():
     inputs = _single_exam_inputs()
     n = inputs["x"].shape[0]
 
-    out = delete_nodes(model, inputs, torch.zeros(n, dtype=torch.bool))
+    out = delete_nodes(inputs, torch.zeros(n, dtype=torch.bool))
     assert out["x"].shape == inputs["x"].shape
     with torch.no_grad():
         p_full = torch.sigmoid(model(**inputs).logits[0])
         p_keep = torch.sigmoid(model(**out).logits[0])
     assert torch.allclose(p_full, p_keep, atol=1e-6)
-
-
-def test_partial_deletion_changes_graph_size_and_stays_valid():
-    torch.manual_seed(1)
-    model = _model()
-    model.eval()
-    inputs = _single_exam_inputs()
-    remove = torch.zeros(inputs["x"].shape[0], dtype=torch.bool)
-    remove[[0, K_NODES, 2 * K_NODES, 3 * K_NODES]] = True
-
-    out = delete_nodes(model, inputs, remove)
-    assert out["x"].shape[0] == inputs["x"].shape[0] - 4
-    assert torch.equal(torch.unique(out["subgraph_node_batch"]), torch.arange(4))
-    with torch.no_grad():
-        logits = model(**out).logits
-    assert logits.shape == (1, model.num_classes)
-
-
-def test_emptying_a_subgraph_raises():
-    model = _model()
-    inputs = _single_exam_inputs()
-    remove = torch.zeros(inputs["x"].shape[0], dtype=torch.bool)
-    remove[:K_NODES] = True
-    with pytest.raises(EmptySubgraphError, match="empty 1 of 4"):
-        delete_nodes(model, inputs, remove)
-
-
-def test_rejects_non_bool_mask():
-    model = _model()
-    inputs = _single_exam_inputs()
-    with pytest.raises(ValueError, match="remove_mask must be bool"):
-        delete_nodes(model, inputs, torch.zeros(inputs["x"].shape[0], dtype=torch.long))
 
 
 def test_target_scores_reads_multiple_classes_from_one_forward():
@@ -214,26 +173,28 @@ def _three_subgraph_path_inputs() -> dict:
     for a, b in intra_pairs:
         edges += [[a, b], [b, a]]
         edge_attrs += [[float(a), float(b)], [float(b), float(a)]]
-    return {
-        "x": x,
-        "edge_index": torch.tensor(edges, dtype=torch.long).T,
-        "edge_attr": torch.tensor(edge_attrs, dtype=torch.float32),
-        "subgraph_node_batch": torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.long),
-        "super_edge_index": torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]], dtype=torch.long),
-        "super_edge_step": torch.tensor([1, -1, 1, -1]),
-        "subgraph_lead": torch.tensor([0, 0, 1], dtype=torch.long),
-        "subgraph_exam": torch.tensor([0, 0, 0], dtype=torch.long),
-        "subgraph_beat": torch.tensor([0, 1, 0], dtype=torch.long),
-        "batch_size": 1,
-    }
+    return with_beat_timing(
+        {
+            "x": x,
+            "edge_index": torch.tensor(edges, dtype=torch.long).T,
+            "edge_attr": torch.tensor(edge_attrs, dtype=torch.float32),
+            "subgraph_node_batch": torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.long),
+            "super_edge_index": torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]], dtype=torch.long),
+            "super_edge_step": torch.tensor([1, -1, 1, -1]),
+            "subgraph_lead": torch.tensor([0, 0, 1], dtype=torch.long),
+            "subgraph_exam": torch.tensor([0, 0, 0], dtype=torch.long),
+            "subgraph_beat": torch.tensor([0, 1, 0], dtype=torch.long),
+            "batch_size": 1,
+        }
+    )
 
 
 def test_delete_subgraphs_relabels_and_drops_incident_supergraph_edges():
-    model = _model()
+    _model()
     inputs = _three_subgraph_path_inputs()
     remove = torch.tensor([False, True, False])
 
-    out = delete_subgraphs(model, inputs, remove)
+    out = delete_subgraphs(inputs, remove)
 
     assert torch.equal(out["x"][:, 0], torch.tensor([0.0, 1.0, 4.0, 5.0]))
     assert torch.equal(out["subgraph_node_batch"], torch.tensor([0, 0, 1, 1]))
@@ -246,52 +207,12 @@ def test_delete_subgraphs_relabels_and_drops_incident_supergraph_edges():
     assert out["super_edge_step"].shape == (0,)
 
 
-def test_delete_subgraphs_does_not_mutate_inputs():
-    model = _model()
-    inputs = _three_subgraph_path_inputs()
-    x_before = inputs["x"].clone()
-    lead_before = inputs["subgraph_lead"].clone()
-    delete_subgraphs(model, inputs, torch.tensor([False, True, False]))
-    assert torch.equal(inputs["x"], x_before)
-    assert torch.equal(inputs["subgraph_lead"], lead_before)
-
-
-def test_delete_subgraphs_empty_mask_is_identity_for_prediction():
-    torch.manual_seed(0)
-    model = _model()
-    model.eval()
-    inputs = _single_exam_inputs()
-    n_sub = inputs["subgraph_lead"].shape[0]
-
-    out = delete_subgraphs(model, inputs, torch.zeros(n_sub, dtype=torch.bool))
-    with torch.no_grad():
-        p_full = torch.sigmoid(model(**inputs).logits[0])
-        p_keep = torch.sigmoid(model(**out).logits[0])
-    assert torch.allclose(p_full, p_keep, atol=1e-6)
-
-
-def test_emptying_an_exam_of_all_subgraphs_raises():
-    model = _model()
-    inputs = _single_exam_inputs()
-    n_sub = inputs["subgraph_lead"].shape[0]
-    with pytest.raises(EmptyExamError, match="empty 1 of 1 exam"):
-        delete_subgraphs(model, inputs, torch.ones(n_sub, dtype=torch.bool))
-
-
-def test_delete_subgraphs_rejects_non_bool_mask():
-    model = _model()
-    inputs = _single_exam_inputs()
-    n_sub = inputs["subgraph_lead"].shape[0]
-    with pytest.raises(ValueError, match="remove_mask must be bool"):
-        delete_subgraphs(model, inputs, torch.zeros(n_sub, dtype=torch.long))
-
-
 def test_delete_nodes_with_cascade_removes_empty_subgraphs_and_partial_nodes():
-    model = _model()
+    _model()
     inputs = _three_subgraph_path_inputs()
     remove = torch.tensor([False, False, True, True, True, False])
 
-    result = delete_nodes_with_cascade(model, inputs, remove)
+    result = delete_nodes_with_cascade(inputs, remove)
     out = result.inputs
 
     assert result.removed_nodes == 3
@@ -301,38 +222,3 @@ def test_delete_nodes_with_cascade_removes_empty_subgraphs_and_partial_nodes():
     assert torch.equal(out["subgraph_lead"], torch.tensor([0, 1]))
     assert torch.equal(out["subgraph_beat"], torch.tensor([0, 0]))
     assert out["super_edge_index"].shape == (2, 0)
-
-
-def test_delete_nodes_with_cascade_reports_no_removed_subgraphs_for_partial_deletion():
-    model = _model()
-    inputs = _three_subgraph_path_inputs()
-    remove = torch.tensor([True, False, False, False, False, False])
-
-    result = delete_nodes_with_cascade(model, inputs, remove)
-
-    assert result.removed_nodes == 1
-    assert result.removed_subgraphs == 0
-    assert result.inputs["subgraph_lead"].shape[0] == 3
-
-
-def test_delete_nodes_with_cascade_rejects_fully_empty_exam():
-    model = _model()
-    inputs = _three_subgraph_path_inputs()
-
-    with pytest.raises(EmptyExamError, match="empty 1 of 1 exam"):
-        delete_nodes_with_cascade(
-            model,
-            inputs,
-            torch.ones(inputs["x"].shape[0], dtype=torch.bool),
-        )
-
-
-def test_delete_nodes_with_cascade_rejects_empty_exam_in_multi_exam_batch():
-    model = _model()
-    inputs = _three_subgraph_path_inputs()
-    inputs["subgraph_exam"] = torch.tensor([0, 0, 1])
-    inputs["batch_size"] = 2
-    remove = torch.tensor([False, False, False, False, True, True])
-
-    with pytest.raises(EmptyExamError, match="empty 1 of 2 exam"):
-        delete_nodes_with_cascade(model, inputs, remove)

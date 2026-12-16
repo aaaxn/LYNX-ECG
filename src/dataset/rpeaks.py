@@ -1,6 +1,7 @@
 """Polarity-aware R-peak / QRS anchor detection.
 
-Wraps NeuroKit2 (``nk.ecg_findpeaks``) to provide:
+Runs NeuroKit2's ``neurokit`` R-peak method (a bitwise copy in
+:func:`_neurokit_peaks`) to provide:
 
 - Independent attempts on the original ``y`` and the inverted ``-y`` signal.
 - Validation of each attempt against ``min_count`` and ``hr_range_bpm``.
@@ -13,25 +14,32 @@ built from the original ``y``; only the detection pre-step uses ``-y``.
 
 Contract: ``graph_rpeak_polarity`` is ``+1`` when detection used
 ``y`` and ``-1`` when it used ``-y``.
-
-Implementation note: ``nk.ecg_findpeaks`` is used instead of the higher-level
-``nk.ecg_peaks`` because ``ecg_peaks`` (with ``correct_artifacts=False``,
-which we never enable) builds a pandas DataFrame via ``signal_formatpeaks``
-that is immediately discarded.  Calling ``ecg_findpeaks`` directly skips that
-DataFrame construction (~2.5 s per 300 exams, ~15 % of the pipeline) while
-producing an identical ``ECG_R_Peaks`` array.
 """
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 import numpy as np
 
 from config.vocabulary import RPeakPolarityMode
-from dataset.qc import validate_rpeaks
+from dataset.kernels import (
+    RPEAK_HR_OUT_OF_RANGE,
+    RPEAK_NON_MONOTONIC,
+    RPEAK_OK,
+    RPEAK_OUT_OF_BOUNDS,
+    RPEAK_TOO_FEW_PEAKS,
+    neurokit_peaks,
+    rpeak_check,
+)
+
+_RPEAK_REASONS = {
+    RPEAK_TOO_FEW_PEAKS: "rpeak_too_few_peaks",
+    RPEAK_NON_MONOTONIC: "rpeak_non_monotonic",
+    RPEAK_OUT_OF_BOUNDS: "rpeak_out_of_bounds",
+    RPEAK_HR_OUT_OF_RANGE: "rpeak_hr_out_of_range",
+}
 
 
 @dataclass(frozen=True)
@@ -40,7 +48,6 @@ class RPeakResult:
 
     peaks: np.ndarray
     polarity: int
-    method: str
     info: dict[str, Any] = field(default_factory=dict)
 
 
@@ -52,10 +59,47 @@ class RPeakFailure:
     details: dict[str, Any] = field(default_factory=dict)
 
 
-def _try_polarity(
+_NK_SIZE_ERROR = (
+    "NeuroKit error: signal_smooth(): 'size' should be between 1 and length of the signal."
+)
+
+
+def _neurokit_peaks(signal: np.ndarray, sampling_rate: int) -> tuple[np.ndarray, np.ndarray]:
+    """R-peaks of ``signal`` and of ``-signal`` by NeuroKit2's ``neurokit`` method.
+
+    Bitwise equal to ``nk.ecg_findpeaks(s, sampling_rate, method="neurokit")``
+    for ``s = signal`` and ``s = -signal`` (neurokit2 0.2.13,
+    ``_ecg_findpeaks_neurokit`` with its defaults).
+    """
+    from scipy.ndimage import uniform_filter1d
+
+    sig = np.array(signal)
+    absgrad = np.abs(np.gradient(sig))
+    smooth_kernel = int(np.rint(0.1 * sampling_rate))
+    avg_kernel = int(np.rint(0.75 * sampling_rate))
+    for size in (smooth_kernel, avg_kernel):
+        if size > len(sig) or size < 1:
+            raise TypeError(_NK_SIZE_ERROR)
+    smoothgrad = uniform_filter1d(absgrad, smooth_kernel, mode="nearest")
+    avggrad = uniform_filter1d(smoothgrad, avg_kernel, mode="nearest")
+    mindelay = int(np.rint(sampling_rate * 0.3))
+    return neurokit_peaks(np.ascontiguousarray(sig), smoothgrad, avggrad, mindelay)
+
+
+def _attempts(
+    signal: np.ndarray, sampling_rate: int, polarities: tuple[int, ...]
+) -> dict[int, np.ndarray | Exception]:
+    try:
+        pos, neg = _neurokit_peaks(signal, sampling_rate)
+    except Exception as e:
+        return dict.fromkeys(polarities, e)
+    return {p: pos if p == 1 else neg for p in polarities}
+
+
+def _check_attempt(
+    attempt: np.ndarray | Exception,
     signal: np.ndarray,
     sampling_rate: int,
-    method: str,
     min_count: int,
     hr_range_bpm: tuple[float, float],
 ) -> tuple[np.ndarray | None, str | None, dict[str, Any]]:
@@ -64,32 +108,23 @@ def _try_polarity(
         "hr_median_bpm": None,
         "median_anchor_amplitude": None,
     }
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            import neurokit2 as nk
-
-            nk_info = nk.ecg_findpeaks(
-                signal, sampling_rate=int(sampling_rate), method=method.lower()
-            )
-        peaks = np.asarray(nk_info.get("ECG_R_Peaks", []), dtype=np.int64).reshape(-1)
-    except Exception as e:
-        return None, "rpeak_detection_exception", {**info, "exception": repr(e)}
-
+    if isinstance(attempt, Exception):
+        return None, "rpeak_detection_exception", {**info, "exception": repr(attempt)}
+    peaks = attempt
     info["num_peaks_raw"] = int(peaks.size)
-
-    reason = validate_rpeaks(
-        peaks,
-        signal_length=int(signal.size),
-        sampling_rate=int(sampling_rate),
-        min_count=int(min_count),
-        hr_range_bpm=hr_range_bpm,
+    code, hr_median, anchor = rpeak_check(
+        np.ascontiguousarray(peaks, dtype=np.int64),
+        np.ascontiguousarray(signal),
+        int(sampling_rate),
+        int(min_count),
+        float(hr_range_bpm[0]),
+        float(hr_range_bpm[1]),
     )
-    if reason is None:
-        rr = np.diff(peaks).astype(np.float64) / float(sampling_rate)
-        info["hr_median_bpm"] = float(60.0 / np.median(rr))
-        info["median_anchor_amplitude"] = float(np.median(np.abs(signal[peaks])))
-    return peaks, reason, info
+    if code != RPEAK_OK:
+        return peaks, _RPEAK_REASONS[code], info
+    info["hr_median_bpm"] = float(hr_median)
+    info["median_anchor_amplitude"] = float(anchor)
+    return peaks, None, info
 
 
 class _PolarityScore(NamedTuple):
@@ -111,7 +146,6 @@ def detect_rpeaks(
     signal: np.ndarray,
     sampling_rate: int,
     *,
-    method: str = "neurokit",
     polarity_mode: RPeakPolarityMode = "auto",
     min_count: int = 3,
     hr_range_bpm: tuple[float, float] = (30.0, 240.0),
@@ -130,33 +164,38 @@ def detect_rpeaks(
             details={"num_peaks_raw": 0, "signal_length": 0},
         )
 
+    polarities = {"positive": (1,), "negative": (-1,)}.get(polarity_mode, (1, -1))
+    attempts = _attempts(sig, sampling_rate, polarities)
+
     if polarity_mode == "positive":
-        peaks, reason, info = _try_polarity(sig, sampling_rate, method, min_count, hr_range_bpm)
+        peaks, reason, info = _check_attempt(
+            attempts[1], sig, sampling_rate, min_count, hr_range_bpm
+        )
         if reason is not None:
             return RPeakFailure(reason=reason, details={"polarity": "positive", **info})
         return RPeakResult(
             peaks=peaks,
             polarity=1,
-            method=method,
             info={"polarity": "positive", **info},
         )
 
     if polarity_mode == "negative":
-        peaks, reason, info = _try_polarity(-sig, sampling_rate, method, min_count, hr_range_bpm)
+        peaks, reason, info = _check_attempt(
+            attempts[-1], -sig, sampling_rate, min_count, hr_range_bpm
+        )
         if reason is not None:
             return RPeakFailure(reason=reason, details={"polarity": "negative", **info})
         return RPeakResult(
             peaks=peaks,
             polarity=-1,
-            method=method,
             info={"polarity": "negative", **info},
         )
 
-    pos_peaks, pos_reason, pos_info = _try_polarity(
-        sig, sampling_rate, method, min_count, hr_range_bpm
+    pos_peaks, pos_reason, pos_info = _check_attempt(
+        attempts[1], sig, sampling_rate, min_count, hr_range_bpm
     )
-    neg_peaks, neg_reason, neg_info = _try_polarity(
-        -sig, sampling_rate, method, min_count, hr_range_bpm
+    neg_peaks, neg_reason, neg_info = _check_attempt(
+        attempts[-1], -sig, sampling_rate, min_count, hr_range_bpm
     )
     pos_valid = pos_reason is None
     neg_valid = neg_reason is None
@@ -176,14 +215,12 @@ def detect_rpeaks(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
-            method=method,
             info={"polarity": "positive", "negative_failure": neg_reason, **pos_info},
         )
     if neg_valid and not pos_valid:
         return RPeakResult(
             peaks=neg_peaks,
             polarity=-1,
-            method=method,
             info={"polarity": "negative", "positive_failure": pos_reason, **neg_info},
         )
 
@@ -193,7 +230,6 @@ def detect_rpeaks(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
-            method=method,
             info={
                 "polarity": "positive",
                 "selected_score": list(pos_score),
@@ -204,7 +240,6 @@ def detect_rpeaks(
     return RPeakResult(
         peaks=neg_peaks,
         polarity=-1,
-        method=method,
         info={
             "polarity": "negative",
             "selected_score": list(neg_score),

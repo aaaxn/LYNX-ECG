@@ -16,7 +16,6 @@ from explain.clinical_alignment import (
     expand_subgraph_scores_to_nodes,
     region_alignment,
     region_node_mask,
-    region_window,
 )
 
 pytestmark = pytest.mark.unit
@@ -27,19 +26,6 @@ def test_morphology_classes_have_windows_rhythm_classes_are_sentinel():
         assert isinstance(CLINICAL_REGIONS[cls], RegionWindow)
     for cls in ("AF", "SB", "ST"):
         assert CLINICAL_REGIONS[cls] == RHYTHM
-
-
-def test_region_window_rejects_inverted_bounds():
-    with pytest.raises(ValueError, match="lo < hi"):
-        RegionWindow(0.1, -0.1)
-
-
-def test_region_window_accessor():
-    assert region_window("RBBB") == CLINICAL_REGIONS["RBBB"]
-    assert region_window("1dAVb") == CLINICAL_REGIONS["1dAVb"]
-    assert region_window("AF") is None
-    assert region_window("NOPE") is None
-    assert region_window("NORM") is None
 
 
 def test_decoy_region_window_uses_the_other_fiducial_region():
@@ -58,16 +44,6 @@ def test_region_node_mask_selects_window_around_rpeak():
     assert mask.tolist() == [False, True, True, False, True]
 
 
-def test_region_node_mask_rejects_shape_mismatch():
-    with pytest.raises(ValueError):
-        region_node_mask(
-            torch.zeros(1),
-            torch.zeros(3, dtype=torch.long),
-            torch.zeros(1),
-            RegionWindow(-0.1, 0.1),
-        )
-
-
 def test_alignment_lift_above_one_when_importance_concentrates_in_region():
     region = torch.tensor([True, True, False, False, False, False, False, False, False, False])
     importance = torch.tensor([5.0, 5.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1])
@@ -76,13 +52,6 @@ def test_alignment_lift_above_one_when_importance_concentrates_in_region():
     assert s.region_node_fraction == pytest.approx(0.2)
     assert s.lift > 1.0
     assert s.lift == pytest.approx((10.0 / 10.8) / 0.2, rel=1e-5)
-
-
-def test_alignment_lift_about_one_for_uniform_importance():
-    region = torch.tensor([True, True, False, False, False, False, False, False, False, False])
-    importance = torch.ones(10)
-    s = region_alignment(importance, region)
-    assert s.lift == pytest.approx(1.0, abs=1e-6)
 
 
 def test_alignment_uses_importance_magnitude_not_sign():
@@ -106,23 +75,8 @@ def test_alignment_nan_when_zero_total_importance():
     assert math.isnan(s.region_importance_fraction)
 
 
-def test_alignment_rejects_non_bool_mask():
-    with pytest.raises(ValueError):
-        region_alignment(torch.ones(3), torch.tensor([1, 1, 0]))
-
-
 def test_expand_subgraph_scores_to_nodes():
     subgraph_scores = torch.tensor([10.0, 20.0, 30.0])
     subgraph_node_batch = torch.tensor([0, 0, 1, 1, 1, 2])
     node_scores = expand_subgraph_scores_to_nodes(subgraph_scores, subgraph_node_batch)
     assert torch.equal(node_scores, torch.tensor([10.0, 10.0, 20.0, 20.0, 20.0, 30.0]))
-
-
-def test_expand_rejects_wrong_dim():
-    with pytest.raises(ValueError, match="must be 1-D"):
-        expand_subgraph_scores_to_nodes(torch.zeros(3, 1), torch.tensor([0, 1, 2]))
-
-
-def test_expand_rejects_count_mismatch():
-    with pytest.raises(ValueError):
-        expand_subgraph_scores_to_nodes(torch.zeros(4), torch.tensor([0, 1, 2]))

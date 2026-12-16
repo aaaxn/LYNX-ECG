@@ -28,6 +28,8 @@ def test_build_datasets_routes_test_to_alternate_path(monkeypatch):
             arrays=None,
             symmetrize_edges=False,
             subgraph_representation=None,
+            beat_timing=False,
+            augment=None,
         ):
             constructed.append(
                 {
@@ -43,7 +45,7 @@ def test_build_datasets_routes_test_to_alternate_path(monkeypatch):
 
     arrays_by_path: dict[str, object] = {}
 
-    def _fake_from_hdf5(path: object) -> object:
+    def _fake_from_hdf5(path: object, **_kwargs: object) -> object:
         return arrays_by_path.setdefault(str(path), object())
 
     monkeypatch.setattr(

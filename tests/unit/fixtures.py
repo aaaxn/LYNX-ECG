@@ -11,7 +11,7 @@ from training.splits import PART_TRAIN, SplitRecord, exam_ids_sha256
 
 OTHER_FILE_SPLIT_RECORD = SplitRecord(
     name="split_paper",
-    exam_ids_sha256=exam_ids_sha256(np.array(["exam of another file"])),
+    sorted_exam_ids_sha256=exam_ids_sha256(np.array(["exam of another file"])),
     part=np.array([PART_TRAIN], dtype=np.uint8),
 )
 """Split record of a training file that no test HDF5 matches, so a test file is scored whole."""

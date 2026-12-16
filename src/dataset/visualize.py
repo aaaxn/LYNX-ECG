@@ -16,7 +16,7 @@ import numpy as np
 from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
 
-from dataset.schema import GraphSlice
+from dataset.schema import GraphSlice, is_compact_v2_file
 
 
 def _exam_id_str(h5: h5py.File, exam_idx: int) -> str:
@@ -131,6 +131,11 @@ def render_beat_figure(
 
 
 def render_smoke_figure(h5: h5py.File) -> Figure:
-    if int(h5["graph_exam_index"].shape[0]) == 0:
+    n_graphs = (
+        int(h5["graph_n_nodes"].shape[0])
+        if is_compact_v2_file(h5)
+        else int(h5["graph_exam_index"].shape[0])
+    )
+    if n_graphs == 0:
         raise ValueError("dataset has zero graphs; smoke render impossible")
     return render_beat_figure(h5, graph_idx=0)

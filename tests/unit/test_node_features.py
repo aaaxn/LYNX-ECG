@@ -3,7 +3,20 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from dataset.builder import _build_node_features
+from dataset.builder import _feature_codes
+from dataset.kernels import fill_node_features
+
+
+def _build_node_features(*, amplitude, node_t, beat_duration_sec, feature_names):
+    node_x = np.empty((node_t.size, len(feature_names)), dtype=np.float32)
+    fill_node_features(
+        node_x,
+        np.asarray(amplitude, dtype=np.float32),
+        np.asarray(node_t, dtype=np.float32),
+        float(beat_duration_sec),
+        _feature_codes(feature_names),
+    )
+    return node_x
 
 
 @pytest.mark.unit
@@ -20,38 +33,6 @@ class TestDtConsecutive:
         expected = np.array([0.01, 0.025, 0.025, 0.0], dtype=np.float32)
         np.testing.assert_allclose(dt_col, expected, atol=1e-6)
 
-    def test_single_node(self):
-        node_t = np.array([0.0], dtype=np.float32)
-        result = _build_node_features(
-            amplitude=np.array([1.0], dtype=np.float32),
-            node_t=node_t,
-            beat_duration_sec=1.0,
-            feature_names=["amplitude", "dt_consecutive"],
-        )
-        assert result.shape == (1, 2)
-        assert result[0, 1] == 0.0
-
-    def test_empty(self):
-        node_t = np.array([], dtype=np.float32)
-        result = _build_node_features(
-            amplitude=np.array([], dtype=np.float32),
-            node_t=node_t,
-            beat_duration_sec=1.0,
-            feature_names=["amplitude", "dt_consecutive"],
-        )
-        assert result.shape == (0, 2)
-
-    def test_only_dt_consecutive(self):
-        node_t = np.array([0.0, 0.05], dtype=np.float32)
-        result = _build_node_features(
-            amplitude=np.ones(2, dtype=np.float32),
-            node_t=node_t,
-            beat_duration_sec=0.05,
-            feature_names=["amplitude", "t_norm_beat", "dt_consecutive"],
-        )
-        assert result.shape == (2, 3)
-        np.testing.assert_allclose(result[:, 2], [0.05, 0.0], atol=1e-6)
-
 
 @pytest.mark.unit
 class TestBuildNodeFeaturesExisting:
@@ -63,16 +44,6 @@ class TestBuildNodeFeaturesExisting:
         )
         assert result.shape == (3, 1)
         np.testing.assert_array_equal(result[:, 0], amp)
-
-    def test_t_norm_beat(self):
-        node_t = np.array([0.0, 0.5, 1.0], dtype=np.float32)
-        result = _build_node_features(
-            amplitude=np.ones(3, dtype=np.float32),
-            node_t=node_t,
-            beat_duration_sec=1.0,
-            feature_names=["amplitude", "t_norm_beat"],
-        )
-        np.testing.assert_allclose(result[:, 1], [0.0, 0.5, 1.0], atol=1e-6)
 
     def test_t_norm_beat_uses_beat_duration_not_last_selected_node(self):
         node_t = np.array([0.0, 0.2, 0.6], dtype=np.float32)

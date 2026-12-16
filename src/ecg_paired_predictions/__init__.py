@@ -21,7 +21,7 @@ _MEMBERS = frozenset(
     ("ids", "labels", "y_true", "models", "seeds", "y_prob", "thresholds", "metadata_json")
 )
 _METADATA_KEYS = frozenset(("dataset", "models", "seeds", "sources"))
-_SOURCE_KEYS = frozenset(("model", "seed", "kind", "provenance"))
+_SOURCE_KEYS = frozenset(("model", "seed", "kind"))
 
 
 @dataclass(frozen=True)
@@ -125,14 +125,12 @@ def _validate_sources(
         model = source["model"]
         seed = source["seed"]
         kind = source["kind"]
-        provenance = source["provenance"]
         if not isinstance(model, str) or model not in models:
             raise ValueError(f"metadata.sources[{index}].model is not a cohort model")
         if isinstance(seed, bool) or not isinstance(seed, int) or seed not in seeds:
             raise ValueError(f"metadata.sources[{index}].seed is not a cohort seed")
         if not isinstance(kind, str) or not kind:
             raise ValueError(f"metadata.sources[{index}].kind must be a non-empty string")
-        _json_object(provenance, name=f"metadata.sources[{index}].provenance")
         observed.append((model, seed))
         validated.append(source)
 

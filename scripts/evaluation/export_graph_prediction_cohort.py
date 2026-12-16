@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 import h5py
@@ -10,7 +9,7 @@ import numpy as np
 
 from cli.run_arguments import seed_path_type
 from ecg_paired_predictions import write_paired_prediction_cohort
-from training.checkpoint import require_checkpoint_thresholds, resolve_symmetrize_edges
+from training.checkpoint import require_checkpoint_thresholds
 from training.inference import load_checkpoint_and_predict, resolve_device
 
 
@@ -25,8 +24,8 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run one exact evaluation cohort through multiple checkpoints and "
-            "publish aligned probabilities, the val-tuned thresholds of each "
-            "checkpoint, and checkpoint provenance."
+            "publish aligned probabilities and the val-tuned thresholds of each "
+            "checkpoint."
         )
     )
     parser.add_argument("--dataset", required=True, type=Path, help="Evaluation graph HDF5.")
@@ -49,14 +48,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=12)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument(
-        "--allow-legacy-numpy-thresholds",
-        action="store_true",
-        help=(
-            "Explicitly allow the bounded weights-only loader for historical "
-            "checkpoints whose sole NumPy payload is the threshold vector."
-        ),
-    )
     return parser.parse_args()
 
 
@@ -100,7 +91,6 @@ def main() -> None:
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             desc=f"{args.model_name} seed {seed}",
-            allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
         )
         seed_labels = tuple(result.meta.class_names)
         seed_truth = np.asarray(result.predictions.labels)
@@ -134,18 +124,6 @@ def main() -> None:
                 "model": args.model_name,
                 "seed": seed,
                 "kind": "graph_checkpoint_prediction",
-                "provenance": {
-                    "checkpoint": {
-                        "path": str(checkpoint.resolve()),
-                        "sha256": result.checkpoint_sha256,
-                        "epoch": int(result.state["epoch"]),
-                    },
-                    "dataset": {
-                        "path": str(args.dataset.resolve()),
-                        "fingerprint": asdict(result.meta.fingerprint),
-                    },
-                    "symmetrize_edges": resolve_symmetrize_edges(result.state),
-                },
             }
         )
 

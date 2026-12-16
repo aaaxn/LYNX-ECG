@@ -50,9 +50,7 @@ def p95_lead_median_scale(signal: np.ndarray, graph_leads: Sequence[int]) -> flo
     leads = [int(lead) for lead in graph_leads if 0 <= int(lead) < n_leads]
     if not leads:
         return None
-    per_lead_p95 = np.array(
-        [np.quantile(np.abs(signal[lead].astype(np.float64)), P95_QUANTILE) for lead in leads]
-    )
+    per_lead_p95 = np.quantile(np.abs(signal[leads].astype(np.float64)), P95_QUANTILE, axis=1)
     scale = float(np.median(per_lead_p95))
     if not np.isfinite(scale) or scale <= 0.0:
         raise DegenerateAmplitudeError(

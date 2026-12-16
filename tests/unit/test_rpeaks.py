@@ -53,6 +53,30 @@ def _reference_try_polarity(
     return np.asarray(nk_info.get("ECG_R_Peaks", []), dtype=np.int64).reshape(-1)
 
 
+def _validate_rpeaks_reference(
+    peaks: np.ndarray,
+    signal_length: int,
+    sampling_rate: int,
+    min_count: int,
+    hr_range_bpm: tuple[float, float],
+) -> str | None:
+    if peaks.size < min_count:
+        return "rpeak_too_few_peaks"
+    if not np.all(np.diff(peaks) > 0):
+        return "rpeak_non_monotonic"
+    if int(peaks.min()) < 0 or int(peaks.max()) >= signal_length:
+        return "rpeak_out_of_bounds"
+    rr = np.diff(peaks).astype(np.float64) / float(sampling_rate)
+    rr_median = float(np.median(rr))
+    if rr_median <= 0:
+        return "rpeak_hr_out_of_range"
+    hr_median = 60.0 / rr_median
+    lo, hi = hr_range_bpm
+    if hr_median < lo or hr_median > hi:
+        return "rpeak_hr_out_of_range"
+    return None
+
+
 def _detect_rpeaks_reference(
     signal: np.ndarray,
     sampling_rate: int,
@@ -60,8 +84,6 @@ def _detect_rpeaks_reference(
     min_count: int = 3,
     hr_range_bpm: tuple[float, float] = (30.0, 240.0),
 ) -> RPeakResult | RPeakFailure:
-    from dataset.qc import validate_rpeaks
-
     def _try(sig: np.ndarray) -> tuple[np.ndarray | None, str | None, dict[str, Any]]:
         info: dict[str, Any] = {
             "num_peaks_raw": 0,
@@ -74,7 +96,7 @@ def _detect_rpeaks_reference(
             return None, "rpeak_detection_exception", {**info, "exception": repr(e)}
 
         info["num_peaks_raw"] = int(peaks.size)
-        reason = validate_rpeaks(
+        reason = _validate_rpeaks_reference(
             peaks,
             signal_length=int(sig.size),
             sampling_rate=int(sampling_rate),
@@ -114,14 +136,12 @@ def _detect_rpeaks_reference(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
-            method=method,
             info={"polarity": "positive", "negative_failure": neg_reason, **pos_info},
         )
     if neg_valid and not pos_valid:
         return RPeakResult(
             peaks=neg_peaks,
             polarity=-1,
-            method=method,
             info={"polarity": "negative", "positive_failure": pos_reason, **neg_info},
         )
 
@@ -131,7 +151,6 @@ def _detect_rpeaks_reference(
         return RPeakResult(
             peaks=pos_peaks,
             polarity=1,
-            method=method,
             info={
                 "polarity": "positive",
                 "selected_score": list(pos_score),
@@ -142,7 +161,6 @@ def _detect_rpeaks_reference(
     return RPeakResult(
         peaks=neg_peaks,
         polarity=-1,
-        method=method,
         info={
             "polarity": "negative",
             "selected_score": list(neg_score),
@@ -192,18 +210,6 @@ def test_degenerate_flat_signal_fails() -> None:
         "rpeak_too_few_peaks",
         "rpeak_detection_exception",
     }
-
-
-def test_degenerate_empty_signal_fails() -> None:
-    result = detect_rpeaks(np.array([], dtype=np.float32), sampling_rate=400)
-    assert isinstance(result, RPeakFailure)
-    assert result.reason == "rpeak_too_few_peaks"
-
-
-def test_degenerate_very_short_signal_fails() -> None:
-    sig = np.zeros(10, dtype=np.float32)
-    result = detect_rpeaks(sig, sampling_rate=400)
-    assert isinstance(result, RPeakFailure)
 
 
 def test_result_info_fields_present() -> None:

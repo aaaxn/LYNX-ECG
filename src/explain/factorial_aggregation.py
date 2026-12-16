@@ -3,12 +3,13 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass
-from itertools import combinations
-from typing import Annotated, Literal, Self
+from itertools import combinations, product
+from typing import Annotated, Literal, Self, TypedDict, get_args
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
+from explain._report import ReportModel
 from explain.coalition import EIGHT_STATE_ORDER, FACTORIAL_TERM_ORDER, factorial_effects
 from explain.coalition_workflow import CoalitionStateModel
 from explain.common_support import RegionDefinitionMethod
@@ -21,18 +22,10 @@ FactorialSupportView = Literal[
     "nonzero_prominence_support",
     "prominence_support_rate_at_least_0_5",
 ]
-_SUPPORT_VIEW_NAMES = (
-    "nonzero_common_support",
-    "common_support_rate_at_least_0_5",
-    "nonzero_prominence_support",
-    "prominence_support_rate_at_least_0_5",
-)
 
 
-class FactorialScaleEffectsModel(BaseModel):
+class FactorialScaleEffectsModel(ReportModel):
     """Grand mean and seven orthogonal effects on one output scale."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     grand_mean: float
     effects: dict[str, float]
@@ -48,10 +41,8 @@ class FactorialScaleEffectsModel(BaseModel):
         return self
 
 
-class FactorialMethodResult(BaseModel):
+class FactorialMethodResult(ReportModel):
     """Eight raw states and exact factorial effects for one method/exam."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     method: RegionDefinitionMethod
     states: list[CoalitionStateModel]
@@ -64,10 +55,8 @@ class FactorialMethodResult(BaseModel):
         return self
 
 
-class BootstrapConfig(BaseModel):
+class BootstrapConfig(ReportModel):
     """Deterministic exam-level bootstrap configuration."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     seed: Annotated[int, Field(ge=0)]
     resamples: Annotated[int, Field(ge=100, le=100_000)]
@@ -75,10 +64,8 @@ class BootstrapConfig(BaseModel):
     resampling_unit: Literal["exam"]
 
 
-class EffectDistributionSummary(BaseModel):
+class EffectDistributionSummary(ReportModel):
     """Across-exam distribution after averaging checkpoints within exam."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     class_name: str
     support_view: FactorialSupportView
@@ -114,10 +101,15 @@ class EffectDistributionSummary(BaseModel):
         return self
 
 
-class PairedMethodContrastSummary(BaseModel):
-    """Paired across-exam contrast between two region definitions."""
+def _validate_contrast(name: str, mean: float, low: float, high: float) -> None:
+    if not all(map(math.isfinite, (mean, low, high))):
+        raise ValueError(f"{name} contrast values must be finite")
+    if low > high:
+        raise ValueError(f"{name} contrast confidence interval is not ordered")
 
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+class PairedMethodContrastSummary(ReportModel):
+    """Paired across-exam contrast between two region definitions."""
 
     class_name: str
     support_view: FactorialSupportView
@@ -134,22 +126,17 @@ class PairedMethodContrastSummary(BaseModel):
     def _valid_contrast(self) -> Self:
         if self.method_a == self.method_b or self.term not in FACTORIAL_TERM_ORDER:
             raise ValueError("paired contrast requires distinct methods and a canonical term")
-        values = (
+        _validate_contrast(
+            "paired",
             self.mean_difference_a_minus_b,
             self.bootstrap_mean_difference_ci_low,
             self.bootstrap_mean_difference_ci_high,
         )
-        if any(not math.isfinite(value) for value in values):
-            raise ValueError("paired contrast values must be finite")
-        if self.bootstrap_mean_difference_ci_low > self.bootstrap_mean_difference_ci_high:
-            raise ValueError("paired contrast confidence interval is not ordered")
         return self
 
 
-class PairedTermContrastSummary(BaseModel):
+class PairedTermContrastSummary(ReportModel):
     """Paired across-exam contrast between two factorial terms."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     class_name: str
     support_view: FactorialSupportView
@@ -170,24 +157,13 @@ class PairedTermContrastSummary(BaseModel):
             or self.term_b not in FACTORIAL_TERM_ORDER
         ):
             raise ValueError("term contrast requires distinct canonical factorial terms")
-        values = (
+        _validate_contrast(
+            "term",
             self.mean_difference_a_minus_b,
             self.bootstrap_mean_difference_ci_low,
             self.bootstrap_mean_difference_ci_high,
         )
-        if any(not math.isfinite(value) for value in values):
-            raise ValueError("term contrast values must be finite")
-        if self.bootstrap_mean_difference_ci_low > self.bootstrap_mean_difference_ci_high:
-            raise ValueError("term contrast confidence interval is not ordered")
         return self
-
-
-def _validate_method_structure(result: FactorialMethodResult) -> None:
-    if [state.state for state in result.states] != list(EIGHT_STATE_ORDER):
-        raise ValueError("factorial method result requires all eight states in canonical order")
-    complete = all(state.failure is None for state in result.states)
-    if complete != (result.probability is not None and result.logit is not None):
-        raise ValueError("factorial effects exist exactly when all eight states are finite")
 
 
 def _scale_model(
@@ -219,7 +195,11 @@ def build_factorial_method_result(
 
 
 def validate_factorial_method_result_integrity(result: FactorialMethodResult) -> None:
-    _validate_method_structure(result)
+    if [state.state for state in result.states] != list(EIGHT_STATE_ORDER):
+        raise ValueError("factorial method result requires all eight states in canonical order")
+    complete = all(state.failure is None for state in result.states)
+    if complete != (result.probability is not None and result.logit is not None):
+        raise ValueError("factorial effects exist exactly when all eight states are finite")
     if result.probability is None or result.logit is None:
         return
     for scale in SCALE_ORDER:
@@ -234,7 +214,7 @@ class SupportViewSpec:
     minimum_rate: float | None = None
 
     def __post_init__(self) -> None:
-        if self.name not in _SUPPORT_VIEW_NAMES:
+        if self.name not in get_args(FactorialSupportView):
             raise ValueError(f"unknown factorial support view {self.name!r}")
         if self.minimum_rate is not None and (
             not math.isfinite(self.minimum_rate) or not 0.0 < self.minimum_rate <= 1.0
@@ -325,30 +305,52 @@ def _validate_inputs(
     for run in runs:
         if [class_result.class_name for class_result in run.classes] != class_order:
             raise ValueError("factorial aggregation runs have different class order")
-        for class_result, reference_class in zip(
-            run.classes,
-            reference_classes,
-            strict=True,
-        ):
-            identities = [(exam.exam_index, exam.support_rate) for exam in class_result.exams]
-            reference_identities = [
-                (exam.exam_index, exam.support_rate) for exam in reference_class.exams
-            ]
-            if identities != reference_identities:
+        for result, reference in zip(run.classes, reference_classes, strict=True):
+            if len(result.exams) != len(reference.exams) or any(
+                (a.exam_index, a.support_rate) != (b.exam_index, b.support_rate)
+                for a, b in zip(result.exams, reference.exams, strict=True)
+            ):
                 raise ValueError("factorial aggregation runs have incompatible exam support")
-            if [exam.exam_index for exam in class_result.exams] != sorted(
-                {exam.exam_index for exam in class_result.exams}
-            ) or any(exam.exam_index < 0 for exam in class_result.exams):
+            indices = [exam.exam_index for exam in result.exams]
+            if indices != sorted(set(indices)) or (indices and indices[0] < 0):
                 raise ValueError(
                     "factorial aggregation exam indices must be non-negative, sorted, and unique"
                 )
-            for exam in class_result.exams:
+            for exam in result.exams:
                 if not math.isfinite(exam.support_rate) or not 0.0 < exam.support_rate <= 1.0:
                     raise ValueError("factorial aggregation support rates must lie in (0, 1]")
                 if tuple(method.method for method in exam.methods) != method_order:
                     raise ValueError("factorial aggregation requires the declared method order")
                 for method in exam.methods:
                     validate_factorial_method_result_integrity(method)
+
+
+class _Contrast(TypedDict):
+    n_exams: int
+    mean_difference_a_minus_b: float
+    bootstrap_mean_difference_ci_low: float
+    bootstrap_mean_difference_ci_high: float
+
+
+def _contrast(
+    first: tuple[list[int], np.ndarray],
+    second: tuple[list[int], np.ndarray],
+    bootstrap: BootstrapConfig,
+    kind: Literal["method", "term"],
+    identity: tuple[str, ...],
+) -> _Contrast:
+    indices_a, values_a = first
+    indices_b, values_b = second
+    if indices_a != indices_b:
+        raise ValueError(f"{kind} contrast requires the same complete exams")
+    differences = values_a - values_b
+    low, high = _bootstrap_mean_ci(differences, bootstrap, identity="/".join(identity))
+    return _Contrast(
+        n_exams=int(differences.size),
+        mean_difference_a_minus_b=float(differences.mean()),
+        bootstrap_mean_difference_ci_low=low,
+        bootstrap_mean_difference_ci_high=high,
+    )
 
 
 def aggregate_factorial_effects(
@@ -384,160 +386,121 @@ def aggregate_factorial_effects(
     ] = {}
     summaries: list[EffectDistributionSummary] = []
     for class_position, class_name in enumerate(class_order):
-        run_classes = [run.classes[class_position] for run in runs]
-        for support_view in support_views:
-            for method_position, method in enumerate(method_order):
-                for scale in SCALE_ORDER:
-                    for term in FACTORIAL_TERM_ORDER:
-                        indices: list[int] = []
-                        values: list[float] = []
-                        for exam_position, reference_exam in enumerate(run_classes[0].exams):
-                            if not support_view.includes(reference_exam.support_rate):
-                                continue
-                            seed_values: list[float] = []
-                            for class_result in run_classes:
-                                scale_result = getattr(
-                                    class_result.exams[exam_position].methods[method_position],
-                                    scale,
-                                )
-                                if scale_result is None:
-                                    break
-                                seed_values.append(scale_result.effects[term])
-                            if len(seed_values) == len(runs):
-                                indices.append(reference_exam.exam_index)
-                                values.append(
-                                    float(np.mean(np.asarray(seed_values, dtype=np.float64)))
-                                )
-                        value_array = np.asarray(values, dtype=np.float64)
-                        if value_array.size == 0:
-                            raise ValueError(
-                                "no complete factorial exams for "
-                                f"{class_name}/{support_view.name}/{method.value}/{scale}"
-                            )
-                        key = (class_name, support_view.name, method, scale, term)
-                        values_by_key[key] = (indices, value_array)
-                        ci_low, ci_high = _bootstrap_mean_ci(
-                            value_array,
-                            bootstrap,
-                            identity="/".join(
-                                (
-                                    "summary",
-                                    class_name,
-                                    support_view.name,
-                                    method.value,
-                                    scale,
-                                    term,
-                                )
-                            ),
-                        )
-                        q1, median, q3 = np.quantile(value_array, (0.25, 0.5, 0.75))
-                        summaries.append(
-                            EffectDistributionSummary(
-                                class_name=class_name,
-                                support_view=support_view.name,
-                                method=method,
-                                scale=scale,
-                                term=term,
-                                n_exams=int(value_array.size),
-                                mean=float(value_array.mean()),
-                                median=float(median),
-                                q1=float(q1),
-                                q3=float(q3),
-                                bootstrap_mean_ci_low=ci_low,
-                                bootstrap_mean_ci_high=ci_high,
-                            )
-                        )
+        run_exams = [run.classes[class_position].exams for run in runs]
+        for view, (position, method), scale in product(
+            support_views, enumerate(method_order), SCALE_ORDER
+        ):
+            indices: list[int] = []
+            complete: list[list[dict[str, float]]] = []
+            for exams in zip(*run_exams, strict=True):
+                if not view.includes(exams[0].support_rate):
+                    continue
+                effects = []
+                for exam in exams:
+                    result = getattr(exam.methods[position], scale)
+                    if result is None:
+                        break
+                    effects.append(result.effects)
+                else:
+                    indices.append(exams[0].exam_index)
+                    complete.append(effects)
+            if not complete:
+                raise ValueError(
+                    f"no complete factorial exams for {class_name}/{view.name}/{method.value}/{scale}"
+                )
+            for term in FACTORIAL_TERM_ORDER:
+                values = np.array(
+                    [np.mean([seed[term] for seed in exam], dtype=np.float64) for exam in complete],
+                    dtype=np.float64,
+                )
+                key = (class_name, view.name, method, scale, term)
+                values_by_key[key] = (indices, values)
+                low, high = _bootstrap_mean_ci(
+                    values,
+                    bootstrap,
+                    identity="/".join(
+                        ("summary", class_name, view.name, method.value, scale, term)
+                    ),
+                )
+                q1, median, q3 = np.quantile(values, (0.25, 0.5, 0.75))
+                summaries.append(
+                    EffectDistributionSummary(
+                        class_name=class_name,
+                        support_view=view.name,
+                        method=method,
+                        scale=scale,
+                        term=term,
+                        n_exams=int(values.size),
+                        mean=float(values.mean()),
+                        median=float(median),
+                        q1=float(q1),
+                        q3=float(q3),
+                        bootstrap_mean_ci_low=low,
+                        bootstrap_mean_ci_high=high,
+                    )
+                )
 
-    method_contrasts: list[PairedMethodContrastSummary] = []
-    for class_name in class_order:
-        for support_view in support_views:
-            for method_a, method_b in combinations(method_order, 2):
-                for scale in SCALE_ORDER:
-                    for term in FACTORIAL_TERM_ORDER:
-                        indices_a, values_a = values_by_key[
-                            (class_name, support_view.name, method_a, scale, term)
-                        ]
-                        indices_b, values_b = values_by_key[
-                            (class_name, support_view.name, method_b, scale, term)
-                        ]
-                        if indices_a != indices_b:
-                            raise ValueError("method contrast requires the same complete exams")
-                        differences = values_a - values_b
-                        ci_low, ci_high = _bootstrap_mean_ci(
-                            differences,
-                            bootstrap,
-                            identity="/".join(
-                                (
-                                    method_contrast_identity_namespace,
-                                    class_name,
-                                    support_view.name,
-                                    method_a.value,
-                                    method_b.value,
-                                    scale,
-                                    term,
-                                )
-                            ),
-                        )
-                        method_contrasts.append(
-                            PairedMethodContrastSummary(
-                                class_name=class_name,
-                                support_view=support_view.name,
-                                method_a=method_a,
-                                method_b=method_b,
-                                scale=scale,
-                                term=term,
-                                n_exams=int(differences.size),
-                                mean_difference_a_minus_b=float(differences.mean()),
-                                bootstrap_mean_difference_ci_low=ci_low,
-                                bootstrap_mean_difference_ci_high=ci_high,
-                            )
-                        )
+    views = [view.name for view in support_views]
+    method_contrasts = []
+    for name, view_name, (a, b), scale, term in product(
+        class_order, views, combinations(method_order, 2), SCALE_ORDER, FACTORIAL_TERM_ORDER
+    ):
+        method_contrasts.append(
+            PairedMethodContrastSummary(
+                class_name=name,
+                support_view=view_name,
+                method_a=a,
+                method_b=b,
+                scale=scale,
+                term=term,
+                **_contrast(
+                    values_by_key[name, view_name, a, scale, term],
+                    values_by_key[name, view_name, b, scale, term],
+                    bootstrap,
+                    "method",
+                    (
+                        method_contrast_identity_namespace,
+                        name,
+                        view_name,
+                        a.value,
+                        b.value,
+                        scale,
+                        term,
+                    ),
+                ),
+            )
+        )
 
-    term_contrasts: list[PairedTermContrastSummary] = []
-    for class_name in class_order:
-        for support_view in support_views:
-            for method in method_order:
-                for scale in SCALE_ORDER:
-                    for term_a, term_b in term_contrast_pairs:
-                        indices_a, values_a = values_by_key[
-                            (class_name, support_view.name, method, scale, term_a)
-                        ]
-                        indices_b, values_b = values_by_key[
-                            (class_name, support_view.name, method, scale, term_b)
-                        ]
-                        if indices_a != indices_b:
-                            raise ValueError("term contrast requires the same complete exams")
-                        differences = values_a - values_b
-                        assert term_contrast_identity_namespace is not None
-                        ci_low, ci_high = _bootstrap_mean_ci(
-                            differences,
-                            bootstrap,
-                            identity="/".join(
-                                (
-                                    term_contrast_identity_namespace,
-                                    class_name,
-                                    support_view.name,
-                                    method.value,
-                                    scale,
-                                    term_a,
-                                    term_b,
-                                )
-                            ),
-                        )
-                        term_contrasts.append(
-                            PairedTermContrastSummary(
-                                class_name=class_name,
-                                support_view=support_view.name,
-                                method=method,
-                                scale=scale,
-                                term_a=term_a,
-                                term_b=term_b,
-                                n_exams=int(differences.size),
-                                mean_difference_a_minus_b=float(differences.mean()),
-                                bootstrap_mean_difference_ci_low=ci_low,
-                                bootstrap_mean_difference_ci_high=ci_high,
-                            )
-                        )
+    term_contrasts = []
+    for name, view_name, method, scale, (term_a, term_b) in product(
+        class_order, views, method_order, SCALE_ORDER, term_contrast_pairs
+    ):
+        assert term_contrast_identity_namespace is not None
+        term_contrasts.append(
+            PairedTermContrastSummary(
+                class_name=name,
+                support_view=view_name,
+                method=method,
+                scale=scale,
+                term_a=term_a,
+                term_b=term_b,
+                **_contrast(
+                    values_by_key[name, view_name, method, scale, term_a],
+                    values_by_key[name, view_name, method, scale, term_b],
+                    bootstrap,
+                    "term",
+                    (
+                        term_contrast_identity_namespace,
+                        name,
+                        view_name,
+                        method.value,
+                        scale,
+                        term_a,
+                        term_b,
+                    ),
+                ),
+            )
+        )
     return FactorialAggregation(
         summaries=summaries,
         method_contrasts=method_contrasts,

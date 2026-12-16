@@ -41,6 +41,9 @@ LINEAR_BACKWARD_ROWS, LINEAR_BACKWARD_WARPS = 64, 8
 # bfloat16 shapes above use this many bytes. Other types get half, which leaves room for
 # the different layout of a product without tensor cores.
 SHARED_BYTES = 98304
+# The backward product needs more shared memory than its two operands: with 256 channels
+# and 512 hidden, 98304 bytes of operands needed 106496 bytes. Its operands get less room.
+LINEAR_BACKWARD_SHARED_BYTES = 81920
 
 
 class MessageGraph(NamedTuple):
@@ -316,10 +319,10 @@ def _programs(num_nodes: int, rows: int) -> int:
 
 
 def _product_blocks(
-    rows: int, width_in: int, width_out: int, dtype: torch.dtype
+    rows: int, width_in: int, width_out: int, dtype: torch.dtype, shared: int = SHARED_BYTES
 ) -> tuple[int, int]:
     cols = width_out
-    budget = SHARED_BYTES if dtype == torch.bfloat16 else SHARED_BYTES // 2
+    budget = shared if dtype == torch.bfloat16 else shared // 2
     while (rows + cols) * width_in * dtype.itemsize > budget and max(rows, cols) > 16:
         if cols >= rows:
             cols //= 2
@@ -422,7 +425,9 @@ def _gine_block_backward(
         grad_weight2 = torch.mm(gy.t(), a)
         ga = torch.empty_like(a)
         hidden = a.shape[1]
-        rows, cols = _product_blocks(LINEAR_BACKWARD_ROWS, channels, hidden, work)
+        rows, cols = _product_blocks(
+            LINEAR_BACKWARD_ROWS, channels, hidden, work, LINEAR_BACKWARD_SHARED_BYTES
+        )
         programs = _programs(num_nodes, rows)
         relu_sums = torch.empty((programs, hidden), dtype=torch.float32, device=h.device)
         _linear_backward_relu_kernel[(programs, hidden // cols)](

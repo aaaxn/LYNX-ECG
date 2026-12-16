@@ -1,4 +1,4 @@
-"""Compute-efficiency metrics for the HierGNNModel and its dataset.
+"""Compute-efficiency metrics for the LynxECGModel and its dataset.
 
 This module provides two categories of functions:
 
@@ -50,6 +50,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from dataset.nvg_int import dual_nvg_time_int_count_batch, nvg_time_int_count_batch
+from dataset.schema import is_compact_v2_file, popcount_u16
 from training.inference import single_exam_inputs
 
 if TYPE_CHECKING:
@@ -75,7 +77,6 @@ def count_parameters(model: nn.Module) -> dict[str, object]:
 
 
 def _summary_stats(arr: np.ndarray) -> dict[str, float]:
-    """Return mean/median/std for a 1-D float array."""
     a = np.asarray(arr, dtype=np.float64)
     return {
         "mean": float(np.mean(a)),
@@ -103,7 +104,7 @@ def compute_reduction_stats_from_arrays(
     reduced_num_nodes: np.ndarray,
     edges_per_beat: np.ndarray,
     beats_per_exam: np.ndarray,
-    source_sampling_rate: int,
+    source_sampling_rate: int | np.ndarray,
     target_sampling_rate: int,
 ) -> dict[str, object]:
     """Pure computation of graph-reduction statistics from pre-filtered arrays.
@@ -154,7 +155,32 @@ def compute_reduction_stats_from_arrays(
     retained_resampled = reduced / safe_orig
     reduction_resampled = 1.0 - retained_resampled
 
-    implied_orig_native = safe_orig * source_sampling_rate / target_sampling_rate
+    if isinstance(source_sampling_rate, np.ndarray):
+        src_arr = np.asarray(source_sampling_rate, dtype=np.float64)
+        if src_arr.ndim != 1:
+            raise ValueError(f"source_sampling_rate array must be 1-D, got shape {src_arr.shape}")
+        if src_arr.size == len(beats_per_exam):
+            src_per_graph = np.repeat(src_arr, beats_per_exam)
+        elif src_arr.size == orig.size:
+            src_per_graph = src_arr
+        else:
+            raise ValueError(
+                f"source_sampling_rate length {src_arr.size} matches neither "
+                f"n_exams ({len(beats_per_exam)}) nor n_graphs ({orig.size})"
+            )
+        unique_rates = sorted({int(r) for r in np.unique(src_per_graph)})
+        if len(unique_rates) == 1:
+            source_sr_field: int | list[int] = unique_rates[0]
+            native_label_src = f"{unique_rates[0]} Hz"
+        else:
+            source_sr_field = unique_rates
+            native_label_src = f"mixed-rate ({'/'.join(str(r) for r in unique_rates)} Hz)"
+        implied_orig_native = safe_orig * src_per_graph / target_sampling_rate
+    else:
+        source_sr_field = int(source_sampling_rate)
+        native_label_src = f"{int(source_sampling_rate)} Hz"
+        implied_orig_native = safe_orig * source_sampling_rate / target_sampling_rate
+
     retained_native = reduced / implied_orig_native
     reduction_native = 1.0 - retained_native
 
@@ -165,7 +191,7 @@ def compute_reduction_stats_from_arrays(
         "n_graphs": len(original_num_nodes),
         "n_exams": len(beats_per_exam),
         "target_sampling_rate_hz": int(target_sampling_rate),
-        "source_sampling_rate_hz": int(source_sampling_rate),
+        "source_sampling_rate_hz": source_sr_field,
         "original_nodes_per_beat": _summary_stats(orig),
         "reduced_nodes_per_beat": _summary_stats(reduced),
         "retained_fraction_resampled": {
@@ -186,14 +212,14 @@ def compute_reduction_stats_from_arrays(
             **_summary_stats(retained_native),
             "label": (
                 f"fraction of nodes KEPT after TP reduction"
-                f" (vs implied {source_sampling_rate} Hz native-rate baseline)"
+                f" (vs implied {native_label_src} native-rate baseline)"
             ),
         },
         "reduction_fraction_native": {
             **_summary_stats(reduction_native),
             "label": (
                 f"fraction of nodes REMOVED after TP reduction"
-                f" (sparsity vs implied {source_sampling_rate} Hz native-rate baseline)"
+                f" (sparsity vs implied {native_label_src} native-rate baseline)"
             ),
         },
         "edges_per_beat": _summary_stats(epb),
@@ -213,46 +239,96 @@ def graph_reduction_stats(ds: ExamGraphDataset) -> dict[str, object]:
     Returns a nested dict of scalars suitable for JSON serialisation.
     """
     with h5py.File(ds.h5_path, "r") as f:
-        all_orig = f["graph_original_num_nodes"][:].astype(np.int64)
-        all_reduced = f["graph_reduced_num_nodes"][:].astype(np.int64)
-        all_edge_ptr = f["graph_edge_ptr"][:].astype(np.int64)
-        missing_attrs = [
-            name for name in ("source_sampling_rate", "sampling_rate") if name not in f.attrs
-        ]
-        if missing_attrs:
+        compact = is_compact_v2_file(f)
+        if "sampling_rate" not in f.attrs:
+            raise ValueError(f"{ds.h5_path}: missing required sampling_rate HDF5 attribute")
+        try:
+            raw_target = float(f.attrs["sampling_rate"])
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
-                f"{ds.h5_path}: missing required sampling-rate HDF5 attributes {missing_attrs}"
+                f"{ds.h5_path}: sampling-rate HDF5 attributes must be positive integers"
+            ) from exc
+        if not np.isfinite(raw_target) or raw_target <= 0 or not raw_target.is_integer():
+            raise ValueError(
+                f"{ds.h5_path}: sampling-rate HDF5 attributes must be positive integers"
             )
-        rates: dict[str, int] = {}
-        for name in ("source_sampling_rate", "sampling_rate"):
+        target_sr = int(raw_target)
+
+        exam_ids = ds.exam_indices
+        source_sr: int | np.ndarray
+        if "source_sampling_rate" in f.attrs:
             try:
-                raw = float(f.attrs[name])
+                raw_source = float(f.attrs["source_sampling_rate"])
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(
                     f"{ds.h5_path}: sampling-rate HDF5 attributes must be positive integers"
                 ) from exc
-            if not np.isfinite(raw) or raw <= 0 or not raw.is_integer():
+            if not np.isfinite(raw_source) or raw_source <= 0 or not raw_source.is_integer():
                 raise ValueError(
                     f"{ds.h5_path}: sampling-rate HDF5 attributes must be positive integers"
                 )
-            rates[name] = int(raw)
-        source_sr = rates["source_sampling_rate"]
-        target_sr = rates["sampling_rate"]
+            source_sr = int(raw_source)
+        elif "exam_source_sampling_rate" in f:
+            ex_rates = np.asarray(f["exam_source_sampling_rate"][:][exam_ids], dtype=np.int64)
+            if ex_rates.size == 0 or np.any(ex_rates <= 0):
+                raise ValueError(
+                    f"{ds.h5_path}: exam_source_sampling_rate has empty or non-positive values"
+                )
+            source_sr = ex_rates
+        else:
+            raise ValueError(
+                f"{ds.h5_path}: missing required sampling-rate HDF5 attributes ['source_sampling_rate']"
+            )
+        g_starts = ds.exam_to_graph_start[exam_ids]
+        g_ends = ds.exam_to_graph_end[exam_ids]
+        beats_per_exam = (g_ends - g_starts).astype(np.int64)
 
-    exam_ids = ds.exam_indices
-    g_starts = ds.exam_to_graph_start[exam_ids]
-    g_ends = ds.exam_to_graph_end[exam_ids]
-    beats_per_exam = (g_ends - g_starts).astype(np.int64)
+        orig_parts: list[np.ndarray] = []
+        reduced_parts: list[np.ndarray] = []
+        epb_parts: list[np.ndarray] = []
 
-    orig_parts: list[np.ndarray] = []
-    reduced_parts: list[np.ndarray] = []
-    epb_parts: list[np.ndarray] = []
-
-    all_edges_per_beat = np.diff(all_edge_ptr).astype(np.int64)
-    for s, e in zip(g_starts, g_ends, strict=True):
-        orig_parts.append(all_orig[s:e])
-        reduced_parts.append(all_reduced[s:e])
-        epb_parts.append(all_edges_per_beat[s:e])
+        if compact:
+            b_ptr = f["exam_beat_ptr"][:]
+            n_ptr = f["exam_node_ptr"][:]
+            masks = f["exam_lead_mask"][:]
+            n_leads_arr = popcount_u16(masks)
+            b_start = f["beat_start"][:]
+            b_end = f["beat_end"][:]
+            g_nn = f["graph_n_nodes"][:]
+            t_ds = f["node_t_sample"]
+            y_ds = f["node_y_q"]
+            for ex_i, s, e in zip(
+                exam_ids.tolist(), g_starts.tolist(), g_ends.tolist(), strict=True
+            ):
+                b0, b1 = int(b_ptr[ex_i]), int(b_ptr[ex_i + 1])
+                orig_b = (b_end[b0:b1].astype(np.int64) - b_start[b0:b1].astype(np.int64)) + 1
+                orig_parts.append(np.tile(orig_b, int(n_leads_arr[ex_i])))
+                red = g_nn[s:e].astype(np.int64)
+                reduced_parts.append(red)
+                n0, n1 = int(n_ptr[ex_i]), int(n_ptr[ex_i + 1])
+                local_nptr = np.concatenate([[0], np.cumsum(red, dtype=np.int64)])
+                t_slice = t_ds[n0:n1]
+                y_slice = y_ds[n0:n1]
+                if int(local_nptr[-1]) != t_slice.size or t_slice.size != y_slice.size:
+                    raise ValueError(
+                        f"{ds.h5_path}: exam {ex_i} node count {int(local_nptr[-1])} "
+                        f"disagrees with node slice length {t_slice.size}"
+                    )
+                count_fn = (
+                    dual_nvg_time_int_count_batch
+                    if ds.subgraph_representation.adjacency == "dual_visibility"
+                    else nvg_time_int_count_batch
+                )
+                epb_parts.append(count_fn(t_slice, y_slice, local_nptr).astype(np.int64))
+        else:
+            all_orig = f["graph_original_num_nodes"][:].astype(np.int64)
+            all_reduced = f["graph_reduced_num_nodes"][:].astype(np.int64)
+            all_edge_ptr = f["graph_edge_ptr"][:].astype(np.int64)
+            all_edges_per_beat = np.diff(all_edge_ptr).astype(np.int64)
+            for s, e in zip(g_starts, g_ends, strict=True):
+                orig_parts.append(all_orig[s:e])
+                reduced_parts.append(all_reduced[s:e])
+                epb_parts.append(all_edges_per_beat[s:e])
 
     return compute_reduction_stats_from_arrays(
         np.concatenate(orig_parts) if orig_parts else np.empty(0, dtype=np.int64),

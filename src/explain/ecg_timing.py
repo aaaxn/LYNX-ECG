@@ -31,18 +31,11 @@ class ExamTiming:
       exam (equals the batch ``subgraph_node_batch`` for a single-exam batch).
     - ``beat_r_peak_t`` ``[S]``: each beat's R-peak/QRS-anchor time, in seconds
       from beat start, indexable by ``node_beat``.
-    - ``beat_rpeak_polarity`` ``[S]``: each beat's ``graph_rpeak_polarity``
-      (``+1``/``-1``), indexable by ``node_beat``. ``+1`` means the anchor in
-      ``beat_r_peak_t`` was detected on the raw signal; ``-1`` means it was
-      detected on the inverted signal, so it is not guaranteed to be the R wave
-      specifically. Exposed so callers can test whether downstream results
-      depend on which polarity was selected.
     """
 
     node_t: torch.Tensor
     node_beat: torch.Tensor
     beat_r_peak_t: torch.Tensor
-    beat_rpeak_polarity: torch.Tensor
 
 
 def beat_local_timing(
@@ -50,8 +43,7 @@ def beat_local_timing(
     r_peak_sample: np.ndarray,
     start_sample: np.ndarray,
     fs: float,
-    rpeak_polarity: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Pure core shared by :func:`exam_timing` and callers that pre-slice their
     own graph-level arrays, for example to read the full ``graph_*`` arrays once
     and slice them per exam in memory instead of one small HDF5 read per exam).
@@ -68,9 +60,6 @@ def beat_local_timing(
         ``graph_start_sample`` slices.
     fs:
         Sampling rate (Hz).
-    rpeak_polarity:
-        ``[num_subgraphs]`` this exam's ``graph_rpeak_polarity`` slice
-        (``+1``/``-1``; see ``ExamTiming.beat_rpeak_polarity``).
 
     Returns
     -------
@@ -79,17 +68,12 @@ def beat_local_timing(
         sliced at ``[node_ptr[0] : node_ptr[-1]]``.
     beat_r_peak_t : ndarray[float64] ``[num_subgraphs]``
         Each beat's R-peak/QRS-anchor time, in seconds from its own start.
-    beat_rpeak_polarity : ndarray[int8] ``[num_subgraphs]``
-        Passthrough of ``rpeak_polarity`` (no computation needed, already
-        one value per subgraph), returned alongside the other two so it stays
-        indexable by the same ``node_beat``/beat-id convention.
     """
     num_subgraphs = r_peak_sample.shape[0]
     node_counts = np.diff(node_ptr)
     node_beat = np.repeat(np.arange(num_subgraphs, dtype=np.int64), node_counts)
     beat_r_peak_t = (r_peak_sample.astype(np.int64) - start_sample.astype(np.int64)) / fs
-    beat_rpeak_polarity = rpeak_polarity.astype(np.int8)
-    return node_beat, beat_r_peak_t, beat_rpeak_polarity
+    return node_beat, beat_r_peak_t
 
 
 def exam_timing(
@@ -103,6 +87,12 @@ def exam_timing(
     Pass ``graph_exam_index`` (the full ``h5['graph_exam_index'][:]`` array) to
     avoid re-reading it on every call when iterating many exams.
     """
+    return _indexed_timing(h5, exam_idx, graph_exam_index)[1]
+
+
+def _indexed_timing(
+    h5: h5py.File, exam_idx: int, graph_exam_index: np.ndarray | None
+) -> tuple[range, ExamTiming]:
     fs = float(h5.attrs["sampling_rate"])
     if graph_exam_index is None:
         graph_exam_index = h5["graph_exam_index"][:]
@@ -118,14 +108,10 @@ def exam_timing(
 
     r_peak = h5["graph_r_peak_sample"][g_start:g_end].astype(np.int64)
     start = h5["graph_start_sample"][g_start:g_end].astype(np.int64)
-    polarity = h5["graph_rpeak_polarity"][g_start:g_end]
-    node_beat, beat_r_peak_t, beat_rpeak_polarity = beat_local_timing(
-        node_ptr, r_peak, start, fs, polarity
-    )
+    node_beat, beat_r_peak_t = beat_local_timing(node_ptr, r_peak, start, fs)
 
-    return ExamTiming(
+    return range(g_start, g_end), ExamTiming(
         node_t=torch.from_numpy(node_t).float(),
         node_beat=torch.from_numpy(node_beat).long(),
         beat_r_peak_t=torch.from_numpy(beat_r_peak_t).float(),
-        beat_rpeak_polarity=torch.from_numpy(beat_rpeak_polarity).to(torch.int8),
     )

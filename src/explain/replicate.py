@@ -17,17 +17,16 @@ def replicate_inputs(inputs: dict[str, Any], n: int) -> dict[str, Any]:
     copy ``i``, where ``N`` is the node count of the original input).
     Gradients/probabilities of copy ``i``'s exams are unaffected by other copies.
 
-    Offsets: node ids (``edge_index``, ``subgraph_node_batch``) are shifted by
-    ``i * N`` (node count); subgraph ids (``super_edge_index``) by ``i * G``
+    Offsets: node ids (``edge_index``) are shifted by ``i * N`` (node count);
+    subgraph ids (``subgraph_node_batch``, ``super_edge_index``) by ``i * G``
     (subgraph count); exam ids (``subgraph_exam``) by ``i * batch_size``.
     Feature/attribute tensors (``edge_attr``, ``super_edge_step``,
-    ``subgraph_lead``, ``subgraph_beat``) are tiled unchanged since they carry
-    no cross-copy identity. ``batch_size`` becomes ``n * batch_size``.
+    ``subgraph_lead``, ``subgraph_beat`` and the beat timing inputs) are tiled
+    unchanged since they carry no cross-copy identity. ``batch_size`` becomes
+    ``n * batch_size``; ``max_lead_beats`` stays the same.
 
-    ``inputs`` must contain exactly the forward-kwargs keys (``x``,
-    ``edge_index``, ``edge_attr``, ``subgraph_node_batch``,
-    ``super_edge_index``, ``super_edge_step``, ``subgraph_lead``,
-    ``subgraph_exam``, ``batch_size``, and optionally ``subgraph_beat``).
+    ``inputs`` must contain exactly the forward-kwargs keys of
+    :mod:`explain._inputs`.
     """
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
@@ -65,7 +64,14 @@ def replicate_inputs(inputs: dict[str, Any], n: int) -> dict[str, Any]:
         "subgraph_lead": subgraph_lead.repeat(n),
         "subgraph_exam": torch.cat([subgraph_exam + i * batch_size for i in range(n)]),
         "batch_size": n * batch_size,
+        "node_rpeak_t": inputs["node_rpeak_t"].repeat(n),
+        "beat_feat": inputs["beat_feat"].repeat(n, 1),
+        "beat_rpeak_t": inputs["beat_rpeak_t"].repeat(n),
     }
+    if "max_lead_beats" in inputs:
+        replicated["max_lead_beats"] = inputs["max_lead_beats"]
+    if "max_beat_nodes" in inputs:
+        replicated["max_beat_nodes"] = inputs["max_beat_nodes"]
     if "subgraph_beat" in inputs:
         subgraph_beat = inputs["subgraph_beat"]
         replicated["subgraph_beat"] = None if subgraph_beat is None else subgraph_beat.repeat(n)

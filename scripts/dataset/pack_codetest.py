@@ -14,6 +14,7 @@ V1..V6 that the loaders read, and checks the limb-lead identities on the result.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import h5py
@@ -21,6 +22,7 @@ import numpy as np
 import pandas as pd
 
 from dataset.limb_leads import require_limb_lead_identities
+from ecg_artifact_io import staged_artifact
 
 RELEASE_LEAD_NAMES = ["DI", "DII", "DIII", "AVL", "AVF", "AVR", "V1", "V2", "V3", "V4", "V5", "V6"]
 LEAD_NAMES = ["DI", "DII", "DIII", "AVR", "AVL", "AVF", "V1", "V2", "V3", "V4", "V5", "V6"]
@@ -41,7 +43,10 @@ def pack(release_dir: Path, output: Path) -> None:
             f"attributes {len(attributes)}"
         )
     labels = gold[LABEL_NAMES].to_numpy(dtype=np.uint8)
-    with h5py.File(output, "x") as h5:
+    umask = os.umask(0)
+    os.umask(umask)
+    with staged_artifact(output) as staged, h5py.File(staged, "w") as h5:
+        staged.chmod(0o666 & ~umask)
         h5.create_dataset("tracings", data=tracings)
         h5.create_dataset("exam_id", data=np.arange(len(tracings), dtype=np.int64))
         h5.create_dataset("labels", data=labels)

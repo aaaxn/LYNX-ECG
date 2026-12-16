@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch_geometric.utils import subgraph
 
 from explain._inputs import validate_input_keys
-from models.hier_model import HierGNNModel
+from models.hier_model import LynxECGModel
 
 
 class EmptySubgraphError(ValueError):
@@ -36,30 +36,24 @@ class CascadingNodeDeletionResult:
     removed_subgraphs: int
 
 
-def _validated_node_remove_mask(
-    model: HierGNNModel,
-    inputs: dict[str, Any],
-    remove_mask: torch.Tensor,
+def _validated_remove_mask(
+    inputs: dict[str, Any], remove_mask: torch.Tensor, unit: Literal["nodes", "subgraphs"]
 ) -> torch.Tensor:
     validate_input_keys(inputs)
-    x: torch.Tensor = inputs["x"]
-    if remove_mask.shape != (x.shape[0],):
+    rows: torch.Tensor = inputs["x" if unit == "nodes" else "subgraph_lead"]
+    if remove_mask.shape != (rows.shape[0],):
         raise ValueError(
-            f"remove_mask must have shape ({x.shape[0]},) to align with nodes, "
+            f"remove_mask must have shape ({rows.shape[0]},) to align with {unit}, "
             f"got {tuple(remove_mask.shape)}"
         )
     if remove_mask.dtype != torch.bool:
         raise ValueError(f"remove_mask must be bool, got {remove_mask.dtype}")
-    return remove_mask.to(x.device)
+    return remove_mask.to(rows.device)
 
 
-def _emptied_subgraph_ids(
-    subgraph_node_batch: torch.Tensor,
-    keep_nodes: torch.Tensor,
-    num_subgraphs: int,
-) -> torch.Tensor:
-    kept_per_subgraph = torch.bincount(subgraph_node_batch[keep_nodes], minlength=num_subgraphs)
-    return (kept_per_subgraph == 0).nonzero(as_tuple=False).flatten()
+def _empty_groups(membership: torch.Tensor, keep: torch.Tensor, count: int) -> torch.Tensor:
+    sizes = torch.bincount(membership[keep], minlength=count)
+    return (sizes == 0).nonzero(as_tuple=False).flatten()
 
 
 def _gap_bridges(
@@ -107,9 +101,31 @@ def _gap_bridges(
     return torch.cat(indices, dim=1), torch.cat(attrs, dim=0)
 
 
-def delete_nodes(
-    model: HierGNNModel, inputs: dict[str, Any], remove_mask: torch.Tensor
-) -> dict[str, Any]:
+def _keep_nodes(inputs: dict[str, Any], keep: torch.Tensor, *, bridge: bool) -> dict[str, Any]:
+    edges, attrs = subgraph(
+        keep,
+        inputs["edge_index"],
+        edge_attr=inputs["edge_attr"],
+        relabel_nodes=True,
+        num_nodes=inputs["x"].shape[0],
+    )
+    if bridge:
+        pairs, deltas = _gap_bridges(
+            inputs["edge_index"], inputs["edge_attr"], inputs["subgraph_node_batch"], keep
+        )
+        new_id = torch.cumsum(keep.long(), 0) - 1
+        edges = torch.cat([edges, new_id[pairs]], dim=1)
+        attrs = torch.cat([attrs, deltas], dim=0)
+    out = dict(inputs)
+    out.pop("max_beat_nodes", None)
+    for key in ("x", "node_rpeak_t", "subgraph_node_batch"):
+        out[key] = inputs[key][keep]
+    out["edge_index"] = edges
+    out["edge_attr"] = attrs
+    return out
+
+
+def delete_nodes(inputs: dict[str, Any], remove_mask: torch.Tensor) -> dict[str, Any]:
     """Return a forward-inputs dict with ``remove_mask`` nodes structurally removed.
 
     ``remove_mask`` is a boolean ``[N]`` tensor aligned with ``inputs['x']`` rows
@@ -124,42 +140,19 @@ def delete_nodes(
 
     Raises :class:`EmptySubgraphError` if the deletion would empty any subgraph.
     """
-    remove = _validated_node_remove_mask(model, inputs, remove_mask)
-    x: torch.Tensor = inputs["x"]
-    keep = ~remove
-    sgnb: torch.Tensor = inputs["subgraph_node_batch"]
+    keep = ~_validated_remove_mask(inputs, remove_mask, "nodes")
     n_sub = inputs["subgraph_lead"].shape[0]
-
-    emptied = _emptied_subgraph_ids(sgnb, keep, n_sub)
+    emptied = _empty_groups(inputs["subgraph_node_batch"], keep, n_sub)
     if emptied.numel():
         raise EmptySubgraphError(
             f"deletion would empty {emptied.numel()} of {n_sub} subgraph(s) "
             f"(ids {emptied.tolist()[:8]}{'...' if emptied.numel() > 8 else ''})"
         )
 
-    new_edge_index, new_edge_attr = subgraph(
-        keep,
-        inputs["edge_index"],
-        edge_attr=inputs["edge_attr"],
-        relabel_nodes=True,
-        num_nodes=x.shape[0],
-    )
-    bridge_index, bridge_attr = _gap_bridges(inputs["edge_index"], inputs["edge_attr"], sgnb, keep)
-    new_id = torch.cumsum(keep.long(), 0) - 1
-    new_edge_index = torch.cat([new_edge_index, new_id[bridge_index]], dim=1)
-    new_edge_attr = torch.cat([new_edge_attr, bridge_attr], dim=0)
-
-    new_inputs = dict(inputs)
-    new_inputs["x"] = x[keep]
-    new_inputs["subgraph_node_batch"] = sgnb[keep]
-    new_inputs["edge_index"] = new_edge_index
-    new_inputs["edge_attr"] = new_edge_attr
-    return new_inputs
+    return _keep_nodes(inputs, keep, bridge=True)
 
 
-def delete_subgraphs(
-    model: HierGNNModel, inputs: dict[str, Any], remove_mask: torch.Tensor
-) -> dict[str, Any]:
+def delete_subgraphs(inputs: dict[str, Any], remove_mask: torch.Tensor) -> dict[str, Any]:
     """Return a forward-inputs dict with ``remove_mask`` subgraphs structurally removed.
 
     ``remove_mask`` is a boolean ``[S]`` tensor aligned with the subgraph-level
@@ -174,23 +167,9 @@ def delete_subgraphs(
     Raises :class:`EmptyExamError` if the deletion would leave any exam with
     zero surviving subgraphs.
     """
-    validate_input_keys(inputs)
-    subgraph_lead: torch.Tensor = inputs["subgraph_lead"]
-    subgraph_exam: torch.Tensor = inputs["subgraph_exam"]
-    n_sub = subgraph_lead.shape[0]
-    if remove_mask.shape != (n_sub,):
-        raise ValueError(
-            f"remove_mask must have shape ({n_sub},) to align with subgraphs, "
-            f"got {tuple(remove_mask.shape)}"
-        )
-    if remove_mask.dtype != torch.bool:
-        raise ValueError(f"remove_mask must be bool, got {remove_mask.dtype}")
-
-    keep_sub = ~remove_mask.to(subgraph_lead.device)
+    keep_sub = ~_validated_remove_mask(inputs, remove_mask, "subgraphs")
     batch_size = int(inputs["batch_size"])
-
-    kept_per_exam = torch.bincount(subgraph_exam[keep_sub], minlength=batch_size)
-    emptied = (kept_per_exam == 0).nonzero(as_tuple=False).flatten()
+    emptied = _empty_groups(inputs["subgraph_exam"], keep_sub, batch_size)
     if emptied.numel():
         raise EmptyExamError(
             f"deletion would empty {emptied.numel()} of {batch_size} exam(s) of "
@@ -198,50 +177,27 @@ def delete_subgraphs(
             f"{'...' if emptied.numel() > 8 else ''})"
         )
 
-    old_ids = keep_sub.nonzero(as_tuple=False).flatten()
-    new_id_of_old = torch.full((n_sub,), -1, dtype=torch.long, device=subgraph_lead.device)
-    new_id_of_old[old_ids] = torch.arange(old_ids.numel(), device=subgraph_lead.device)
-
-    x: torch.Tensor = inputs["x"]
-    sgnb: torch.Tensor = inputs["subgraph_node_batch"]
-    node_keep = keep_sub[sgnb]
-
-    new_edge_index, new_edge_attr = subgraph(
-        node_keep,
-        inputs["edge_index"],
-        edge_attr=inputs["edge_attr"],
-        relabel_nodes=True,
-        num_nodes=x.shape[0],
-    )
-
+    new_id = torch.cumsum(keep_sub.long(), 0) - 1
+    node_keep = keep_sub[inputs["subgraph_node_batch"]]
+    out = _keep_nodes(inputs, node_keep, bridge=False)
+    out["subgraph_node_batch"] = new_id[out["subgraph_node_batch"]]
+    for key in ("beat_feat", "beat_rpeak_t", "subgraph_lead", "subgraph_exam"):
+        out[key] = inputs[key][keep_sub]
+    out.pop("max_lead_beats", None)
+    out.pop("max_beat_nodes", None)
+    if inputs.get("subgraph_beat") is not None:
+        out["subgraph_beat"] = inputs["subgraph_beat"][keep_sub]
     super_edge_index: torch.Tensor = inputs["super_edge_index"]
-    super_edge_step: torch.Tensor = inputs["super_edge_step"]
     if super_edge_index.numel() > 0:
         src, dst = super_edge_index[0], super_edge_index[1]
         edge_keep = keep_sub[src] & keep_sub[dst]
-        new_super_edge_index = new_id_of_old[super_edge_index[:, edge_keep]]
-        new_super_edge_step = super_edge_step[edge_keep]
-    else:
-        new_super_edge_index = super_edge_index
-        new_super_edge_step = super_edge_step
-
-    new_inputs = dict(inputs)
-    new_inputs["x"] = x[node_keep]
-    new_inputs["subgraph_node_batch"] = new_id_of_old[sgnb[node_keep]]
-    new_inputs["edge_index"] = new_edge_index
-    new_inputs["edge_attr"] = new_edge_attr
-    new_inputs["subgraph_lead"] = subgraph_lead[keep_sub]
-    new_inputs["subgraph_exam"] = subgraph_exam[keep_sub]
-    new_inputs["super_edge_index"] = new_super_edge_index
-    new_inputs["super_edge_step"] = new_super_edge_step
-    subgraph_beat = inputs.get("subgraph_beat")
-    if subgraph_beat is not None:
-        new_inputs["subgraph_beat"] = subgraph_beat[keep_sub]
-    return new_inputs
+        out["super_edge_index"] = new_id[super_edge_index[:, edge_keep]]
+        out["super_edge_step"] = inputs["super_edge_step"][edge_keep]
+    return out
 
 
 def delete_nodes_with_cascade(
-    model: HierGNNModel, inputs: dict[str, Any], remove_mask: torch.Tensor
+    inputs: dict[str, Any], remove_mask: torch.Tensor
 ) -> CascadingNodeDeletionResult:
     """Delete nodes and deliberately remove any subgraphs left empty.
 
@@ -251,22 +207,21 @@ def delete_nodes_with_cascade(
     :class:`EmptyExamError` if the cascade would remove every subgraph of any
     exam.
     """
-    remove = _validated_node_remove_mask(model, inputs, remove_mask)
+    remove = _validated_remove_mask(inputs, remove_mask, "nodes")
     sgnb: torch.Tensor = inputs["subgraph_node_batch"]
     n_sub = inputs["subgraph_lead"].shape[0]
     keep = ~remove
-    emptied_ids = _emptied_subgraph_ids(sgnb, keep, n_sub)
+    emptied_ids = _empty_groups(sgnb, keep, n_sub)
 
     current_inputs = inputs
-    remaining_remove = remove
     if emptied_ids.numel():
         remove_subgraphs = torch.zeros(n_sub, dtype=torch.bool, device=sgnb.device)
         remove_subgraphs[emptied_ids] = True
         surviving_nodes = ~remove_subgraphs[sgnb]
-        current_inputs = delete_subgraphs(model, inputs, remove_subgraphs)
-        remaining_remove = remove[surviving_nodes]
+        current_inputs = delete_subgraphs(inputs, remove_subgraphs)
+        keep = keep[surviving_nodes]
 
-    deleted_inputs = delete_nodes(model, current_inputs, remaining_remove)
+    deleted_inputs = _keep_nodes(current_inputs, keep, bridge=True)
     return CascadingNodeDeletionResult(
         inputs=deleted_inputs,
         removed_nodes=int(remove.sum().item()),
@@ -275,7 +230,7 @@ def delete_nodes_with_cascade(
 
 
 def target_scores(
-    model: HierGNNModel,
+    model: LynxECGModel,
     inputs: dict[str, Any],
     *,
     target_classes: Sequence[int],

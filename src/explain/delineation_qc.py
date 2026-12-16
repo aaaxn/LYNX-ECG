@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from itertools import pairwise
 from typing import Annotated
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
+from explain._report import ReportModel
 from explain.delineation import (
     DelineationFailureReason,
     MorphologyLandmarks,
@@ -17,10 +17,8 @@ from explain.ecg_taxonomy import REGION_ORDER, DurationName, ECGRegion, Polarity
 PositiveInt = Annotated[int, Field(gt=0)]
 
 
-class ProminenceParameters(BaseModel):
+class ProminenceParameters(ReportModel):
     """Explicit NeuroKit prominence search limits, in milliseconds."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     max_qrs_interval: PositiveInt
     max_pr_interval: PositiveInt
@@ -31,10 +29,8 @@ class ProminenceParameters(BaseModel):
     max_t_basepoint_interval: PositiveInt
 
 
-class DurationFlagRange(BaseModel):
+class DurationFlagRange(ReportModel):
     """Broad technical flag range; values outside remain valid delineations."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     minimum: Annotated[float, Field(ge=0)]
     maximum: Annotated[float, Field(gt=0)]
@@ -46,16 +42,12 @@ class DurationFlagRange(BaseModel):
         return self
 
 
-class ReviewSampleConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ReviewSampleConfig(ReportModel):
     exams_per_class: PositiveInt
     beats_per_exam: PositiveInt
 
 
-class DelineationQCConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class DelineationQCConfig(ReportModel):
     prominence: ProminenceParameters
     selected_prominence_candidate: Annotated[str, Field(min_length=1)]
     selection_rationale: Annotated[str, Field(min_length=1)]
@@ -69,10 +61,8 @@ class DelineationQCConfig(BaseModel):
         return self
 
 
-class FiducialSamples(BaseModel):
+class FiducialSamples(ReportModel):
     """Per-landmark absolute sample indices; ``None`` marks an unreturned landmark."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     p_onset_sample: int | None
     qrs_onset_sample: int | None
@@ -82,20 +72,19 @@ class FiducialSamples(BaseModel):
 
     def complete_triplet(self) -> tuple[int, int, int, int, int]:
         """Return the five landmark samples, requiring every one to be present."""
-        p_onset = self.p_onset_sample
-        qrs_onset = self.qrs_onset_sample
-        qrs_offset = self.qrs_offset_sample
-        t_onset = self.t_onset_sample
-        t_offset = self.t_offset_sample
-        if (
-            p_onset is None
-            or qrs_onset is None
-            or qrs_offset is None
-            or t_onset is None
-            or t_offset is None
-        ):
+        p = self.p_onset_sample
+        q0, q1 = self.qrs_onset_sample, self.qrs_offset_sample
+        t0, t1 = self.t_onset_sample, self.t_offset_sample
+        if p is None or q0 is None or q1 is None or t0 is None or t1 is None:
             raise ValueError("complete triplet requires all five landmarks")
-        return (p_onset, qrs_onset, qrs_offset, t_onset, t_offset)
+        return p, q0, q1, t0, t1
+
+    def _bounds(self) -> dict[ECGRegion, tuple[int | None, int | None]]:
+        return {
+            ECGRegion.PR: (self.p_onset_sample, self.qrs_onset_sample),
+            ECGRegion.QRS: (self.qrs_onset_sample, self.qrs_offset_sample),
+            ECGRegion.T: (self.t_onset_sample, self.t_offset_sample),
+        }
 
     def landmarks(self) -> MorphologyLandmarks:
         return MorphologyLandmarks(
@@ -107,10 +96,8 @@ class FiducialSamples(BaseModel):
         )
 
 
-class DelineationRecord(BaseModel):
+class DelineationRecord(ReportModel):
     """Prominence delineation result for one lead-beat graph unit."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     graph_idx: Annotated[int, Field(ge=0)]
     exam_idx: Annotated[int, Field(ge=0)]
@@ -159,18 +146,8 @@ class DelineationRecord(BaseModel):
                 raise ValueError("complete records cannot carry failure reasons")
             if self.error_detail is not None:
                 raise ValueError("complete records cannot carry delineator error details")
-            ordered_samples = (
-                self.fiducials.p_onset_sample,
-                self.fiducials.qrs_onset_sample,
-                self.r_peak_sample,
-                self.fiducials.qrs_offset_sample,
-                self.fiducials.t_onset_sample,
-                self.fiducials.t_offset_sample,
-            )
-            if any(
-                left is None or right is None or left >= right
-                for left, right in pairwise(ordered_samples)
-            ):
+            p, q0, q1, t0, t1 = self.fiducials.complete_triplet()
+            if not p < q0 < self.r_peak_sample < q1 < t0 < t1:
                 raise ValueError("complete fiducials must be strictly ordered around the stored R")
         elif not self.reasons:
             raise ValueError("incomplete records require at least one failure reason")
@@ -181,10 +158,8 @@ class DelineationRecord(BaseModel):
         return self
 
 
-class DurationSummary(BaseModel):
+class DurationSummary(ReportModel):
     """Distribution of one duration over complete units."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     n: Annotated[int, Field(ge=0)]
     median: float | None
@@ -194,9 +169,7 @@ class DurationSummary(BaseModel):
     maximum: float | None
 
 
-class QCGroupSummary(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class QCGroupSummary(ReportModel):
     n_units: Annotated[int, Field(ge=0)]
     n_complete: Annotated[int, Field(ge=0)]
     completeness_rate: Annotated[float, Field(ge=0, le=1)]
@@ -222,9 +195,7 @@ class QCGroupSummary(BaseModel):
         return self
 
 
-class QCSummary(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class QCSummary(ReportModel):
     overall: QCGroupSummary
     by_class: dict[str, QCGroupSummary]
     by_exam: dict[str, QCGroupSummary]
@@ -233,9 +204,7 @@ class QCSummary(BaseModel):
     by_polarity: dict[str, QCGroupSummary]
 
 
-class ReviewSampleItem(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ReviewSampleItem(ReportModel):
     class_name: str
     exam_idx: int
     exam_id: str
@@ -272,7 +241,7 @@ def _group_summary(records: list[DelineationRecord]) -> QCGroupSummary:
     suspicious = Counter(
         duration for record in complete for duration in record.suspicious_duration_flags
     )
-    duration_values: dict[str, list[float]] = {"pr": [], "qrs": [], "t": []}
+    duration_values: dict[str, list[float]] = {name: [] for name in REGION_ORDER}
     for record in complete:
         for name, value in record.durations_ms.items():
             duration_values[name].append(value)

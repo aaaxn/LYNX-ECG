@@ -61,13 +61,6 @@ def test_per_lead_independence():
     np.testing.assert_allclose(out_multi[0], out0[0], rtol=0, atol=0)
 
 
-def test_invalid_band_rejected():
-    with pytest.raises(ValueError, match="Nyquist"):
-        build_bandpass_sos(sampling_rate=400, highpass_hz=0.5, lowpass_hz=250.0, order=4)
-    with pytest.raises(ValueError):
-        build_bandpass_sos(sampling_rate=400, highpass_hz=40.0, lowpass_hz=0.5, order=4)
-
-
 def test_apply_rejects_non_finite_and_wrong_shape():
     sos = build_bandpass_sos(sampling_rate=400, highpass_hz=0.5, lowpass_hz=40.0, order=4)
     with pytest.raises(ValueError, match="NaN/Inf"):

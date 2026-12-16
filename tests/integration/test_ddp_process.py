@@ -2,19 +2,31 @@ from __future__ import annotations
 
 import multiprocessing
 import queue
+import time
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F  # noqa: N812
 
+from tests.fixtures.hier_graph import single_exam_ring_inputs, tiny_hier_model
 from training import ddp
+from training.checkpoint import unwrap_model
+from training.train import run_training_step
 
 pytestmark = pytest.mark.integration
 
-_PROCESS_TIMEOUT = 15
+# A spawned child imports torch before it reports, which takes seconds on a quiet
+# host and much longer on a busy one. This bound is for a child that hangs: a
+# child that dies fails the test at once, because the waits watch the exit codes.
+_PROCESS_TIMEOUT = 120
+_POLL = 0.2
+_DRAIN = 1.0
+_CLEANUP_TIMEOUT = 15
 
 
 def _real_gloo_scenario(rank, events):
@@ -77,7 +89,7 @@ def _distributed_child(rank, rendezvous_uri, scenario, result_queue, events):
                 init_method=rendezvous_uri,
                 rank=rank,
                 world_size=2,
-                timeout=timedelta(seconds=10),
+                timeout=timedelta(seconds=_PROCESS_TIMEOUT),
             )
             initialized = True
             with patch.object(torch.cuda, "is_available", return_value=False):
@@ -100,6 +112,57 @@ def _distributed_child(rank, rendezvous_uri, scenario, result_queue, events):
         raise
 
 
+class _TwoRanks:
+    """The two rank processes and their reports, under one deadline for the run."""
+
+    def __init__(self, processes, result_queue):
+        self.processes = processes
+        self.result_queue = result_queue
+        self.reports = []
+        self.deadline = time.monotonic() + _PROCESS_TIMEOUT
+
+    def _take_report(self, timeout):
+        try:
+            self.reports.append(self.result_queue.get(timeout=timeout))
+        except queue.Empty:
+            return False
+        return True
+
+    def _fail(self, what):
+        while self._take_report(_DRAIN):
+            pass
+        codes = [process.exitcode for process in self.processes]
+        pytest.fail(f"{what}; child exit codes {codes}; reports {self.reports}")
+
+    def _check_deadline(self, what):
+        if time.monotonic() > self.deadline:
+            self._fail(f"timed out after {_PROCESS_TIMEOUT} s waiting for {what}")
+
+    def wait_for_event(self, event, what):
+        while not event.wait(timeout=_POLL):
+            if any(process.exitcode not in (None, 0) for process in self.processes):
+                self._fail(f"a Gloo child died before {what}")
+            self._check_deadline(what)
+
+    def wait_for_reports(self):
+        while len(self.reports) < len(self.processes):
+            if self._take_report(_POLL):
+                continue
+            reported = {report[1] for report in self.reports}
+            silent = [
+                rank
+                for rank, process in enumerate(self.processes)
+                if process.exitcode is not None and rank not in reported
+            ]
+            if silent and not self._take_report(_DRAIN):
+                self._fail(f"Gloo child rank {silent} exited without a report")
+            self._check_deadline("a Gloo child report")
+
+    def join(self):
+        for process in self.processes:
+            process.join(timeout=max(_DRAIN, self.deadline - time.monotonic()))
+
+
 def _run_two_rank_gloo(tmp_path, scenario, events=(), during_run=None):
     context = multiprocessing.get_context("spawn")
     result_queue = context.Queue()
@@ -113,20 +176,16 @@ def _run_two_rank_gloo(tmp_path, scenario, events=(), during_run=None):
         )
         for rank in range(2)
     ]
-    reports = []
     try:
         for process in processes:
             process.start()
+        ranks = _TwoRanks(processes, result_queue)
 
         if during_run is not None:
-            during_run()
-        for _ in processes:
-            try:
-                reports.append(result_queue.get(timeout=_PROCESS_TIMEOUT))
-            except queue.Empty:
-                pytest.fail("timed out waiting for a Gloo child report")
-        for process in processes:
-            process.join(timeout=_PROCESS_TIMEOUT)
+            during_run(ranks)
+        ranks.wait_for_reports()
+        ranks.join()
+        reports = ranks.reports
 
         errors = [report for report in reports if report[0] == "error"]
         assert not errors, f"Gloo child failures: {errors}"
@@ -140,7 +199,7 @@ def _run_two_rank_gloo(tmp_path, scenario, events=(), during_run=None):
                 process.terminate()
         for process in processes:
             if process.pid is not None:
-                process.join(timeout=_PROCESS_TIMEOUT)
+                process.join(timeout=_CLEANUP_TIMEOUT)
                 assert not process.is_alive(), f"Gloo child {process.pid} survived cleanup"
         result_queue.cancel_join_thread()
         result_queue.close()
@@ -153,15 +212,13 @@ def test_real_gloo_gathers_barrier_and_lifecycle(tmp_path):
     rank_zero_entered = context.Event()
     rank_zero_returned = context.Event()
 
-    def observe_barrier():
-        assert rank_zero_entered.wait(timeout=_PROCESS_TIMEOUT), "rank 0 did not enter barrier"
+    def observe_barrier(ranks):
+        ranks.wait_for_event(rank_zero_entered, "rank 0 entered the barrier")
         assert not rank_zero_returned.wait(timeout=0.5), (
             "rank 0 returned before rank 1 participated"
         )
         release_rank_one.set()
-        assert rank_zero_returned.wait(timeout=_PROCESS_TIMEOUT), (
-            "rank 0 did not return after rank 1 participated"
-        )
+        ranks.wait_for_event(rank_zero_returned, "rank 0 returned from the barrier")
 
     reports = _run_two_rank_gloo(
         tmp_path,
@@ -201,6 +258,41 @@ def test_real_gloo_gathers_barrier_and_lifecycle(tmp_path):
         assert lifecycle == expected_lifecycle, (
             f"rank {rank}: fallback state after shutdown was {lifecycle}"
         )
+
+
+class _RingBatch(SimpleNamespace):
+    def to(self, device, non_blocking=False):
+        return self
+
+
+def _train_steps_scenario(rank, events):
+    torch.manual_seed(0)
+    model = ddp.wrap_and_compile_model(tiny_hier_model(), use_compile=False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    torch.manual_seed(1 + rank)
+    losses = []
+    for _ in range(3):
+        inputs = single_exam_ring_inputs()
+        num_graphs = inputs.pop("batch_size")
+        batch = _RingBatch(**inputs, num_graphs=num_graphs, y=(torch.rand(1, 5) > 0.5).float())
+        _, loss = run_training_step(
+            model, optimizer, batch, torch.device("cpu"), F.binary_cross_entropy_with_logits, None
+        )
+        losses.append(loss.item())
+    weights = {name: p.detach().tolist() for name, p in unwrap_model(model).named_parameters()}
+    return {"losses": losses, "weights": weights}
+
+
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+def test_default_ddp_training_keeps_rank_weights_equal(tmp_path):
+    reports = _run_two_rank_gloo(tmp_path, _train_steps_scenario)
+
+    rank_zero, rank_one = reports[0][0], reports[1][0]
+    assert rank_zero["losses"] != rank_one["losses"], "the ranks trained on the same batches"
+    different = [
+        name for name, weight in rank_zero["weights"].items() if weight != rank_one["weights"][name]
+    ]
+    assert not different, f"rank weights differ after training: {different}"
 
 
 class _FakeCompiled:

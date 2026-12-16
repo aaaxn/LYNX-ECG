@@ -43,26 +43,6 @@ def test_bridge_beat_r_peak_times(tmp_path):
     assert torch.allclose(timing.beat_r_peak_t, torch.full((6,), 0.7), atol=1e-5)
 
 
-def test_bridge_beat_rpeak_polarity(tmp_path):
-    h5_path = _build_tiny_h5(tmp_path)
-    with h5py.File(h5_path, "r+") as h5:
-        h5["graph_rpeak_polarity"][2] = -1
-    with h5py.File(h5_path, "r") as h5:
-        timing = exam_timing(h5, 0)
-    expected = torch.ones(6, dtype=torch.int8)
-    expected[2] = -1
-    assert timing.beat_rpeak_polarity.dtype == torch.int8
-    assert torch.equal(timing.beat_rpeak_polarity, expected)
-
-
-def test_bridge_rejects_exam_without_subgraphs(tmp_path):
-    h5_path = _build_tiny_h5(tmp_path)
-    with h5py.File(h5_path, "r") as h5:
-        n_exams = int(h5["exam_id"].shape[0])
-        with pytest.raises(ValueError, match="no subgraphs"):
-            exam_timing(h5, n_exams + 5)
-
-
 def test_single_exam_inputs_preserves_dataset_node_order(tmp_path):
     h5_path = _build_tiny_h5(tmp_path)
     ds = ExamGraphDataset(h5_path, np.arange(3), num_leads=2)

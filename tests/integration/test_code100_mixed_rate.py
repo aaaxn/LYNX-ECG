@@ -9,12 +9,15 @@ import pytest
 
 from config.models import DatasetConfig, load_config
 from dataset.builder import process_exam
-from dataset.hdf5_writer import DatasetWriter
 from dataset.loaders import CODE_6CLASS_LABEL_NAMES, ExamSample
 from dataset.loaders.code100 import CODE100_LABEL_TAXONOMY
-from dataset.records import unpack_graphs
 from dataset.schema import require_dataset_contract
-from tests.fixtures.synthetic_graph_hdf5 import make_beat_graph, make_exam_metadata
+from tests.fixtures.synthetic_graph_hdf5 import (
+    make_beat_graph,
+    make_exam_metadata,
+    unpack_graphs,
+    write_exams,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -89,27 +92,24 @@ def test_mixed_rate_source_requires_resample_to_hz():
 
 
 def _write(path: Path, config: DatasetConfig, source_rates: list[int]) -> Path:
-    with DatasetWriter(
-        path,
-        config=config,
-        label_taxonomy=CODE100_LABEL_TAXONOMY,
-        label_names=CODE_6CLASS_LABEL_NAMES,
-        created_by_version="test",
-    ) as writer:
-        for i, rate in enumerate(source_rates):
-            exam_id = str(i + 1)
-            writer.add_exam(
-                make_exam_metadata(
-                    exam_id,
-                    i % 6,
-                    -1,
-                    label_names=CODE_6CLASS_LABEL_NAMES,
-                    label_taxonomy=CODE100_LABEL_TAXONOMY,
-                    source_sampling_rate=rate,
-                ),
+    exams = []
+    for i, rate in enumerate(source_rates):
+        exam_id = str(i + 1)
+        metadata = make_exam_metadata(
+            exam_id,
+            i % 6,
+            -1,
+            label_names=CODE_6CLASS_LABEL_NAMES,
+            label_taxonomy=CODE100_LABEL_TAXONOMY,
+            source_sampling_rate=rate,
+        )
+        exams.append(
+            (
+                metadata,
                 [make_beat_graph(exam_id=exam_id, lead=0, beat_index=0, sampling_rate=300.0)],
             )
-    return path
+        )
+    return write_exams(path, config, exams)
 
 
 def test_mixed_rate_file_stores_per_exam_source_rate(tmp_path):

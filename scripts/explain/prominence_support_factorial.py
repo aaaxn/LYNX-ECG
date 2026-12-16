@@ -22,9 +22,11 @@ from ecg_artifact_io import (
     staged_artifact,
 )
 from explain.delineation_workflow import DelineationQCReport, load_delineation_qc_report
+from explain.factorial_aggregation import EffectDistributionSummary, PairedMethodContrastSummary
 from explain.prominence_factorial_workflow import (
     ProminenceFactorialSeedRun,
     ProminenceSupportFactorialReport,
+    SegmentMainEffectContrastSummary,
     analyze_prominence_factorial_seed,
     build_prominence_factorial_report,
     write_prominence_factorial_report,
@@ -55,7 +57,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--bootstrap-seed", type=int, default=0)
     parser.add_argument("--bootstrap-resamples", type=int, default=100_000)
-    parser.add_argument("--allow-legacy-numpy-thresholds", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     return parser
@@ -67,17 +68,11 @@ def _evaluate_run(
     dataset_path: Path,
     delineation: DelineationQCReport,
     device_name: str,
-    allow_legacy_numpy_thresholds: bool,
 ) -> ProminenceFactorialSeedRun:
     checkpoint_path = argument.path.resolve()
     device = resolve_device(device_name)
     try:
-        bundle = load_checkpoint_and_dataset(
-            checkpoint_path,
-            dataset_path,
-            device,
-            allow_legacy_numpy_thresholds=allow_legacy_numpy_thresholds,
-        )
+        bundle = load_checkpoint_and_dataset(checkpoint_path, dataset_path, device)
     except ValueError as exc:
         raise SystemExit(
             f"incompatible checkpoint/dataset for seed {argument.seed}: {exc}"
@@ -117,70 +112,21 @@ def _write_tables(
     method_contrast_path: Path,
     segment_contrast_path: Path,
 ) -> None:
-    _write_csv(
-        summary_path,
-        [
-            "class_name",
-            "support_view",
-            "method",
-            "scale",
-            "term",
-            "n_exams",
-            "mean",
-            "median",
-            "q1",
-            "q3",
-            "bootstrap_mean_ci_low",
-            "bootstrap_mean_ci_high",
-        ],
-        [{**summary.model_dump(), "method": summary.method.value} for summary in report.summaries],
-        overwrite=False,
-    )
-    _write_csv(
-        method_contrast_path,
-        [
-            "class_name",
-            "support_view",
-            "method_a",
-            "method_b",
-            "scale",
-            "term",
-            "n_exams",
-            "mean_difference_a_minus_b",
-            "bootstrap_mean_difference_ci_low",
-            "bootstrap_mean_difference_ci_high",
-        ],
-        [
-            {
-                **contrast.model_dump(),
-                "method_a": contrast.method_a.value,
-                "method_b": contrast.method_b.value,
-            }
-            for contrast in report.paired_method_contrasts
-        ],
-        overwrite=False,
-    )
-    _write_csv(
-        segment_contrast_path,
-        [
-            "class_name",
-            "support_view",
-            "method",
-            "scale",
-            "segment_a",
-            "segment_b",
-            "n_exams",
-            "mean_difference_a_minus_b",
-            "bootstrap_mean_difference_ci_low",
-            "bootstrap_mean_difference_ci_high",
-            "minimum_symmetric_equivalence_margin",
-        ],
-        [
-            {**contrast.model_dump(), "method": contrast.method.value}
-            for contrast in report.segment_main_effect_contrasts
-        ],
-        overwrite=False,
-    )
+    for path, schema, rows in (
+        (summary_path, EffectDistributionSummary, report.summaries),
+        (method_contrast_path, PairedMethodContrastSummary, report.paired_method_contrasts),
+        (
+            segment_contrast_path,
+            SegmentMainEffectContrastSummary,
+            report.segment_main_effect_contrasts,
+        ),
+    ):
+        _write_csv(
+            path,
+            list(schema.model_fields),
+            [row.model_dump(mode="json") for row in rows],
+            overwrite=False,
+        )
 
 
 def main() -> None:
@@ -216,7 +162,6 @@ def main() -> None:
             dataset_path=dataset_path,
             delineation=delineation,
             device_name=args.device,
-            allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
         )
         for argument in args.run
     ]
@@ -232,16 +177,12 @@ def main() -> None:
         dir=output.parent,
     ) as temporary_directory:
         staged_dir = Path(temporary_directory)
-        staged_output = staged_dir / output.name
-        staged_summary = staged_dir / summary_name
-        staged_method_contrast = staged_dir / method_contrast_name
-        staged_segment_contrast = staged_dir / segment_contrast_name
-        write_prominence_factorial_report(staged_output, report)
+        write_prominence_factorial_report(staged_dir / output.name, report)
         _write_tables(
             report,
-            summary_path=staged_summary,
-            method_contrast_path=staged_method_contrast,
-            segment_contrast_path=staged_segment_contrast,
+            summary_path=staged_dir / summary_name,
+            method_contrast_path=staged_dir / method_contrast_name,
+            segment_contrast_path=staged_dir / segment_contrast_name,
         )
         publish_artifact_package(
             staged_dir,
@@ -250,10 +191,8 @@ def main() -> None:
             overwrite=args.overwrite,
         )
 
-    print(f"wrote {output}")
-    print(f"wrote {output.parent / summary_name}")
-    print(f"wrote {output.parent / method_contrast_name}")
-    print(f"wrote {output.parent / segment_contrast_name}")
+    for name in package_names:
+        print(f"wrote {output.parent / name}")
     print(
         f"seeds={report.seed_order} summaries={len(report.summaries)} "
         f"method_contrasts={len(report.paired_method_contrasts)} "

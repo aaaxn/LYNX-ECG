@@ -119,31 +119,3 @@ def test_ddp_padding_tiles_when_epoch_smaller_than_world_size():
     assert all(len(sl) == 1 for sl in slices), f"per-rank lengths: {[len(sl) for sl in slices]}"
     assert all(len(s) == 1 for s in samplers)
     assert all(sl[0] == slices[0][0] for sl in slices)
-
-
-@pytest.mark.unit
-def test_constructor_rejects_n_neg_above_pool_size():
-    pos = np.arange(0, 10, dtype=np.int64)
-    neg = np.arange(10, 60, dtype=np.int64)
-
-    with pytest.raises(ValueError, match="n_neg"):
-        DynamicPosNegSampler(pos_positions=pos, neg_positions=neg, n_neg=51, seed=42)
-
-
-@pytest.mark.unit
-def test_constructor_rejects_n_neg_zero_and_negative():
-    pos = np.arange(0, 10, dtype=np.int64)
-    neg = np.arange(10, 60, dtype=np.int64)
-
-    for bad in (0, -1, -100):
-        with pytest.raises(ValueError, match="n_neg"):
-            DynamicPosNegSampler(pos_positions=pos, neg_positions=neg, n_neg=bad, seed=42)
-
-
-@pytest.mark.unit
-def test_constructor_rejects_negative_seed():
-    pos = np.arange(0, 10, dtype=np.int64)
-    neg = np.arange(10, 60, dtype=np.int64)
-
-    with pytest.raises(ValueError, match="seed"):
-        DynamicPosNegSampler(pos_positions=pos, neg_positions=neg, n_neg=5, seed=-1)

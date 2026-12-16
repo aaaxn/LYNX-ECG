@@ -8,7 +8,11 @@ import h5py
 import numpy as np
 
 from config.models import DatasetConfig
-from dataset.schema import require_dataset_contract
+from dataset.schema import (
+    STORAGE_FORMAT_COMPACT_V2,
+    is_compact_v2_file,
+    require_dataset_contract,
+)
 
 if TYPE_CHECKING:
     from config.train_models import ModelConfig
@@ -34,6 +38,7 @@ class DatasetFingerprint:
     graph_type: str
     graph_x_axis: str
     node_reduction: dict[str, Any]
+    compact_v2_spec: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +59,7 @@ class HDF5Meta:
     graph_x_axis: str
     node_reduction: dict[str, Any]
     amplitude_normalization: str | None = None
+    compact_v2_spec: dict[str, Any] | None = None
 
     @property
     def fingerprint(self) -> DatasetFingerprint:
@@ -69,6 +75,7 @@ class HDF5Meta:
             graph_type=self.graph_type,
             graph_x_axis=self.graph_x_axis,
             node_reduction=dict(self.node_reduction),
+            compact_v2_spec=(None if self.compact_v2_spec is None else dict(self.compact_v2_spec)),
         )
 
 
@@ -139,6 +146,12 @@ def assert_fingerprints_compatible(
             f"{candidate_label} node_reduction {candidate.node_reduction!r} does not match "
             f"{reference_label} {reference.node_reduction!r}; stored node semantics differ."
         )
+    if candidate.compact_v2_spec != reference.compact_v2_spec:
+        raise ValueError(
+            f"{candidate_label} compact_v2_spec {candidate.compact_v2_spec!r} does not match "
+            f"{reference_label} {reference.compact_v2_spec!r}; compact quantization, "
+            "segmentation, or configured lead layout differs."
+        )
 
 
 def assert_test_meta_compatible(train_meta: HDF5Meta, test_meta: HDF5Meta) -> None:
@@ -207,19 +220,33 @@ def read_hdf5_meta(h5_path: Path) -> HDF5Meta:
         num_leads = max(int(max(graph_leads)) + 1, 1)
         strat_fold = f["exam_strat_fold"][:] if "exam_strat_fold" in f else None
         patient_ids = f["exam_patient_id"][:] if "exam_patient_id" in f else None
+        compact = is_compact_v2_file(f)
         node_feature_names = [str(n) for n in f.attrs["node_feature_names"]]
-        num_node_features = int(f["node_x"].shape[1])
-        if len(node_feature_names) != num_node_features:
-            raise ValueError(
-                f"{h5_path}: node_feature_names attr lists {len(node_feature_names)} "
-                f"features {node_feature_names} but node_x has {num_node_features} "
-                "columns. The file is corrupt or was built outside the standard pipeline."
-            )
+        if not compact:
+            num_node_features = int(f["node_x"].shape[1])
+            if len(node_feature_names) != num_node_features:
+                raise ValueError(
+                    f"{h5_path}: node_feature_names attr lists {len(node_feature_names)} "
+                    f"features {node_feature_names} but node_x has {num_node_features} "
+                    "columns. The file is corrupt or was built outside the standard pipeline."
+                )
+        total_graphs = (
+            int(f["graph_n_nodes"].shape[0]) if compact else int(f["graph_exam_index"].shape[0])
+        )
         norm_attr = f.attrs.get("amplitude_normalization")
         amplitude_normalization = str(norm_attr) if norm_attr is not None else None
         graph_type, graph_x_axis, node_reduction = _read_representation_provenance(
             f, h5_path, config
         )
+        compact_v2_spec: dict[str, Any] | None = None
+        if compact:
+            compact_v2_spec = {
+                "storage_format": STORAGE_FORMAT_COMPACT_V2,
+                "amplitude_quant_scale": int(f.attrs["amplitude_quant_scale"]),
+                "rpeak_detection_method": str(f.attrs["rpeak_detection_method"]),
+                "post_r_fraction": float(f.attrs["post_r_fraction"]),
+                "graph_leads": [int(lead) for lead in graph_leads],
+            }
         return HDF5Meta(
             num_classes=int(f["exam_labels"].shape[1]),
             num_leads=num_leads,
@@ -228,7 +255,7 @@ def read_hdf5_meta(h5_path: Path) -> HDF5Meta:
             exam_labels=f["exam_labels"][:].astype(np.uint8),
             sampling_rate=int(f.attrs["sampling_rate"]),
             total_exams=int(f["exam_id"].shape[0]),
-            total_graphs=int(f["graph_exam_index"].shape[0]),
+            total_graphs=total_graphs,
             exam_ids=np.asarray(f["exam_id"].asstr()[:], dtype=str),
             patient_ids=patient_ids,
             node_feature_names=node_feature_names,
@@ -237,6 +264,7 @@ def read_hdf5_meta(h5_path: Path) -> HDF5Meta:
             graph_type=graph_type,
             graph_x_axis=graph_x_axis,
             node_reduction=node_reduction,
+            compact_v2_spec=compact_v2_spec,
         )
 
 

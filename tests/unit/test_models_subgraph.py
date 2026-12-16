@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from torch_geometric.nn import GATv2Conv, GCNConv, GINConv, GINEConv
+from torch_geometric.nn import GINEConv
 
 from models.subgraph_encoder import SubgraphEncoder
 
@@ -20,19 +20,14 @@ def _two_subgraphs():
     return x, edge_index, edge_attr, batch
 
 
-@pytest.mark.parametrize(
-    ("encoder", "conv_type"),
-    [("gine", GINEConv), ("gcn", GCNConv), ("gin", GINConv), ("gatv2", GATv2Conv)],
-)
-def test_subgraph_encoder_variants_share_forward_contract(encoder, conv_type):
+def test_subgraph_encoder_gine_forward_contract():
     enc = SubgraphEncoder(
         in_channels=2,
         hidden_channels=32,
         mlp_hidden=64,
         num_layers=3,
         edge_dim=2,
-        encoder=encoder,
-        num_heads=4,
+        encoder="gine",
     )
     x, edge_index, edge_attr, batch = _two_subgraphs()
 
@@ -40,21 +35,7 @@ def test_subgraph_encoder_variants_share_forward_contract(encoder, conv_type):
 
     assert out.shape == (2, 32)
     assert len(enc.convs) == 3
-    assert all(isinstance(conv, conv_type) for conv in enc.convs)
-    if encoder == "gatv2":
-        assert enc.convs[0].heads == 4
-        assert enc.convs[0].concat is True
-        assert enc.convs[0].out_channels == 8
-
-
-def test_node_only_encoders_ignore_edge_attributes():
-    x, edge_index, edge_attr, batch = _two_subgraphs()
-    for encoder in ("gcn", "gin", "gatv2"):
-        enc = SubgraphEncoder(hidden_channels=16, num_layers=1, encoder=encoder, num_heads=4)
-        enc.eval()
-        first = enc(x, edge_index, edge_attr, batch, num_subgraphs=2)
-        second = enc(x, edge_index, edge_attr + 1000, batch, num_subgraphs=2)
-        assert torch.equal(first, second)
+    assert all(isinstance(conv, GINEConv) for conv in enc.convs)
 
 
 def test_subgraph_encoder_num_subgraphs_fixes_output_rows():
@@ -70,8 +51,3 @@ def test_subgraph_encoder_num_subgraphs_fixes_output_rows():
 def test_subgraph_encoder_invalid_layers():
     with pytest.raises(ValueError, match="num_layers"):
         SubgraphEncoder(num_layers=0)
-
-
-def test_gatv2_heads_must_divide_hidden_width():
-    with pytest.raises(ValueError, match="must be divisible"):
-        SubgraphEncoder(hidden_channels=30, encoder="gatv2", num_heads=4)

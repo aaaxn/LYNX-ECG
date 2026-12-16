@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import numpy as np
 import pytest
 import torch
 
@@ -67,85 +66,3 @@ def test_all_four_cells_preserve_non_edge_exam_tensors(tmp_path) -> None:
         items[("temporal_chain", "derived")].edge_index,
         baseline.edge_index,
     )
-
-
-def test_default_dataset_path_is_tensor_identical_to_explicit_historical_mode(tmp_path) -> None:
-    from training.dataset import ExamGraphDataset
-
-    h5_path = build_tiny_hdf5(tmp_path)
-    default_item = ExamGraphDataset(h5_path, [0], num_leads=2)[0]
-    explicit_item = _dataset(h5_path, "stored_visibility", "derived")[0]
-
-    for field in (
-        "x",
-        "edge_index",
-        "edge_attr",
-        "subgraph_node_batch",
-        "super_edge_index",
-        "super_edge_step",
-        "subgraph_lead",
-        "subgraph_exam",
-        "subgraph_beat",
-        "y",
-    ):
-        assert torch.equal(getattr(default_item, field), getattr(explicit_item, field)), field
-
-
-def test_dataset_chain_edges_are_exact_and_graph_local(tmp_path) -> None:
-    h5_path = build_tiny_hdf5(tmp_path)
-    item = _dataset(h5_path, "temporal_chain", "derived")[0]
-
-    assert item.edge_index.shape == (2, 6 * 7)
-    expected = []
-    for graph_idx in range(6):
-        start = graph_idx * 8
-        expected.extend((node, node + 1) for node in range(start, start + 7))
-    actual = list(zip(item.edge_index[0].tolist(), item.edge_index[1].tolist(), strict=True))
-    assert actual == expected
-    assert all(src < dst for src, dst in actual)
-    assert all(src // 8 == dst // 8 for src, dst in actual)
-
-
-def test_effective_edge_counts_follow_adjacency_and_common_symmetrization(tmp_path) -> None:
-    h5_path = build_tiny_hdf5(tmp_path)
-
-    stored = _dataset(h5_path, "stored_visibility", "derived")
-    chain = _dataset(h5_path, "temporal_chain", "derived")
-    chain_symmetric = _dataset(
-        h5_path,
-        "temporal_chain",
-        "derived",
-        symmetrize=True,
-    )
-
-    np.testing.assert_array_equal(stored.effective_edges_per_exam(), np.full(3, 6 * 8))
-    np.testing.assert_array_equal(chain.effective_edges_per_exam(), np.full(3, 6 * 7))
-    np.testing.assert_array_equal(chain_symmetric.effective_edges_per_exam(), np.full(3, 2 * 6 * 7))
-
-
-def test_build_datasets_propagates_one_resolved_mode_to_every_split(tmp_path) -> None:
-    from training.loaders import build_datasets
-
-    h5_path = build_tiny_hdf5(tmp_path)
-    representation = _representation("temporal_chain", "zero")
-
-    train_ds, val_ds, test_ds = build_datasets(
-        dataset_path=h5_path,
-        num_leads=2,
-        train_idx=np.array([0]),
-        val_idx=np.array([1]),
-        test_idx=np.array([2]),
-        test_dataset_path=h5_path,
-        subgraph_representation=representation,
-    )
-
-    assert train_ds.subgraph_representation == representation
-    assert val_ds.subgraph_representation == representation
-    assert test_ds.subgraph_representation == representation
-    for positive_class, dataset in enumerate((train_ds, val_ds, test_ds)):
-        assert len(dataset) == 1
-        item = dataset[0]
-        assert item.y.nonzero().flatten().tolist() == [positive_class]
-        assert item.edge_attr.dtype == torch.float32
-        assert item.edge_attr.shape[1] == 2
-        assert torch.count_nonzero(item.edge_attr).item() == 0

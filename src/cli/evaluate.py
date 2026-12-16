@@ -37,7 +37,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="evaluate",
         description=(
-            "Score an existing HierGNNModel checkpoint against an HDF5 dataset. "
+            "Score an existing LynxECGModel checkpoint against an HDF5 dataset. "
             "Outputs per-class F1 / AUROC / Brier / ECE and full confusion counts, "
             "with an optional JSON report via --output."
         ),
@@ -75,14 +75,14 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=32,
-        help="DataLoader batch size (default 32).",
+        default=256,
+        help="DataLoader batch size (default 256, the eval_batch_size of training).",
     )
     parser.add_argument(
         "--num-workers",
         type=int,
-        default=4,
-        help="DataLoader worker processes (default 4; use 0 for in-process loading).",
+        default=12,
+        help="DataLoader worker processes (default 12; use 0 for in-process loading).",
     )
     parser.add_argument(
         "--device",
@@ -115,14 +115,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=None,
         help="Optional path to write a JSON report.",
     )
-    parser.add_argument(
-        "--allow-legacy-numpy-thresholds",
-        action="store_true",
-        help=(
-            "Load a checkpoint that stores its thresholds as a NumPy array "
-            "(the checkpoints trained before dataset fingerprints)."
-        ),
-    )
     return parser.parse_args(argv)
 
 
@@ -136,7 +128,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.ckpt,
         args.dataset,
         device,
-        allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
         exam_ids=args.exam_ids.read_text().split() if args.exam_ids is not None else None,
         test_part=args.test_part,
     ) as bundle:
@@ -159,6 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_size=args.batch_size,
             shuffle=False,
             num_workers=args.num_workers,
+            pin_memory=device.type == "cuda",
         )
         eval_report = evaluate_loader(
             model, loader, device, class_names=meta.class_names, thresholds=policy, desc="evaluate"

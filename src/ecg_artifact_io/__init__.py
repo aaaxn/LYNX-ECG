@@ -2,27 +2,11 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import os
 import stat
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO
-
-_CHUNK_BYTES = 1024 * 1024
-
-
-def sha256_stream(stream: BinaryIO) -> str:
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(_CHUNK_BYTES), b""):
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    with path.open("rb") as stream:
-        return sha256_stream(stream)
 
 
 @contextlib.contextmanager
@@ -85,26 +69,17 @@ def preflight_artifact_package(
     names: tuple[str, ...],
     *,
     overwrite: bool = False,
-    exact: bool = False,
 ) -> list[Path]:
-    """Validate package destinations before expensive source loading/rendering.
-
-    With ``exact=True``, the output directory is a fully managed package:
-    overwrite publication removes files absent from ``names``, while initial
-    publication refuses any pre-existing entry.
-    """
+    """Validate package destinations before expensive source loading/rendering."""
     if os.path.lexists(output_dir) and not _is_directory_entry(output_dir):
         raise ValueError(f"output directory path is not a directory entry: {output_dir}")
     final_paths = [output_dir / name for name in names]
-    inspected_paths = list(output_dir.iterdir()) if exact and output_dir.exists() else final_paths
     invalid = [
-        path
-        for path in inspected_paths
-        if os.path.lexists(path) and not is_regular_artifact_file(path)
+        path for path in final_paths if os.path.lexists(path) and not is_regular_artifact_file(path)
     ]
     if invalid:
         raise ValueError(f"package destinations must be regular files: {invalid}")
-    existing = [path for path in inspected_paths if os.path.lexists(path)]
+    existing = [path for path in final_paths if os.path.lexists(path)]
     if not overwrite and existing:
         raise FileExistsError(f"refusing to overwrite existing package files: {existing}")
     return final_paths
@@ -116,14 +91,8 @@ def publish_artifact_package(
     names: tuple[str, ...],
     *,
     overwrite: bool = False,
-    exact: bool = False,
 ) -> None:
-    """Atomically publish a locked set of regular files with complete rollback.
-
-    ``exact=True`` makes ``names`` the complete package inventory. During an
-    overwrite, regular files not present in that inventory are removed under
-    the same lock and restored if publication fails.
-    """
+    """Atomically publish a locked set of regular files with complete rollback."""
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with _package_lock(output_dir):
         if os.path.lexists(output_dir):
@@ -132,16 +101,12 @@ def publish_artifact_package(
         else:
             output_dir.mkdir(parents=True)
         destinations = [output_dir / name for name in names]
-        existing_paths = list(output_dir.iterdir()) if exact else destinations
-        for destination in existing_paths:
+        for destination in destinations:
             if os.path.lexists(destination) and not is_regular_artifact_file(destination):
                 raise ValueError(f"package destination is not a regular file: {destination}")
 
         published: dict[Path, tuple[int, int]] = {}
         if not overwrite:
-            existing = [path for path in existing_paths if os.path.lexists(path)]
-            if exact and existing:
-                raise FileExistsError(f"refusing to overwrite existing package files: {existing}")
             try:
                 for name, destination in zip(names, destinations, strict=True):
                     source = staged_dir / name
@@ -155,11 +120,10 @@ def publish_artifact_package(
                 raise
             return
 
-        existing_paths = [path for path in existing_paths if os.path.lexists(path)]
+        existing_paths = [path for path in destinations if os.path.lexists(path)]
         backup_dir = staged_dir / ".artifact-package-backups"
         backup_dir.mkdir()
         backups: dict[Path, Path] = {}
-        removed: set[Path] = set()
         try:
             for index, destination in enumerate(existing_paths):
                 backup = backup_dir / str(index)
@@ -170,12 +134,6 @@ def publish_artifact_package(
                 source_identity = _file_identity(source)
                 os.replace(source, destination)
                 published[destination] = source_identity
-            if exact:
-                current_destinations = set(destinations)
-                for obsolete in existing_paths:
-                    if obsolete not in current_destinations:
-                        obsolete.unlink()
-                        removed.add(obsolete)
         except (OSError, ValueError):
             for destination, identity in published.items():
                 if not os.path.lexists(destination) or _file_identity(destination) != identity:
@@ -184,7 +142,4 @@ def publish_artifact_package(
                     os.replace(backup, destination)
                 else:
                     destination.unlink()
-            for destination in removed:
-                if not os.path.lexists(destination) and (backup := backups.get(destination)):
-                    os.replace(backup, destination)
             raise

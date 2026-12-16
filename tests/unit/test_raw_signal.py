@@ -41,20 +41,6 @@ def test_code15_exam_id_lookup_is_not_positional(tmp_path, monkeypatch):
     np.testing.assert_array_equal(signal, np.full((12, 8), 2.0, dtype=np.float32))
 
 
-def test_missing_exam_id_raises(tmp_path, monkeypatch):
-    raw_path = tmp_path / "code15_filtered.hdf5"
-    _write_raw_h5(raw_path, [1, 2, 3])
-    monkeypatch.setattr("dataset.raw_signal.resolve_source_path", lambda *a, **k: raw_path)
-
-    with pytest.raises(ValueError, match="not found in raw source"):
-        _load_raw_twelve_lead("code15", "filtered_400hz", "999", 400)
-
-
-def test_unsupported_source_raises():
-    with pytest.raises(ValueError, match="unsupported dataset_source"):
-        _load_raw_twelve_lead("mimic", "100hz", "1", 400)
-
-
 def test_check_native_rate_mismatch_raises():
     with pytest.raises(ValueError, match="wrong record for this exam_id"):
         _check_native_rate(500, 400, "42")

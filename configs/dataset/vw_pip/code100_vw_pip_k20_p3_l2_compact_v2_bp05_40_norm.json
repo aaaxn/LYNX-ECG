@@ -1,0 +1,54 @@
+{
+  "dataset_source": "code100",
+  "source_variant": "wfdb",
+  "sampling_rate": null,
+  "resample_to_hz": 300,
+  "graph_leads": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "signal_filter": {
+    "method": "bandpass_butterworth_zero_phase",
+    "highpass_hz": 0.5,
+    "lowpass_hz": 40.0,
+    "order": 4
+  },
+  "amplitude_normalization": {
+    "method": "p95_lead_median"
+  },
+  "node_reduction": {
+    "method": "vw_pip",
+    "vw_pip": {
+      "target_nodes": 20,
+      "pip_steps": 3,
+      "metric": "l2",
+      "protect_p_t": true,
+      "max_gap_ms": null
+    }
+  },
+  "graph": {
+    "type": "natural",
+    "x_axis": "time_int",
+    "storage": "compact_nodes_v2",
+    "amplitude_quant_scale": 256
+  },
+  "rpeak_detection": {
+    "method": "global_vcg",
+    "polarity_mode": "auto",
+    "post_r_fraction": 0.5
+  },
+  "build": {
+    "jobs": 64,
+    "compression": "lzf"
+  }
+}

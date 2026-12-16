@@ -51,15 +51,13 @@ class AvailabilityRule(StrEnum):
     PER_REGION = "per_region"
 
 
-def _region_availability_matrix(records: list[DelineationRecord]) -> torch.Tensor:
-    return torch.tensor(
-        [[region in record.available_regions for region in REGION_ORDER] for record in records],
-        dtype=torch.bool,
+def _complete_masks(
+    records: list[DelineationRecord], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    complete = torch.tensor(
+        [record.complete for record in records], dtype=torch.bool, device=device
     )
-
-
-def _broadcast_region_mask(mask: torch.Tensor) -> torch.Tensor:
-    return mask[:, None].expand(-1, len(REGION_ORDER)).contiguous()
+    return complete, complete[:, None].expand(-1, len(REGION_ORDER)).contiguous()
 
 
 def _delineated_intervals(
@@ -81,18 +79,13 @@ def _delineated_intervals(
         row = available[local_index]
         if not bool(row.any()):
             continue
-        fiducials = record.fiducials
         origin = record.start_sample
         scale = 1.0 / sampling_rate
-        region_bounds = {
-            ECGRegion.PR: (fiducials.p_onset_sample, fiducials.qrs_onset_sample),
-            ECGRegion.QRS: (fiducials.qrs_onset_sample, fiducials.qrs_offset_sample),
-            ECGRegion.T: (fiducials.t_onset_sample, fiducials.t_offset_sample),
-        }
+        bounds = record.fiducials._bounds()
         for region_index, region in enumerate(ECGRegion):
             if not bool(row[region_index]):
                 continue
-            start_sample, end_sample = region_bounds[region]
+            start_sample, end_sample = bounds[region]
             if start_sample is None or end_sample is None:
                 raise ValueError(
                     f"available region {region} lacks fiducials for graph_idx {record.graph_idx}"
@@ -116,18 +109,13 @@ def prominence_support_intervals_for_exam(
     ordered PR/QRS/T triplet. Fixed definitions are restricted to that same
     mask. Unsupported units remain intact under every compared method.
     """
-    prominence_records = _validated_prominence_records(
+    ordered = _validated_prominence_records(
         records,
         graph_indices=graph_indices,
         beat_r_peak_t=beat_r_peak_t,
         sampling_rate=sampling_rate,
     )
-    available = torch.tensor(
-        [record.complete for record in prominence_records],
-        dtype=torch.bool,
-        device=beat_r_peak_t.device,
-    )
-    available_regions = _broadcast_region_mask(available)
+    complete, available = _complete_masks(ordered, beat_r_peak_t.device)
 
     def fixed(protocol: FixedRegionProtocol) -> RegionIntervals:
         intervals = fixed_region_intervals(
@@ -138,19 +126,17 @@ def prominence_support_intervals_for_exam(
         return RegionIntervals(
             starts=intervals.starts,
             ends=intervals.ends,
-            available=available_regions.clone(),
+            available=available.clone(),
         )
 
     intervals = {
         RegionDefinitionMethod.FIXED_LEGACY: fixed(FixedRegionProtocol.LEGACY),
         RegionDefinitionMethod.FIXED_STANDARDIZED: fixed(FixedRegionProtocol.STANDARDIZED),
         RegionDefinitionMethod.PROMINENCE: _delineated_intervals(
-            prominence_records,
-            available=available_regions,
-            sampling_rate=sampling_rate,
+            ordered, available=available, sampling_rate=sampling_rate
         ),
     }
-    return CommonSupportIntervals(common_mask=available, intervals=intervals)
+    return CommonSupportIntervals(common_mask=complete, intervals=intervals)
 
 
 def _validated_prominence_records(
@@ -207,14 +193,15 @@ def prominence_intervals_for_exam(
     )
     rule = AvailabilityRule(availability_rule)
     if rule is AvailabilityRule.BEAT_COMPLETE:
-        complete = torch.tensor(
-            [record.complete for record in prominence_records],
-            dtype=torch.bool,
-            device=beat_r_peak_t.device,
-        )
-        available = _broadcast_region_mask(complete)
+        _, available = _complete_masks(prominence_records, beat_r_peak_t.device)
     else:
-        available = _region_availability_matrix(prominence_records).to(beat_r_peak_t.device)
+        available = torch.tensor(
+            [
+                [region in record.available_regions for region in REGION_ORDER]
+                for record in prominence_records
+            ],
+            dtype=torch.bool,
+        ).to(beat_r_peak_t.device)
     return _delineated_intervals(
         prominence_records,
         available=available,

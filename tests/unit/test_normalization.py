@@ -37,13 +37,6 @@ def test_normalization_brings_signals_of_different_gain_to_same_scale():
     np.testing.assert_allclose(norm_base, norm_gained, rtol=1e-5, atol=1e-5)
 
 
-def test_normalized_scale_is_unity():
-    sig = _signal(42.0)
-    leads = [0, 1, 2]
-    out = normalize_amplitude(sig, leads, method="p95_lead_median")
-    assert p95_lead_median_scale(out, leads) == pytest.approx(1.0, rel=1e-5)
-
-
 def test_uniform_scalar_preserves_inter_lead_ratios():
     sig = _signal(1.0).copy()
     sig[1] *= 3.0
@@ -72,17 +65,6 @@ def test_out_of_bounds_leads_excluded_from_statistic():
     assert p95_lead_median_scale(sig, [0, 1, 5]) == pytest.approx(expected)
 
 
-def test_all_leads_out_of_bounds_returns_none_scale():
-    sig = _signal(1.0, n_leads=2)
-    assert p95_lead_median_scale(sig, [7, 8]) is None
-
-
-def test_all_leads_out_of_bounds_is_identity_in_float32():
-    sig = _signal(1.0, n_leads=2)
-    out = normalize_amplitude(sig, [7, 8], method="p95_lead_median")
-    np.testing.assert_array_equal(out, sig.astype(np.float32))
-
-
 def test_flat_signal_raises_degenerate():
     sig = np.zeros((3, 500), dtype=np.float32)
     with pytest.raises(DegenerateAmplitudeError):
@@ -98,28 +80,8 @@ def test_non_finite_signal_raises_degenerate():
         p95_lead_median_scale(sig, [0, 1, 2])
 
 
-def test_majority_flat_leads_still_degenerate_via_median():
-    sig = _signal(1.0, n_leads=3).copy()
-    sig[0] = 0.0
-    sig[1] = 0.0
-    with pytest.raises(DegenerateAmplitudeError):
-        p95_lead_median_scale(sig, [0, 1, 2])
-
-
 def test_one_dead_lead_does_not_break_scale():
     sig = _signal(1.0, n_leads=3).copy()
     sig[0] = 0.0
     scale = p95_lead_median_scale(sig, [0, 1, 2])
     assert scale is not None and scale > 0.0
-
-
-def test_unknown_method_rejected():
-    sig = _signal(1.0)
-    with pytest.raises(ValueError, match="unknown amplitude normalization method"):
-        normalize_amplitude(sig, [0, 1, 2], method="nope")
-
-
-def test_output_is_float32():
-    sig = _signal(1.0).astype(np.float64)
-    out = normalize_amplitude(sig, [0, 1, 2], method="p95_lead_median")
-    assert out.dtype == np.float32

@@ -13,7 +13,7 @@ from tqdm.auto import tqdm
 
 from training import ddp
 from training.checkpoint import (
-    reconstruct_model_from_ckpt_with_sha256,
+    reconstruct_model_from_ckpt,
     resolve_split_record,
     resolve_subgraph_representation,
     resolve_symmetrize_edges,
@@ -68,8 +68,10 @@ def batch_to_forward_kwargs(batch: Any) -> dict[str, Any]:
     """Extract forward-pass keyword arguments from a PyG ``Batch`` object.
 
     The batch must already be on the desired device before calling this function.
+    The beat timing inputs and ``max_lead_beats`` are included only when the batch
+    carries them.
     """
-    return {
+    kwargs = {
         "x": batch.x,
         "edge_index": batch.edge_index,
         "edge_attr": batch.edge_attr,
@@ -81,6 +83,11 @@ def batch_to_forward_kwargs(batch: Any) -> dict[str, Any]:
         "batch_size": int(batch.num_graphs),
         "subgraph_beat": getattr(batch, "subgraph_beat", None),
     }
+    for name in ("node_rpeak_t", "beat_feat", "beat_rpeak_t", "max_lead_beats", "max_beat_nodes"):
+        value = getattr(batch, name, None)
+        if value is not None:
+            kwargs[name] = value
+    return kwargs
 
 
 def single_exam_inputs(
@@ -220,7 +227,6 @@ class CheckpointPredictions:
 
     model: nn.Module
     state: dict[str, Any]
-    checkpoint_sha256: str
     meta: HDF5Meta
     predictions: GatheredPredictions
 
@@ -246,6 +252,7 @@ def _validate_and_open_dataset(
         num_leads=model.num_leads,
         symmetrize_edges=resolve_symmetrize_edges(ckpt_state),
         subgraph_representation=resolve_subgraph_representation(ckpt_state),
+        beat_timing=bool(getattr(model, "beat_timing", False)),
     )
     return meta, dataset
 
@@ -256,8 +263,8 @@ def predict_on_dataset(
     dataset_path: Path,
     device: torch.device,
     *,
-    batch_size: int = 32,
-    num_workers: int = 4,
+    batch_size: int = 256,
+    num_workers: int = 12,
     desc: str = "eval",
 ) -> tuple[HDF5Meta, GatheredPredictions]:
     """Validate ``dataset_path`` against ``ckpt_state``, then score it.
@@ -269,7 +276,13 @@ def predict_on_dataset(
     """
     meta, dataset = _validate_and_open_dataset(model, ckpt_state, dataset_path)
     try:
-        loader = exam_loader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+        loader = exam_loader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=device.type == "cuda",
+        )
         preds = gather_predictions(model, loader, device, num_classes=model.num_classes, desc=desc)
     finally:
         dataset.close()
@@ -281,17 +294,12 @@ def load_checkpoint_and_predict(
     dataset_path: Path,
     device: torch.device,
     *,
-    batch_size: int = 32,
-    num_workers: int = 4,
-    allow_legacy_numpy_thresholds: bool = False,
+    batch_size: int = 256,
+    num_workers: int = 12,
     desc: str = "eval",
 ) -> CheckpointPredictions:
     """Load a checkpoint and score one dataset, the common one-shot case."""
-    model, state, checkpoint_sha256 = reconstruct_model_from_ckpt_with_sha256(
-        ckpt_path,
-        device=device,
-        allow_legacy_numpy_thresholds=allow_legacy_numpy_thresholds,
-    )
+    model, state = reconstruct_model_from_ckpt(ckpt_path, device=device)
     meta, preds = predict_on_dataset(
         model,
         state,
@@ -304,7 +312,6 @@ def load_checkpoint_and_predict(
     return CheckpointPredictions(
         model=model,
         state=state,
-        checkpoint_sha256=checkpoint_sha256,
         meta=meta,
         predictions=preds,
     )
@@ -328,7 +335,6 @@ class CheckpointDatasetBundle:
 
     model: nn.Module
     state: dict[str, Any]
-    checkpoint_sha256: str
     meta: HDF5Meta
     dataset: ExamGraphDataset
 
@@ -344,7 +350,6 @@ def load_checkpoint_and_dataset(
     dataset_path: Path,
     device: torch.device,
     *,
-    allow_legacy_numpy_thresholds: bool = False,
     exam_ids: Sequence[str] | None = None,
     test_part: bool = False,
 ) -> CheckpointDatasetBundle:
@@ -360,21 +365,13 @@ def load_checkpoint_and_dataset(
     The returned dataset is left OPEN. See :class:`CheckpointDatasetBundle`
     for the lifecycle contract. The dataset is built with the checkpoint's own
     ``symmetrize_edges``, exactly as in :func:`predict_on_dataset`.
-
-    ``allow_legacy_numpy_thresholds`` is the same explicit opt-in
-    :func:`~training.checkpoint.reconstruct_model_from_ckpt_with_sha256` takes.
-    A caller that must re-infer from a checkpoint whose ``thresholds`` were persisted as a
-    NumPy array passes ``True``. There is no implicit fallback.
     """
-    model, state, checkpoint_sha256 = reconstruct_model_from_ckpt_with_sha256(
-        ckpt_path, device=device, allow_legacy_numpy_thresholds=allow_legacy_numpy_thresholds
-    )
+    model, state = reconstruct_model_from_ckpt(ckpt_path, device=device)
     model.eval()
     meta, dataset = _validate_and_open_dataset(model, state, dataset_path, exam_ids, test_part)
     return CheckpointDatasetBundle(
         model=model,
         state=state,
-        checkpoint_sha256=checkpoint_sha256,
         meta=meta,
         dataset=dataset,
     )

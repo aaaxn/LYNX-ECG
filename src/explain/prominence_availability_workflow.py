@@ -5,31 +5,36 @@ from pathlib import Path
 from typing import Annotated, Any, NamedTuple, Self
 
 import h5py
-import numpy as np
 import torch
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
 from dataset.schema import decode_vlen_str
 from ecg_artifact_io import staged_artifact
+from explain._prominence import records_by_exam, validate_seed
+from explain._report import ReportModel
 from explain.coalition import (
     EIGHT_STATE_ORDER,
+    CoalitionEvaluation,
     evaluate_eight_state_coalitions_multiclass,
     exact_regional_shapley,
 )
 from explain.coalition_workflow import CoalitionStateModel, build_coalition_state_models
 from explain.common_support import AvailabilityRule, prominence_intervals_for_exam
-from explain.delineation_qc import DelineationRecord
 from explain.delineation_workflow import DelineationQCReport, LabelDefinedCohorts
-from explain.ecg_taxonomy import MORPHOLOGY_CLASSES, REGION_ORDER, REGION_PAIR_STATE_ORDER
-from explain.ecg_timing import exam_timing
+from explain.ecg_taxonomy import (
+    MORPHOLOGY_CLASSES,
+    REGION_ORDER,
+    REGION_PAIR_STATE_ORDER,
+    OutputScale,
+)
+from explain.ecg_timing import _indexed_timing
 from explain.region_intervention import graph_local_region_masks
-from models.hier_model import HierGNNModel
+from models.hier_model import LynxECGModel
 from training.checkpoint import require_checkpoint_thresholds
 from training.dataset import ExamGraphDataset
 from training.hdf5_meta import HDF5Meta
 from training.inference import single_exam_inputs
 from training.metrics import positive_calls
-from training.run_summary import read_preset_snapshot_seed
 
 AVAILABILITY_RULE_ORDER: tuple[AvailabilityRule, ...] = (
     AvailabilityRule.BEAT_COMPLETE,
@@ -37,9 +42,7 @@ AVAILABILITY_RULE_ORDER: tuple[AvailabilityRule, ...] = (
 )
 
 
-class ControlShapleyScaleModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ControlShapleyScaleModel(ReportModel):
     contributions: dict[str, float]
     joint_drop: float
     efficiency_error: float
@@ -59,22 +62,16 @@ class ControlShapleyScaleModel(BaseModel):
         ]
         if not all(math.isfinite(value) for value in values):
             raise ValueError("Shapley outputs must be finite")
-        if not math.isclose(
-            sum(self.contributions.values()),
-            self.joint_drop,
-            rel_tol=1e-10,
-            abs_tol=1e-12,
-        ):
+        allocated = sum(self.contributions.values())
+        if not math.isclose(allocated, self.joint_drop, rel_tol=1e-10, abs_tol=1e-12):
             raise ValueError("Shapley efficiency check failed")
-        expected_error = sum(self.contributions.values()) - self.joint_drop
+        expected_error = allocated - self.joint_drop
         if not math.isclose(self.efficiency_error, expected_error, rel_tol=0.0, abs_tol=1e-12):
             raise ValueError("reported Shapley efficiency error is inconsistent")
         return self
 
 
-class ClassShapleyModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ClassShapleyModel(ReportModel):
     class_name: str
     probability: ControlShapleyScaleModel | None
     logit: ControlShapleyScaleModel | None
@@ -88,9 +85,7 @@ class ClassShapleyModel(BaseModel):
         return self
 
 
-class ClassStateScoreModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ClassStateScoreModel(ReportModel):
     class_name: str
     probability: float | None
     logit: float | None
@@ -104,10 +99,8 @@ class ClassStateScoreModel(BaseModel):
         return self
 
 
-class MulticlassStateModel(BaseModel):
+class MulticlassStateModel(ReportModel):
     """One deletion state's structural audit and all class outputs."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     structural: CoalitionStateModel
     class_scores: list[ClassStateScoreModel]
@@ -119,9 +112,7 @@ class MulticlassStateModel(BaseModel):
         return self
 
 
-class AvailabilityRuleResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class AvailabilityRuleResult(ReportModel):
     availability_rule: AvailabilityRule
     region_available_units: dict[str, int]
     beat_complete_units: Annotated[int, Field(ge=0)]
@@ -190,9 +181,7 @@ def class_verdict(
     return ClassVerdict(intact.probability, correct, contributions, winner)
 
 
-class ProminenceShapleyExamResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ProminenceShapleyExamResult(ReportModel):
     exam_index: Annotated[int, Field(ge=0)]
     exam_id: Annotated[str, Field(min_length=1)]
     positive_classes: list[str]
@@ -214,9 +203,7 @@ class ProminenceShapleyExamResult(BaseModel):
         return next(result for result in self.rules if result.availability_rule is rule)
 
 
-class ProminenceAvailabilityShapleyReport(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class ProminenceAvailabilityShapleyReport(ReportModel):
     seed: Annotated[int, Field(ge=0)]
     checkpoint_path: str
     class_order: list[str]
@@ -244,30 +231,21 @@ class ProminenceAvailabilityShapleyReport(BaseModel):
         return self
 
 
-def _prominence_records_by_exam(
-    h5: h5py.File,
-    report: DelineationQCReport,
-) -> tuple[np.ndarray, dict[int, list[DelineationRecord]]]:
-    if report.exam_scope != "all_exams":
-        raise ValueError("availability Shapley requires the all-exam delineation QC")
-    hdf5_path = str(Path(h5.filename).resolve())
-    if hdf5_path != report.dataset.path:
-        raise ValueError("open HDF5 differs from the delineation QC dataset")
-    records = report.records
-    graph_exam = np.asarray(h5["graph_exam_index"][:], dtype=np.int64)
-    graph_indices = [record.graph_idx for record in records]
-    if len(graph_indices) != len(set(graph_indices)) or set(graph_indices) != set(
-        range(graph_exam.size)
-    ):
-        raise ValueError("selected Prominence records must cover every graph unit exactly once")
-    records_by_exam: dict[int, list[DelineationRecord]] = {}
-    for record in records:
-        records_by_exam.setdefault(record.exam_idx, []).append(record)
-    return graph_exam, records_by_exam
+def _class_shapley(name: str, evaluation: CoalitionEvaluation) -> ClassShapleyModel:
+    if any(state.score is None for state in evaluation.states):
+        return ClassShapleyModel(class_name=name, probability=None, logit=None)
+
+    def allocation(scale: OutputScale) -> ControlShapleyScaleModel:
+        result = exact_regional_shapley(evaluation.score_values(scale))
+        return ControlShapleyScaleModel.model_validate(result, from_attributes=True)
+
+    return ClassShapleyModel(
+        class_name=name, probability=allocation("probability"), logit=allocation("logit")
+    )
 
 
 def analyze_prominence_availability_seed(
-    model: HierGNNModel,
+    model: LynxECGModel,
     dataset: ExamGraphDataset,
     h5: h5py.File,
     delineation_report: DelineationQCReport,
@@ -280,27 +258,21 @@ def analyze_prominence_availability_seed(
     show_progress: bool = False,
 ) -> ProminenceAvailabilityShapleyReport:
     """Evaluate both availability rules over every exam for one checkpoint."""
-    if seed < 0:
-        raise ValueError("seed must be non-negative")
-    checkpoint_path = checkpoint_path.resolve()
-    training_seed = read_preset_snapshot_seed(checkpoint_path.parent / "preset.json")
-    if training_seed != seed:
-        raise ValueError(f"declared seed {seed} differs from training preset seed {training_seed}")
-    if delineation_report.dataset.fingerprint != dataset_meta.fingerprint:
-        raise ValueError("checkpoint-compatible dataset differs from delineation QC")
-    class_names = list(dataset_meta.class_names)
-    if class_names != [str(name) for name in h5.attrs["exam_label_names"]]:
-        raise ValueError("HDF5 class order differs from validated dataset metadata")
+    checkpoint_path, class_names = validate_seed(
+        checkpoint_path, seed, h5, dataset_meta, delineation_report, check_fingerprint_classes=False
+    )
     thresholds = require_checkpoint_thresholds(checkpoint_state, num_classes=len(class_names))
     cohorts = delineation_report.dataset.label_defined_cohorts
     if cohorts is None:
         raise ValueError("all-exam delineation QC must bind label-defined cohorts")
 
-    graph_exam, records_by_exam = _prominence_records_by_exam(h5, delineation_report)
-    labels = np.asarray(h5["exam_labels"][:], dtype=np.int64)
+    graph_exam, labels, grouped = records_by_exam(
+        h5, delineation_report, class_names, scope="all_exams"
+    )
     exam_ids = h5["exam_id"][:]
     sampling_rate = int(h5.attrs["sampling_rate"])
-    class_indices = tuple(class_names.index(name) for name in MORPHOLOGY_CLASSES)
+    targets = {name: class_names.index(name) for name in MORPHOLOGY_CLASSES}
+    class_indices = tuple(targets.values())
 
     total_exams = int(labels.shape[0])
     exam_iterable: Any = range(total_exams)
@@ -311,15 +283,13 @@ def analyze_prominence_availability_seed(
 
     exams: list[ProminenceShapleyExamResult] = []
     for exam_index in exam_iterable:
-        graph_start = int(np.searchsorted(graph_exam, exam_index, side="left"))
-        graph_end = int(np.searchsorted(graph_exam, exam_index, side="right"))
-        graph_indices = tuple(range(graph_start, graph_end))
-        timing = exam_timing(h5, exam_index, graph_exam_index=graph_exam)
+        graphs, timing = _indexed_timing(h5, exam_index, graph_exam)
+        graph_indices = tuple(graphs)
         inputs = single_exam_inputs(dataset, exam_index, device)
         rule_results: list[AvailabilityRuleResult] = []
         for rule in AVAILABILITY_RULE_ORDER:
             intervals = prominence_intervals_for_exam(
-                records_by_exam.get(exam_index, []),
+                grouped.get(exam_index, []),
                 graph_indices=graph_indices,
                 beat_r_peak_t=timing.beat_r_peak_t,
                 sampling_rate=sampling_rate,
@@ -336,42 +306,19 @@ def analyze_prominence_availability_seed(
             states: list[MulticlassStateModel] = []
             for state_position, structural in enumerate(structural_states):
                 class_scores: list[ClassStateScoreModel] = []
-                for class_name, class_index in zip(MORPHOLOGY_CLASSES, class_indices, strict=True):
-                    result = evaluations[class_index].states[state_position]
+                for class_name, class_index in targets.items():
+                    score = evaluations[class_index].states[state_position].score
                     class_scores.append(
                         ClassStateScoreModel(
                             class_name=class_name,
-                            probability=None if result.score is None else result.score.probability,
-                            logit=None if result.score is None else result.score.logit,
+                            probability=None if score is None else score.probability,
+                            logit=None if score is None else score.logit,
                         )
                     )
                 states.append(
                     MulticlassStateModel(structural=structural, class_scores=class_scores)
                 )
-            shapley_entries: list[ClassShapleyModel] = []
-            for class_name, class_index in zip(MORPHOLOGY_CLASSES, class_indices, strict=True):
-                evaluation = evaluations[class_index]
-                if any(state.score is None for state in evaluation.states):
-                    shapley_entries.append(
-                        ClassShapleyModel(class_name=class_name, probability=None, logit=None)
-                    )
-                    continue
-                scale_models: dict[str, ControlShapleyScaleModel] = {}
-                for scale in ("probability", "logit"):
-                    allocation = exact_regional_shapley(evaluation.score_values(scale))
-                    scale_models[scale] = ControlShapleyScaleModel(
-                        contributions=allocation.contributions,
-                        joint_drop=allocation.joint_drop,
-                        efficiency_error=allocation.efficiency_error,
-                        pair_interactions=allocation.pair_interactions,
-                    )
-                shapley_entries.append(
-                    ClassShapleyModel(
-                        class_name=class_name,
-                        probability=scale_models["probability"],
-                        logit=scale_models["logit"],
-                    )
-                )
+            shapley = [_class_shapley(name, evaluations[i]) for name, i in targets.items()]
             available = intervals.available
             rule_results.append(
                 AvailabilityRuleResult(
@@ -382,7 +329,7 @@ def analyze_prominence_availability_seed(
                     },
                     beat_complete_units=int(available.all(dim=1).sum().item()),
                     states=states,
-                    shapley=shapley_entries,
+                    shapley=shapley,
                 )
             )
         exams.append(
@@ -390,9 +337,7 @@ def analyze_prominence_availability_seed(
                 exam_index=exam_index,
                 exam_id=decode_vlen_str(exam_ids[exam_index]),
                 positive_classes=[
-                    name
-                    for name, class_index in zip(MORPHOLOGY_CLASSES, class_indices, strict=True)
-                    if labels[exam_index, class_index] == 1
+                    name for name, i in targets.items() if labels[exam_index, i] == 1
                 ],
                 n_units=len(graph_indices),
                 rules=rule_results,

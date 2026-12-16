@@ -9,9 +9,9 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 from config.models import DatasetConfig
 from config.train_models import SubgraphRepresentationConfig
-from dataset.hdf5_writer import DatasetWriter
-from dataset.records import ExamMetadata, GraphRecord
-from models.hier_model import HierGNNModel
+from dataset.records import ExamMetadata
+from models.hier_model import LynxECGModel
+from tests.fixtures.synthetic_graph_hdf5 import GraphRecord, write_exams
 from tests.unit.fixtures import OTHER_FILE_SPLIT_RECORD
 from training.checkpoint import save_checkpoint
 from training.hdf5_meta import read_hdf5_meta
@@ -38,16 +38,10 @@ def _build_dataset(path: Path, *, n_exams: int = 6) -> Path:
             "source_variant": "500hz",
             "sampling_rate": 500,
             "graph_leads": [0, 1],
-            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 12}},
+            "node_reduction": {"method": "uniform", "uniform": {"target_nodes": 12}},
         }
     )
-    writer = DatasetWriter(
-        path,
-        config=cfg,
-        label_taxonomy="synthetic_v1",
-        label_names=_CLASS_NAMES,
-        created_by_version="test",
-    )
+    exams = []
     for i in range(n_exams):
         exam_id = str(i + 1)
         labels = np.zeros(_NUM_CLASSES, dtype=np.uint8)
@@ -86,25 +80,22 @@ def _build_dataset(path: Path, *, n_exams: int = 6) -> Path:
                         edge_index=ei,
                     )
                 )
-        writer.add_exam(
-            ExamMetadata(
-                exam_id=exam_id,
-                patient_id=f"p{exam_id}",
-                strat_fold=1,
-                labels=labels,
-                label_names=_CLASS_NAMES,
-                label_taxonomy="synthetic_v1",
-                source_sampling_rate=500,
-            ),
-            graphs,
+        metadata = ExamMetadata(
+            exam_id=exam_id,
+            patient_id=f"p{exam_id}",
+            strat_fold=1,
+            labels=labels,
+            label_names=_CLASS_NAMES,
+            label_taxonomy="synthetic_v1",
+            source_sampling_rate=500,
         )
-    writer.finalize()
-    return path
+        exams.append((metadata, graphs))
+    return write_exams(path, cfg, exams)
 
 
-def _build_checkpoint(ckpt_path: Path, h5_path: Path, *, seed: int = 0) -> HierGNNModel:
+def _build_checkpoint(ckpt_path: Path, h5_path: Path, *, seed: int = 0) -> LynxECGModel:
     torch.manual_seed(seed)
-    model = HierGNNModel(
+    model = LynxECGModel(
         num_classes=_NUM_CLASSES,
         num_leads=_NUM_LEADS,
         in_channels=_IN_CHANNELS,

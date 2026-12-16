@@ -7,9 +7,9 @@ import pytest
 import torch
 
 from cli.train import _apply_overrides, _parse_args
-from config.train_models import SamplingConfig, load_train_preset
+from config.train_models import load_train_preset
 from training.loaders import build_loaders
-from training.sampling import BlockShuffleSampler, DynamicPosNegSampler
+from training.sampling import BlockShuffleSampler
 
 pytestmark = pytest.mark.integration
 
@@ -36,10 +36,9 @@ def _baseline_preset_dict() -> dict:
                 "gine": {"mlp_hidden": 64},
             },
             "dropout": 0.1,
-            "gatv2_heads": 4,
-            "gatv2_layers": 1,
-            "gatv2_max_edge_step": 1,
-            "gatv2_edge_step_mode": "signed",
+            "axial_layers": 1,
+            "axial_lead_layers": 1,
+            "axial_heads": 4,
             "head_hidden_multiplier": 0.5,
             "head_dropout": 0.04,
         },
@@ -102,72 +101,6 @@ def test_cli_overrides_applied(tmp_path):
     assert untouched.results_dir == "results"
 
 
-def test_cli_launcher_ddp_relaunches_under_torchrun(tmp_path, monkeypatch):
-    p = tmp_path / "x.json"
-    payload = _baseline_preset_dict()
-    payload["ddp"]["launcher"] = "ddp"
-    payload["ddp"]["gpus"] = 2
-    payload["dataset_path"] = str(tmp_path / "nope.h5")
-    with p.open("w") as f:
-        json.dump(payload, f)
-    monkeypatch.delenv("RANK", raising=False)
-    monkeypatch.delenv("WORLD_SIZE", raising=False)
-
-    captured: dict = {}
-
-    def fake_execvpe(file, argv, env):
-        captured["file"] = file
-        captured["argv"] = list(argv)
-        captured["cuda"] = env.get("CUDA_VISIBLE_DEVICES")
-        raise SystemExit(0)
-
-    monkeypatch.setattr("cli.train.os.execvpe", fake_execvpe)
-
-    from cli.train import main
-
-    with pytest.raises(SystemExit):
-        main(["--config", str(p), "--launcher", "ddp", "--gpus", "2", "--ddp-devices", " 0 , 1 "])
-
-    assert captured["file"] == "torchrun"
-    assert captured["argv"][:2] == ["torchrun", "--nproc_per_node=2"]
-    assert captured["argv"][2:4] == ["-m", "cli.train"]
-    launcher_at = captured["argv"].index("--launcher")
-    assert captured["argv"][launcher_at + 1] == "ddp"
-    assert captured["cuda"] == "0,1"
-
-
-def test_cli_already_under_torchrun_does_not_relaunch(tmp_path, monkeypatch):
-    p = tmp_path / "x.json"
-    payload = _baseline_preset_dict()
-    payload["ddp"]["launcher"] = "ddp"
-    payload["ddp"]["gpus"] = 2
-    payload["dataset_path"] = str(tmp_path / "nope.h5")
-    with p.open("w") as f:
-        json.dump(payload, f)
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "2")
-
-    called = {"execvpe": False, "init_distributed": False}
-
-    def fake_execvpe(*a, **kw):
-        called["execvpe"] = True
-
-    def spy_init_distributed():
-        called["init_distributed"] = True
-        return True
-
-    monkeypatch.setattr("cli.train.os.execvpe", fake_execvpe)
-    monkeypatch.setattr("cli.train.ddp.init_distributed", spy_init_distributed)
-
-    from cli.train import main
-
-    with pytest.raises((FileNotFoundError, OSError)):
-        main(["--config", str(p), "--launcher", "ddp"])
-
-    assert called["execvpe"] is False
-    assert called["init_distributed"] is True
-
-
 def test_cli_world_size_mismatch_fails_before_loaders(tmp_path, monkeypatch):
     p = tmp_path / "x.json"
     payload = _baseline_preset_dict()
@@ -195,91 +128,6 @@ def test_cli_world_size_mismatch_fails_before_loaders(tmp_path, monkeypatch):
     assert reached["init_distributed"] is False
 
 
-def test_cli_ddp_devices_cardinality_mismatch_fails_before_exec(tmp_path, monkeypatch):
-    p = tmp_path / "x.json"
-    payload = _baseline_preset_dict()
-    payload["ddp"]["launcher"] = "ddp"
-    payload["ddp"]["gpus"] = 2
-    payload["dataset_path"] = str(tmp_path / "nope.h5")
-    with p.open("w") as f:
-        json.dump(payload, f)
-    monkeypatch.delenv("RANK", raising=False)
-    monkeypatch.delenv("WORLD_SIZE", raising=False)
-
-    called = {"execvpe": False}
-
-    def fake_execvpe(*a, **kw):
-        called["execvpe"] = True
-
-    monkeypatch.setattr("cli.train.os.execvpe", fake_execvpe)
-
-    from cli.train import main
-
-    with pytest.raises(ValueError, match="ddp-devices lists 3 device"):
-        main(["--config", str(p), "--launcher", "ddp", "--gpus", "2", "--ddp-devices", "0,1,2"])
-
-    assert called["execvpe"] is False
-
-
-def test_cli_ddp_devices_duplicate_fails_before_exec(tmp_path, monkeypatch):
-    p = tmp_path / "x.json"
-    payload = _baseline_preset_dict()
-    payload["ddp"]["launcher"] = "ddp"
-    payload["ddp"]["gpus"] = 2
-    payload["dataset_path"] = str(tmp_path / "nope.h5")
-    with p.open("w") as f:
-        json.dump(payload, f)
-    monkeypatch.delenv("RANK", raising=False)
-    monkeypatch.delenv("WORLD_SIZE", raising=False)
-
-    called = {"execvpe": False}
-
-    def fake_execvpe(*a, **kw):
-        called["execvpe"] = True
-
-    monkeypatch.setattr("cli.train.os.execvpe", fake_execvpe)
-
-    from cli.train import main
-
-    with pytest.raises(ValueError, match="duplicate device ids"):
-        main(["--config", str(p), "--launcher", "ddp", "--gpus", "2", "--ddp-devices", "0,0"])
-
-    assert called["execvpe"] is False
-
-
-def test_cli_ddp_devices_empty_token_fails_before_exec(tmp_path, monkeypatch):
-    p = tmp_path / "x.json"
-    payload = _baseline_preset_dict()
-    payload["ddp"]["launcher"] = "ddp"
-    payload["ddp"]["gpus"] = 2
-    payload["dataset_path"] = str(tmp_path / "nope.h5")
-    with p.open("w") as f:
-        json.dump(payload, f)
-    monkeypatch.delenv("RANK", raising=False)
-    monkeypatch.delenv("WORLD_SIZE", raising=False)
-
-    called = {"execvpe": False}
-
-    def fake_execvpe(*a, **kw):
-        called["execvpe"] = True
-
-    monkeypatch.setattr("cli.train.os.execvpe", fake_execvpe)
-
-    from cli.train import main
-
-    with pytest.raises(ValueError, match="empty device id"):
-        main(["--config", str(p), "--launcher", "ddp", "--gpus", "2", "--ddp-devices", "0,,1"])
-
-    assert called["execvpe"] is False
-
-
-def test_pydantic_heads_divide_hidden():
-    from config.train_models import ModelConfig
-
-    with pytest.raises(Exception, match="divisible"):
-        ModelConfig.model_validate({"hidden_channels": 33, "gatv2_heads": 4})
-
-
 def test_build_loaders_shards_eval_splits_without_duplicates(monkeypatch):
 
     class DummyDataset:
@@ -291,7 +139,7 @@ def test_build_loaders_shards_eval_splits_without_duplicates(monkeypatch):
 
     monkeypatch.setattr(
         "training.loaders.GraphIndexArrays",
-        type("FakeGIA", (), {"from_hdf5": staticmethod(lambda _path: object())}),
+        type("FakeGIA", (), {"from_hdf5": staticmethod(lambda _path, **_kwargs: object())}),
     )
     monkeypatch.setattr("training.loaders.ExamGraphDataset", DummyDataset)
     monkeypatch.setattr("training.loaders.ddp.world_size", lambda: 2)
@@ -321,7 +169,7 @@ def test_build_loaders_shards_eval_splits_without_duplicates(monkeypatch):
     assert sorted(seen["test"]) == test_idx
 
 
-def test_build_loaders_train_epoch_visits_every_train_exam_once(monkeypatch):
+def _record_loaders(monkeypatch, labels: np.ndarray | None = None) -> list[dict]:
     created_loaders: list[dict] = []
 
     class DummyDataset:
@@ -334,8 +182,12 @@ def test_build_loaders_train_epoch_visits_every_train_exam_once(monkeypatch):
             arrays=None,
             symmetrize_edges=False,
             subgraph_representation=None,
+            beat_timing=False,
+            augment=None,
         ):
             self.indices = list(indices)
+            if labels is not None:
+                self.labels = labels if len(self.indices) == len(labels) else None
 
         def __len__(self):
             return len(self.indices)
@@ -346,10 +198,15 @@ def test_build_loaders_train_epoch_visits_every_train_exam_once(monkeypatch):
 
     monkeypatch.setattr(
         "training.loaders.GraphIndexArrays",
-        type("FakeGIA", (), {"from_hdf5": staticmethod(lambda _path: object())}),
+        type("FakeGIA", (), {"from_hdf5": staticmethod(lambda _path, **_kwargs: object())}),
     )
     monkeypatch.setattr("training.loaders.ExamGraphDataset", DummyDataset)
     monkeypatch.setattr("training.loaders.exam_loader", DummyLoader)
+    return created_loaders
+
+
+def test_build_loaders_train_epoch_visits_every_train_exam_once(monkeypatch):
+    created_loaders = _record_loaders(monkeypatch)
 
     train_idx = np.array([2, 3, 5, 7, 8, 9, 11], dtype=np.int64)
     build_loaders(
@@ -374,71 +231,3 @@ def test_build_loaders_train_epoch_visits_every_train_exam_once(monkeypatch):
         assert sorted(sampler) == list(range(train_idx.size))
     assert created_loaders[1].get("shuffle") is False
     assert created_loaders[2].get("shuffle") is False
-
-
-def test_build_loaders_dynamic_epoch_holds_every_positive_and_fresh_negatives(monkeypatch):
-    labels = np.zeros((40, 2), dtype=np.uint8)
-    labels[:6, 0] = 1
-    labels[4:9, 1] = 1
-    positives = set(range(9))
-    created_loaders: list[dict] = []
-
-    class DummyDataset:
-        def __init__(
-            self,
-            path,
-            indices,
-            num_leads,
-            *,
-            arrays=None,
-            symmetrize_edges=False,
-            subgraph_representation=None,
-        ):
-            self.indices = list(indices)
-            self.labels = labels if len(self.indices) == len(labels) else None
-
-        def __len__(self):
-            return len(self.indices)
-
-    class DummyLoader:
-        def __init__(self, dataset, **kwargs):
-            created_loaders.append({"dataset": dataset, **kwargs})
-
-    monkeypatch.setattr(
-        "training.loaders.GraphIndexArrays",
-        type("FakeGIA", (), {"from_hdf5": staticmethod(lambda _path: object())}),
-    )
-    monkeypatch.setattr("training.loaders.ExamGraphDataset", DummyDataset)
-    monkeypatch.setattr("training.loaders.EvalShardSampler", lambda *a: None)
-    monkeypatch.setattr("training.loaders.exam_loader", DummyLoader)
-    monkeypatch.setattr("training.loaders.ddp.world_size", lambda: 2)
-
-    epochs: dict[int, list[int]] = {0: [], 1: []}
-    for rank in (0, 1):
-        monkeypatch.setattr("training.loaders.ddp.rank", lambda rank=rank: rank)
-        created_loaders.clear()
-        build_loaders(
-            dataset_path="/tmp/fake.h5",
-            test_dataset_path="/tmp/fake.h5",
-            num_leads=12,
-            train_idx=np.arange(40, dtype=np.int64),
-            val_idx=np.array([40, 41], dtype=np.int64),
-            test_idx=np.array([42, 43], dtype=np.int64),
-            batch_size=2,
-            num_workers=0,
-            distributed=True,
-            seed=42,
-            device=torch.device("cpu"),
-            sampling=SamplingConfig(mode="dynamic_pos_neg", n_neg=11),
-        )
-        sampler = created_loaders[0]["sampler"]
-        assert isinstance(sampler, DynamicPosNegSampler)
-        assert len(sampler) == 10
-        for epoch in epochs:
-            sampler.set_epoch(epoch)
-            epochs[epoch].extend(sampler)
-
-    for epoch_positions in epochs.values():
-        assert len(epoch_positions) == len(set(epoch_positions)) == 20
-        assert positives <= set(epoch_positions)
-    assert set(epochs[0]) != set(epochs[1])

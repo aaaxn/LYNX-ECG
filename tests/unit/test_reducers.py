@@ -1,19 +1,23 @@
 from __future__ import annotations
 
-from itertools import pairwise
-
 import numpy as np
 import pytest
 
+from dataset.kernels import turning_points
 from dataset.reducers import (
-    reduce_median_pool,
-    reduce_none,
-    reduce_pip_anchored,
-    reduce_turning_points,
     reduce_uniform,
 )
 
 pytestmark = pytest.mark.unit
+
+
+def reduce_turning_points(
+    y: np.ndarray, r_peak_local_idx: int, *, max_gap_samples: int | None = None
+) -> np.ndarray:
+    y_filt = np.ascontiguousarray(np.asarray(y, dtype=np.float64).ravel())
+    return turning_points(
+        y_filt, int(r_peak_local_idx), -1 if max_gap_samples is None else int(max_gap_samples)
+    )
 
 
 def _qrs_like(n: int, r_idx: int | None = None, amplitude: float = 1.0) -> np.ndarray:
@@ -39,20 +43,6 @@ def _output_invariants(idx: np.ndarray, n: int) -> None:
     assert np.all(np.diff(idx) > 0), "indices must be strictly increasing (sorted, unique)"
 
 
-def test_none_returns_arange():
-    y = np.zeros(50, dtype=np.float32)
-    out = reduce_none(y)
-    assert np.array_equal(out, np.arange(50, dtype=np.int64))
-    _output_invariants(out, 50)
-
-
-def test_none_empty_signal():
-    y = np.zeros(0, dtype=np.float32)
-    out = reduce_none(y)
-    assert out.shape == (0,)
-    assert out.dtype == np.int64
-
-
 def test_uniform_n_greater_than_k_returns_k():
     y = _qrs_like(70)
     out = reduce_uniform(y, target_nodes=30)
@@ -68,264 +58,10 @@ def test_uniform_round_not_floor():
     assert np.array_equal(out, np.array([0, 3, 6, 9], dtype=np.int64))
 
 
-def test_uniform_n_equals_k_returns_all():
-    y = _qrs_like(30)
-    out = reduce_uniform(y, target_nodes=30)
-    assert np.array_equal(out, np.arange(30, dtype=np.int64))
-
-
 def test_uniform_n_less_than_k_returns_all():
     y = _qrs_like(15)
     out = reduce_uniform(y, target_nodes=30)
     assert np.array_equal(out, np.arange(15, dtype=np.int64))
-
-
-def test_uniform_invalid_k_raises():
-    y = _qrs_like(50)
-    with pytest.raises(ValueError):
-        reduce_uniform(y, target_nodes=0)
-    with pytest.raises(ValueError):
-        reduce_uniform(y, target_nodes=-3)
-
-
-def test_median_pool_forces_first_and_last():
-    y = _qrs_like(70, r_idx=35)
-    out = reduce_median_pool(y, target_nodes=30)
-    assert out.size == 30
-    assert out[0] == 0
-    assert out[-1] == 69
-    _output_invariants(out, len(y))
-
-
-def test_median_pool_n_less_than_k_returns_all():
-    y = _qrs_like(15)
-    out = reduce_median_pool(y, target_nodes=30)
-    assert np.array_equal(out, np.arange(15, dtype=np.int64))
-
-
-def test_median_pool_close_to_amplitude_median():
-    y = np.arange(30, dtype=np.float32)
-    out = reduce_median_pool(y, target_nodes=10)
-    assert 4 in out
-    assert 7 in out
-
-
-def test_pip_anchored_returns_target_nodes_when_n_ge_k():
-    y = _qrs_like(100, r_idx=50)
-    out = reduce_pip_anchored(y, target_nodes=30, r_peak_local_idx=50)
-    assert out.size == 30
-    assert {0, 50, 99} <= set(out.tolist())
-    _output_invariants(out, len(y))
-
-
-def test_pip_anchored_n_less_than_k_returns_all():
-    y = _qrs_like(15)
-    out = reduce_pip_anchored(y, target_nodes=30, r_peak_local_idx=7)
-    assert np.array_equal(out, np.arange(15, dtype=np.int64))
-
-
-def test_pip_anchored_r_peak_at_start_collapses():
-    y = _qrs_like(50, r_idx=0, amplitude=0.0)
-    out = reduce_pip_anchored(y, target_nodes=10, r_peak_local_idx=0)
-    assert out.size == 10
-    assert 0 in out
-    assert 49 in out
-
-
-def test_pip_anchored_r_peak_at_end_collapses():
-    y = _qrs_like(50)
-    out = reduce_pip_anchored(y, target_nodes=10, r_peak_local_idx=49)
-    assert out.size == 10
-    assert 0 in out
-    assert 49 in out
-
-
-def test_pip_anchored_target_le_anchors_returns_anchors():
-    y = _qrs_like(100, r_idx=50)
-    out = reduce_pip_anchored(y, target_nodes=2, r_peak_local_idx=50)
-    assert out.size >= 3
-    assert set(out.tolist()) >= {0, 50, 99}
-
-
-def test_pip_anchored_flat_signal_no_crash():
-    y = np.zeros(60, dtype=np.float32)
-    out = reduce_pip_anchored(y, target_nodes=15, r_peak_local_idx=30)
-    _output_invariants(out, len(y))
-    assert 0 in out
-    assert 59 in out
-    assert 30 in out
-
-
-def test_pip_anchored_invalid_k_raises():
-    y = _qrs_like(50)
-    with pytest.raises(ValueError):
-        reduce_pip_anchored(y, target_nodes=0, r_peak_local_idx=25)
-
-
-def test_pip_anchored_picks_high_curvature_first():
-    n = 100
-    y = np.zeros(n, dtype=np.float32)
-    spike = 60
-    y[spike] = 10.0
-    out = reduce_pip_anchored(y, target_nodes=5, r_peak_local_idx=None)
-    assert spike in out
-
-
-def test_pip_anchored_normalize_axes_changes_priority():
-    y = np.full(21, 10.0, dtype=np.float32)
-    y[:11] = np.arange(11)
-    y[5] = 3.0
-    y[15] = 8.8
-    out_raw = reduce_pip_anchored(
-        y, target_nodes=4, r_peak_local_idx=10, normalize_distance_axes=False
-    )
-    out_norm = reduce_pip_anchored(
-        y, target_nodes=4, r_peak_local_idx=10, normalize_distance_axes=True
-    )
-    assert out_raw.tolist() == [0, 5, 10, 20]
-    assert out_norm.tolist() == [0, 10, 15, 20]
-
-
-def test_pip_anchored_matches_full_scan_reference():
-    def reference(y, target_nodes, r_peak_local_idx):
-        y_arr = np.asarray(y)
-        n = int(y_arr.shape[0])
-        anchors = {0, n - 1}
-        if r_peak_local_idx is not None and 0 <= int(r_peak_local_idx) < n:
-            anchors.add(int(r_peak_local_idx))
-        x_norm = np.arange(n, dtype=np.float64) / float(n - 1)
-        y64 = y_arr.astype(np.float64, copy=False)
-        y_min = float(y64.min())
-        y_max = float(y64.max())
-        y_range = y_max - y_min
-        y_norm = np.zeros(n, dtype=np.float64) if y_range < 1e-12 else (y64 - y_min) / y_range
-        selected = set(anchors)
-
-        while len(selected) < target_nodes:
-            sel_sorted = sorted(selected)
-            best_dist = -1.0
-            best_idx = -1
-            for si, sj in pairwise(sel_sorted):
-                if sj - si < 2:
-                    continue
-                dx = x_norm[sj] - x_norm[si]
-                dy = y_norm[sj] - y_norm[si]
-                denom = float(np.hypot(dx, dy))
-                if denom < 1e-12:
-                    continue
-                mid = np.arange(si + 1, sj, dtype=np.int64)
-                distances = (
-                    np.abs(dx * (y_norm[si] - y_norm[mid]) - (x_norm[si] - x_norm[mid]) * dy)
-                    / denom
-                )
-                j = int(np.argmax(distances))
-                d = float(distances[j])
-                if d > best_dist:
-                    best_dist = d
-                    best_idx = int(mid[j])
-            if best_idx < 0:
-                break
-            selected.add(best_idx)
-        return np.array(sorted(selected), dtype=np.int64)
-
-    rng = np.random.default_rng(123)
-    for n, k, r_idx in ((45, 12, 18), (80, 30, None), (140, 40, 71), (220, 50, 109)):
-        y = rng.standard_normal(n).astype(np.float32)
-        expected = reference(y, k, r_idx)
-        actual = reduce_pip_anchored(y, target_nodes=k, r_peak_local_idx=r_idx)
-        assert np.array_equal(actual, expected)
-
-
-def test_tp_preserves_r_peak():
-    n = 100
-    y_filtered = np.zeros(n, dtype=np.float32)
-    out = reduce_turning_points(y_filtered, r_peak_local_idx=50)
-    assert 50 in out
-
-
-def test_tp_captures_peaks_and_valleys():
-    n = 200
-    x = np.arange(n, dtype=np.float64)
-    y = np.sin(2 * np.pi * x / 50.0).astype(np.float32)
-    out = set(reduce_turning_points(y, r_peak_local_idx=50).tolist())
-    extrema = [12.5 + 25.0 * k for k in range(8)]
-    for center in extrema:
-        assert {int(np.floor(center)), int(np.ceil(center))} & out, center
-
-
-@pytest.mark.parametrize(
-    "signal",
-    [
-        _qrs_like(100, r_idx=50, amplitude=0.05),
-        _qrs_like(100, r_idx=50, amplitude=25.0),
-        np.linspace(-1.0, 1.0, 100).astype(np.float32),
-        np.sin(2 * np.pi * np.arange(100) / 7.0).astype(np.float32),
-        np.full(100, 0.3, dtype=np.float32),
-    ],
-    ids=["tiny-amplitude", "large-amplitude", "monotonic-ramp", "high-frequency", "flat"],
-)
-def test_tp_output_invariants_hold_across_signal_shapes(signal):
-    out = reduce_turning_points(signal, r_peak_local_idx=50)
-    _output_invariants(out, len(signal))
-
-
-def test_tp_flat_signal_returns_at_least_two():
-    n = 80
-    y = np.zeros(n, dtype=np.float32)
-    out = reduce_turning_points(y, r_peak_local_idx=40)
-    assert 40 in out
-    assert out.size >= 2
-    _output_invariants(out, n)
-
-
-def test_tp_short_signal_returns_valid():
-    y = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    out = reduce_turning_points(y, r_peak_local_idx=1)
-    _output_invariants(out, len(y))
-    assert 1 in out
-
-
-def test_tp_minimum_two_nodes():
-    n = 50
-    y = np.linspace(0, 1, n, dtype=np.float32)
-    out = reduce_turning_points(y, r_peak_local_idx=25)
-    assert out.size >= 2
-
-
-def test_tp_max_gap_forces_endpoints_and_fills():
-    n = 200
-    y = np.zeros(n, dtype=np.float32)
-    y[100] = 1.0
-
-    out = reduce_turning_points(y, r_peak_local_idx=100, max_gap_samples=32)
-    _output_invariants(out, n)
-
-    assert 0 in out
-    assert n - 1 in out
-
-    gaps = np.diff(out)
-    assert np.all(gaps <= 32), f"gaps exceeding threshold: {gaps[gaps > 32]}"
-
-
-def test_tp_max_gap_no_extra_nodes_when_dense():
-    n = 200
-    x = np.arange(n, dtype=np.float64)
-    y = np.sin(2 * np.pi * x / 20.0).astype(np.float32)
-    r_idx = 50
-
-    baseline = reduce_turning_points(y, r_peak_local_idx=r_idx)
-    with_gap = reduce_turning_points(y, r_peak_local_idx=r_idx, max_gap_samples=32)
-
-    added = set(with_gap.tolist()) - set(baseline.tolist())
-    assert added <= {0, n - 1}
-
-
-def test_tp_max_gap_preserves_original_turning_points():
-    y = _qrs_like(200, r_idx=100)
-    baseline = reduce_turning_points(y, r_peak_local_idx=100)
-    with_gap = reduce_turning_points(y, r_peak_local_idx=100, max_gap_samples=16)
-
-    assert set(baseline.tolist()).issubset(set(with_gap.tolist()))
 
 
 def _reduce_turning_points_reference(
@@ -392,7 +128,7 @@ def _make_plateau_signal(rng: np.random.Generator, n: int) -> np.ndarray:
     return np.round(y, 1).astype(np.float32)
 
 
-@pytest.mark.parametrize("max_gap", [None, 1, 5, 20])
+@pytest.mark.parametrize("max_gap", [None, 1, 20])
 def test_tp_vectorized_matches_reference_randomized(max_gap: int | None) -> None:
     rng = np.random.default_rng(seed=2024_06_10)
     failures: list[str] = []

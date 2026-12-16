@@ -3,8 +3,9 @@ from __future__ import annotations
 import math
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import model_validator
 
+from explain._report import ReportModel
 from explain.coalition import (
     EIGHT_STATE_REGIONS,
     CoalitionEvaluation,
@@ -21,9 +22,7 @@ def _sigmoid(logit: float) -> float:
     return exp_logit / (1.0 + exp_logit)
 
 
-class CoalitionStateModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
+class CoalitionStateModel(ReportModel):
     state: str
     deleted_regions: list[ECGRegion]
     probability: float | None

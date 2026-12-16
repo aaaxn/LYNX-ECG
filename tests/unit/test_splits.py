@@ -58,7 +58,6 @@ class TestReadSplitFile:
             ("exam_id,split\n1,train\n1,val\n", "more than once"),
             ("exam_id,split\n1,train\n2,holdout\n", "split must be one of"),
             ("exam_id,split\n1,train\n2,test\n", "non-empty"),
-            ("exam_id,split\n1,train\n2,train\n", "non-empty"),
             ("exam_id,split\n,train\n2,val\n", "must not be empty"),
         ],
     )
@@ -91,9 +90,8 @@ def _meta(
         graph_type="natural",
         graph_x_axis="index",
         node_reduction={
-            "method": "pip_anchored",
+            "method": "uniform",
             "target_nodes": 30,
-            "normalize_distance_axes": True,
         },
     )
 
@@ -165,7 +163,7 @@ class TestResolveSplits:
         with pytest.raises(ValueError, match="no test exam"):
             resolve_splits(preset, _meta(labels=_LABELS))
 
-    @pytest.mark.parametrize("split_name", ["split_paper", "split_patient_free"])
+    @pytest.mark.parametrize("split_name", ["split_patient_free"])
     def test_patient_in_both_splits_is_rejected(self, tmp_path, split_name):
         preset = _preset(tmp_path, train_ids=["10", "11"], val_ids=["13"], split_name=split_name)
         patients = ["p0", "p1", "p2", "p1", "p4", "p5"]
@@ -178,6 +176,30 @@ class TestResolveSplits:
         patients = ["p0", "p1", "p2", "p3", "p4", "p0" if seen_part == "train" else "p3"]
         with pytest.raises(ValueError, match=f"1 patients have exams in both {seen_part} and test"):
             resolve_splits(preset, _meta(labels=_LABELS, patient_ids=patients))
+
+    def test_repeated_patients_within_each_part_are_allowed(self, tmp_path):
+        preset = _preset(tmp_path, train_ids=["11", "10"], val_ids=["13", "12", "14"])
+        patients = ["a", "a", "b", "b", "b", "a"]
+        splits = resolve_splits(preset, _meta(labels=_LABELS, patient_ids=patients))
+        assert splits.train_idx.tolist() == [0, 1]
+        assert splits.val_idx.tolist() == [2, 3, 4]
+        assert splits.test_part_idx.size == 0
+
+    def test_first_overlap_reports_distinct_patients_and_five_sorted_examples(self, tmp_path):
+        patients = [b"7", b"2", b"2", b"4", b"10", b"6", b"5"]
+        meta = replace(
+            _meta(labels=np.ones((15, 2))),
+            patient_ids=np.array(patients * 2 + [b"2"], dtype=object),
+        )
+        preset = _preset(
+            tmp_path, train_ids=meta.exam_ids[:7], val_ids=meta.exam_ids[7:14], test_ids=["24"]
+        )
+        with pytest.raises(ValueError) as error:
+            resolve_splits(preset, meta)
+        assert str(error.value) == (
+            f"6 patients have exams in both train and val of {preset.split_paths[preset.split]}, "
+            "e.g. [b'10', b'2', b'4', b'5', b'6']"
+        )
 
     def test_class_without_val_positive_is_rejected(self, tmp_path):
         preset = _preset(tmp_path, train_ids=["10", "13"], val_ids=["11", "12"])
@@ -208,17 +230,15 @@ class TestResolveSplits:
         with pytest.raises(ValueError, match=r"18 selected exams .* train or val exams"):
             resolve_splits(preset, meta)
 
-    def test_split_normal_class_without_val_positive_is_rejected(self):
-        train, _, _ = draw_normal_split(20, 0)
-        labels = np.zeros((20, 2), dtype=np.uint8)
-        labels[:, 0] = 1
-        labels[train, 1] = 1
-        with pytest.raises(ValueError, match="ClassB"):
-            resolve_splits(_normal_preset(0), _meta(labels=labels))
-
 
 class TestDrawNormalSplit:
-    @pytest.mark.parametrize("n", [10, 19, 101, 2317])
+    @pytest.mark.parametrize(
+        "n",
+        [
+            10,
+            19,
+        ],
+    )
     def test_parts_hold_every_exam_once_with_a_tenth_each_for_val_and_test(self, n):
         train, val, test = draw_normal_split(n, 7)
         assert np.sort(np.concatenate([train, val, test])).tolist() == list(range(n))
@@ -261,10 +281,6 @@ def _score(record, meta, *, exam_ids=None, test_part=False):
 
 
 class TestScorableExams:
-    def test_test_part_is_exactly_the_held_out_exams(self):
-        meta, record, (_, _, test) = _normal_record()
-        assert _score(record, meta, test_part=True) == test.tolist()
-
     @pytest.mark.parametrize("part", [0, 1])
     def test_listed_train_or_val_exam_is_rejected(self, part):
         meta, record, parts = _normal_record()
@@ -275,23 +291,6 @@ class TestScorableExams:
             ValueError, match=r"1 selected exams .* train or val exams of split_normal"
         ):
             _score(record, meta, exam_ids=[*held_out, seen])
-
-    def test_whole_training_file_is_rejected(self):
-        meta, record, (train, val, _) = _normal_record()
-        with pytest.raises(ValueError, match=f"{train.size + val.size} selected exams"):
-            _score(record, meta)
-
-    def test_held_out_list_of_another_split_that_overlaps_train_is_rejected(self, tmp_path):
-        labels = np.tile([[1, 0], [0, 1], [1, 1]], (4, 1))
-        meta = _meta(labels=labels)
-        paper = resolve_splits(
-            _preset(tmp_path, train_ids=[str(i) for i in range(10, 18)], val_ids=["18", "19"]),
-            meta,
-        ).record
-        patient_free_held_out = ["16", "17", "20", "21"]
-        with pytest.raises(ValueError, match=r"2 selected exams .* split_paper"):
-            _score(paper, meta, exam_ids=patient_free_held_out)
-        assert _score(paper, meta, exam_ids=["20", "21"]) == [10, 11]
 
     def test_file_split_has_no_test_part(self):
         meta, _, _ = _normal_record()

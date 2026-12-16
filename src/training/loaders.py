@@ -15,7 +15,7 @@ from training.packed_batch import PackedBatch
 from training.sampling import BlockShuffleSampler, DynamicPosNegSampler
 
 if TYPE_CHECKING:
-    from config.train_models import SamplingConfig, SubgraphRepresentationConfig
+    from config.train_models import AugmentConfig, SamplingConfig, SubgraphRepresentationConfig
 
 
 class EvalShardSampler(Sampler[int]):
@@ -68,6 +68,8 @@ def build_datasets(
     test_dataset_path: Path | None,
     symmetrize_edges: bool = False,
     subgraph_representation: SubgraphRepresentationConfig | None = None,
+    beat_timing: bool = False,
+    augment: AugmentConfig | None = None,
 ) -> tuple[ExamGraphDataset, ExamGraphDataset, ExamGraphDataset | None]:
     """Construct the train/val/test datasets once.
 
@@ -76,9 +78,10 @@ def build_datasets(
     ``subgraph_representation`` is likewise forwarded as one immutable value
     to train, validation, and test, including a separately stored test HDF5.
 
-    ``test_dataset_path=None`` builds no test dataset.
+    ``test_dataset_path=None`` builds no test dataset. ``beat_timing`` goes to all
+    three datasets, ``augment`` to the train dataset only.
     """
-    arrays = GraphIndexArrays.from_hdf5(dataset_path)
+    arrays = GraphIndexArrays.from_hdf5(dataset_path, beat_timing=beat_timing)
     train_ds = ExamGraphDataset(
         dataset_path,
         np.asarray(train_idx),
@@ -86,6 +89,8 @@ def build_datasets(
         arrays=arrays,
         symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
+        beat_timing=beat_timing,
+        augment=augment,
     )
     val_ds = ExamGraphDataset(
         dataset_path,
@@ -94,13 +99,14 @@ def build_datasets(
         arrays=arrays,
         symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
+        beat_timing=beat_timing,
     )
     if test_dataset_path is None:
         return train_ds, val_ds, None
     test_arrays = (
         arrays
         if test_dataset_path == dataset_path
-        else GraphIndexArrays.from_hdf5(test_dataset_path)
+        else GraphIndexArrays.from_hdf5(test_dataset_path, beat_timing=beat_timing)
     )
     test_ds = ExamGraphDataset(
         test_dataset_path,
@@ -109,6 +115,7 @@ def build_datasets(
         arrays=test_arrays,
         symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
+        beat_timing=beat_timing,
     )
     return train_ds, val_ds, test_ds
 
@@ -135,7 +142,9 @@ def build_loaders_from_datasets(
     for ``None``) visits every train exam once per epoch. ``dynamic_pos_neg``
     uses :class:`training.sampling.DynamicPosNegSampler` on the train labels.
     ``shuffle_block_exams`` sets the locality-preserving
-    read window of the train sampler (``None`` = fully random order).
+    read window of the train sampler (``None`` = fully random order). The
+    window spans dataset positions, which follow the order of the indices of
+    ``train_ds``.
 
     ``eval_batch_size`` sizes the val/test loaders independently of the train
     ``batch_size``. ``None`` = same as ``batch_size``.
@@ -157,6 +166,7 @@ def build_loaders_from_datasets(
         train_sampler = DynamicPosNegSampler.from_labels(
             train_ds.labels,
             n_neg=sampling.n_neg,
+            cyclic_ipw=sampling.cyclic_ipw,
             seed=seed,
             num_replicas=ddp.world_size() if distributed else 1,
             rank=ddp.rank() if distributed else 0,
@@ -206,6 +216,8 @@ def build_loaders(
     symmetrize_edges: bool = False,
     subgraph_representation: SubgraphRepresentationConfig | None = None,
     sampling: SamplingConfig | None = None,
+    beat_timing: bool = False,
+    augment: AugmentConfig | None = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader | None]:
     """Build datasets and their loaders in one call (datasets built fresh)."""
     train_ds, val_ds, test_ds = build_datasets(
@@ -217,6 +229,8 @@ def build_loaders(
         test_dataset_path=test_dataset_path,
         symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
+        beat_timing=beat_timing,
+        augment=augment,
     )
     return build_loaders_from_datasets(
         train_ds=train_ds,

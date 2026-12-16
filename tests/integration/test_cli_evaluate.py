@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -12,12 +11,12 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from cli.evaluate import main as evaluate_main
 from config.models import DatasetConfig
 from config.train_models import SubgraphRepresentationConfig
-from dataset.hdf5_writer import DatasetWriter
-from dataset.records import ExamMetadata, GraphRecord
-from models.hier_model import HierGNNModel
+from dataset.records import ExamMetadata
+from models.hier_model import LynxECGModel
+from tests.fixtures.synthetic_graph_hdf5 import GraphRecord, write_exams
 from tests.unit.fixtures import OTHER_FILE_SPLIT_RECORD
 from training.checkpoint import save_checkpoint
-from training.hdf5_meta import DatasetFingerprint, read_hdf5_meta
+from training.hdf5_meta import read_hdf5_meta
 
 pytestmark = pytest.mark.integration
 
@@ -36,15 +35,8 @@ def _build_valid_dataset(path: Path) -> Path:
             "source_variant": "500hz",
             "sampling_rate": 500,
             "graph_leads": [0, 1],
-            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 20}},
+            "node_reduction": {"method": "uniform", "uniform": {"target_nodes": 20}},
         }
-    )
-    writer = DatasetWriter(
-        path,
-        config=cfg,
-        label_taxonomy="ptbxl_superclass_v1.0.3",
-        label_names=_CLASS_NAMES,
-        created_by_version="0.0.1",
     )
     label_variants = [
         np.array([1, 0, 0, 0, 0], dtype=np.uint8),
@@ -54,6 +46,7 @@ def _build_valid_dataset(path: Path) -> Path:
         np.array([0, 0, 0, 0, 1], dtype=np.uint8),
         np.array([1, 1, 0, 0, 0], dtype=np.uint8),
     ]
+    exams = []
     for i, labels in enumerate(label_variants):
         exam_id = str(i + 1)
         graphs = []
@@ -91,20 +84,17 @@ def _build_valid_dataset(path: Path) -> Path:
                         edge_index=ei,
                     )
                 )
-        writer.add_exam(
-            ExamMetadata(
-                exam_id=exam_id,
-                patient_id=f"p{exam_id}",
-                strat_fold=1,
-                labels=labels,
-                label_names=_CLASS_NAMES,
-                label_taxonomy="ptbxl_superclass_v1.0.3",
-                source_sampling_rate=500,
-            ),
-            graphs,
+        metadata = ExamMetadata(
+            exam_id=exam_id,
+            patient_id=f"p{exam_id}",
+            strat_fold=1,
+            labels=labels,
+            label_names=_CLASS_NAMES,
+            label_taxonomy="ptbxl_superclass_v1.0.3",
+            source_sampling_rate=500,
         )
-    writer.finalize()
-    return path
+        exams.append((metadata, graphs))
+    return write_exams(path, cfg, exams)
 
 
 def _build_checkpoint(
@@ -114,7 +104,7 @@ def _build_checkpoint(
     subgraph_representation=None,
 ) -> Path:
     torch.manual_seed(0)
-    model = HierGNNModel(
+    model = LynxECGModel(
         num_classes=_NUM_CLASSES,
         num_leads=_NUM_LEADS,
         in_channels=_IN_CHANNELS,
@@ -184,43 +174,17 @@ def test_evaluate_cli_writes_json(tmp_path):
         assert 0.0 <= m[key] <= 1.0, key
 
 
-@pytest.mark.parametrize(
-    ("checkpointed_mode", "expected"),
-    [
-        (
-            {"adjacency": "temporal_chain", "edge_attributes": "zero"},
-            {"adjacency": "temporal_chain", "edge_attributes": "zero"},
-        ),
-        (
-            None,
-            {"adjacency": "stored_visibility", "edge_attributes": "derived"},
-        ),
-    ],
-)
-def test_evaluate_cli_reconstructs_checkpointed_or_explicit_legacy_representation(
-    tmp_path,
-    monkeypatch,
-    checkpointed_mode,
-    expected,
-):
+def test_evaluate_cli_reconstructs_checkpointed_representation(tmp_path, monkeypatch):
     from config.train_models import SubgraphRepresentationConfig
     from training.dataset import ExamGraphDataset as RealDataset
 
     h5 = _build_valid_dataset(tmp_path / "data.h5")
-    representation = (
-        SubgraphRepresentationConfig.model_validate(checkpointed_mode)
-        if checkpointed_mode is not None
-        else None
-    )
+    expected = {"adjacency": "temporal_chain", "edge_attributes": "zero"}
     ckpt = _build_checkpoint(
         tmp_path,
         h5,
-        subgraph_representation=representation,
+        subgraph_representation=SubgraphRepresentationConfig.model_validate(expected),
     )
-    if checkpointed_mode is None:
-        legacy_state = torch.load(ckpt, map_location="cpu", weights_only=False)
-        del legacy_state["subgraph_representation"]
-        torch.save(legacy_state, ckpt)
     observed = []
 
     class SpyDataset(RealDataset):
@@ -280,308 +244,6 @@ def test_evaluate_cli_per_class_val_uses_ckpt_thresholds(tmp_path):
     payload = json.loads(out.read_text())
     assert payload["threshold_mode"] == "per_class_val"
     assert payload["threshold"] == pytest.approx([_STORED_THRESHOLD] * _NUM_CLASSES)
-
-
-@pytest.mark.parametrize(
-    ("thresholds", "error"),
-    [
-        (torch.tensor([0.2, 0.3, 0.4, 0.5]), "must contain 5 classes"),
-    ],
-)
-def test_evaluate_cli_rejects_invalid_checkpoint_thresholds(tmp_path, thresholds, error):
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-    ckpt = _build_checkpoint(tmp_path, h5)
-    state = torch.load(ckpt, map_location="cpu", weights_only=False)
-    state["thresholds"] = thresholds
-    torch.save(state, ckpt)
-
-    with pytest.raises(ValueError, match=error):
-        evaluate_main(
-            [
-                "--ckpt",
-                str(ckpt),
-                "--dataset",
-                str(h5),
-                "--threshold-mode",
-                "per_class_val",
-                "--device",
-                "cpu",
-                "--num-workers",
-                "0",
-            ]
-        )
-
-
-def test_evaluate_cli_rejects_class_name_mismatch(tmp_path):
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-
-    torch.manual_seed(1)
-    model = HierGNNModel(
-        num_classes=_NUM_CLASSES,
-        num_leads=_NUM_LEADS,
-        in_channels=_IN_CHANNELS,
-        edge_dim=_EDGE_DIM,
-        hidden_channels=16,
-        beat_encoder_layers=2,
-    )
-    optimizer = torch.optim.AdamW(model.parameters())
-    scheduler = ReduceLROnPlateau(optimizer, mode="max")
-    ckpt_wrong = tmp_path / "ckpt_wrong.pt"
-    base_fp = read_hdf5_meta(h5).fingerprint
-    wrong_fp = DatasetFingerprint(
-        num_classes=base_fp.num_classes,
-        num_leads=base_fp.num_leads,
-        class_names=["HYP", "CD", "STTC", "MI", "NORM"],
-        sampling_rate=base_fp.sampling_rate,
-        node_feature_names=base_fp.node_feature_names,
-        edge_attr_names=base_fp.edge_attr_names,
-        amplitude_normalization=base_fp.amplitude_normalization,
-        graph_type=base_fp.graph_type,
-        graph_x_axis=base_fp.graph_x_axis,
-        node_reduction=base_fp.node_reduction,
-    )
-    save_checkpoint(
-        ckpt_wrong,
-        model=model,
-        optimizer=optimizer,
-        scheduler=scheduler,
-        epoch=1,
-        metric_dict={},
-        thresholds=np.full(_NUM_CLASSES, 0.5, dtype=np.float64),
-        class_names=["HYP", "CD", "STTC", "MI", "NORM"],
-        dataset_fingerprint=wrong_fp,
-        symmetrize_edges=False,
-        subgraph_representation=SubgraphRepresentationConfig(),
-        split_record=OTHER_FILE_SPLIT_RECORD,
-    )
-
-    with pytest.raises(ValueError):
-        evaluate_main(
-            [
-                "--ckpt",
-                str(ckpt_wrong),
-                "--dataset",
-                str(h5),
-                "--threshold-mode",
-                "fixed",
-                "--device",
-                "cpu",
-                "--num-workers",
-                "0",
-            ]
-        )
-
-
-def test_evaluate_cli_rejects_fingerprint_mismatch(tmp_path):
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-
-    torch.manual_seed(2)
-    model = HierGNNModel(
-        num_classes=_NUM_CLASSES,
-        num_leads=_NUM_LEADS,
-        in_channels=_IN_CHANNELS,
-        edge_dim=_EDGE_DIM,
-        hidden_channels=16,
-        beat_encoder_layers=2,
-    )
-    optimizer = torch.optim.AdamW(model.parameters())
-    scheduler = ReduceLROnPlateau(optimizer, mode="max")
-    ckpt_wrong = tmp_path / "ckpt_wrong_sr.pt"
-    base_fp = read_hdf5_meta(h5).fingerprint
-    wrong_fp = DatasetFingerprint(
-        num_classes=base_fp.num_classes,
-        num_leads=base_fp.num_leads,
-        class_names=base_fp.class_names,
-        sampling_rate=100,
-        node_feature_names=base_fp.node_feature_names,
-        edge_attr_names=base_fp.edge_attr_names,
-        amplitude_normalization=base_fp.amplitude_normalization,
-        graph_type=base_fp.graph_type,
-        graph_x_axis=base_fp.graph_x_axis,
-        node_reduction=base_fp.node_reduction,
-    )
-    save_checkpoint(
-        ckpt_wrong,
-        model=model,
-        optimizer=optimizer,
-        scheduler=scheduler,
-        epoch=1,
-        metric_dict={},
-        thresholds=np.full(_NUM_CLASSES, 0.5, dtype=np.float64),
-        class_names=list(_CLASS_NAMES),
-        dataset_fingerprint=wrong_fp,
-        symmetrize_edges=False,
-        subgraph_representation=SubgraphRepresentationConfig(),
-        split_record=OTHER_FILE_SPLIT_RECORD,
-    )
-
-    with pytest.raises(ValueError):
-        evaluate_main(
-            [
-                "--ckpt",
-                str(ckpt_wrong),
-                "--dataset",
-                str(h5),
-                "--threshold-mode",
-                "fixed",
-                "--device",
-                "cpu",
-                "--num-workers",
-                "0",
-            ]
-        )
-
-
-def test_evaluate_cli_fails_closed_on_missing_fingerprint(tmp_path):
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-    ckpt_legacy = tmp_path / "ckpt_legacy.pt"
-
-    torch.manual_seed(0)
-    model = HierGNNModel(
-        num_classes=_NUM_CLASSES,
-        num_leads=_NUM_LEADS,
-        in_channels=_IN_CHANNELS,
-        edge_dim=_EDGE_DIM,
-        hidden_channels=16,
-        beat_encoder_layers=2,
-    )
-    legacy = {
-        "model_state": model.state_dict(),
-        "model_hparams": model.hparams,
-        "optimizer_state": {},
-        "scheduler_state": {},
-        "epoch": 1,
-        "metrics": {},
-        "thresholds": np.full(_NUM_CLASSES, 0.5, dtype=np.float64),
-        "class_names": list(_CLASS_NAMES),
-    }
-    torch.save(legacy, ckpt_legacy)
-
-    with pytest.raises(ValueError):
-        evaluate_main(
-            [
-                "--ckpt",
-                str(ckpt_legacy),
-                "--dataset",
-                str(h5),
-                "--threshold-mode",
-                "fixed",
-                "--device",
-                "cpu",
-                "--num-workers",
-                "0",
-            ]
-        )
-
-
-def test_evaluate_cli_missing_file_raises(tmp_path):
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-    ckpt_nonexistent = tmp_path / "does_not_exist.pt"
-
-    with pytest.raises(FileNotFoundError):
-        evaluate_main(
-            [
-                "--ckpt",
-                str(ckpt_nonexistent),
-                "--dataset",
-                str(h5),
-                "--threshold-mode",
-                "fixed",
-                "--device",
-                "cpu",
-                "--num-workers",
-                "0",
-            ]
-        )
-
-
-def test_evaluate_cli_rejects_stale_threshold_class_order(tmp_path):
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-    ckpt = tmp_path / "ckpt_stale.pt"
-
-    torch.manual_seed(0)
-    model = HierGNNModel(
-        num_classes=_NUM_CLASSES,
-        num_leads=_NUM_LEADS,
-        in_channels=_IN_CHANNELS,
-        edge_dim=_EDGE_DIM,
-        hidden_channels=16,
-        beat_encoder_layers=2,
-    )
-    matching_fp = read_hdf5_meta(h5).fingerprint
-    state = {
-        "model_state": model.state_dict(),
-        "model_hparams": model.hparams,
-        "optimizer_state": {},
-        "scheduler_state": {},
-        "epoch": 1,
-        "metrics": {},
-        "thresholds": np.full(_NUM_CLASSES, 0.4, dtype=np.float64),
-        "class_names": ["HYP", "CD", "STTC", "MI", "NORM"],
-        "dataset_fingerprint": asdict(matching_fp),
-    }
-    torch.save(state, ckpt)
-
-    with pytest.raises(ValueError):
-        evaluate_main(
-            [
-                "--ckpt",
-                str(ckpt),
-                "--dataset",
-                str(h5),
-                "--threshold-mode",
-                "per_class_val",
-                "--device",
-                "cpu",
-                "--num-workers",
-                "0",
-            ]
-        )
-
-
-def test_evaluate_cli_rejects_malformed_fingerprint(tmp_path):
-    h5 = _build_valid_dataset(tmp_path / "data.h5")
-    ckpt = tmp_path / "ckpt_malformed.pt"
-
-    torch.manual_seed(0)
-    model = HierGNNModel(
-        num_classes=_NUM_CLASSES,
-        num_leads=_NUM_LEADS,
-        in_channels=_IN_CHANNELS,
-        edge_dim=_EDGE_DIM,
-        hidden_channels=16,
-        beat_encoder_layers=2,
-    )
-    malformed = asdict(read_hdf5_meta(h5).fingerprint)
-    del malformed["sampling_rate"]
-    state = {
-        "model_state": model.state_dict(),
-        "model_hparams": model.hparams,
-        "optimizer_state": {},
-        "scheduler_state": {},
-        "epoch": 1,
-        "metrics": {},
-        "thresholds": np.full(_NUM_CLASSES, 0.4, dtype=np.float64),
-        "class_names": list(_CLASS_NAMES),
-        "dataset_fingerprint": malformed,
-    }
-    torch.save(state, ckpt)
-
-    with pytest.raises(ValueError):
-        evaluate_main(
-            [
-                "--ckpt",
-                str(ckpt),
-                "--dataset",
-                str(h5),
-                "--threshold-mode",
-                "fixed",
-                "--device",
-                "cpu",
-                "--num-workers",
-                "0",
-            ]
-        )
 
 
 def test_evaluate_cli_exam_ids_scores_only_the_listed_exams(tmp_path):

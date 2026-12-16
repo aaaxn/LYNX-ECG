@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from config.models import DatasetConfig
+from config.models import DEFAULT_POST_R_FRACTION, DatasetConfig
 from dataset.reduction import build_reducer
 
 
@@ -47,14 +47,11 @@ def _label_mapping_token(config: DatasetConfig) -> str | None:
     return tokens.get(config.ptbxl_label_mapping)
 
 
-def _graph_token(config: DatasetConfig) -> str:
-    if config.graph.x_axis == "time":
-        return f"{config.graph.type}-xtime"
-    return config.graph.type
-
-
 def _leads_token(config: DatasetConfig) -> str:
-    leads = sorted({int(lead) for lead in config.graph_leads})
+    if config.is_compact_v2:
+        leads = [int(lead) for lead in config.graph_leads]
+    else:
+        leads = sorted({int(lead) for lead in config.graph_leads})
     body = "-".join(str(lead) for lead in leads)
     return f"leads-{body}"
 
@@ -85,9 +82,14 @@ def derive_dataset_filename(config: DatasetConfig) -> str:
     if norm_token is not None:
         tokens.append(norm_token)
     tokens += [
-        _graph_token(config),
-        _leads_token(config),
+        config.graph.type,
     ]
+    if config.is_compact_v2:
+        pr = f"{float(config.rpeak_detection.post_r_fraction or DEFAULT_POST_R_FRACTION):.12g}".replace(
+            ".", "p"
+        )
+        tokens.append(f"compactv2-q{config.graph.amplitude_quant_scale}-pr{pr}")
+    tokens.append(_leads_token(config))
     limit = _limit_token(config)
     if limit is not None:
         tokens.append(limit)
