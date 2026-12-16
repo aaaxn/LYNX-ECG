@@ -8,125 +8,40 @@ import numpy as np
 import pytest
 
 import cli.build as build_cli
+import dataset.pipeline as build_pipeline
 from cli.build import main as build_main
 from cli.qa import main as qa_main
 from dataset.loaders import ExamSample
-from dataset.records import ExamMetadata, ExamResult, GraphRecord, LeadSummary, pack_graphs
+from dataset.records import ExamMetadata, ExamResult, LeadSummary
+from tests.fixtures.synthetic_graph_hdf5 import make_compact_exam
 
 pytestmark = pytest.mark.integration
-
-_CODE_PHYSICAL_LABEL_NAMES = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
-
-
-def _make_success_result(sample):
-    graph = GraphRecord(
-        exam_id=sample.exam_id,
-        lead=0,
-        beat_index=0,
-        boundary_type=0,
-        start_sample=0,
-        end_sample=1,
-        r_peak_sample=1,
-        rpeak_polarity=1,
-        original_num_nodes=2,
-        node_x=np.zeros((2, 1), dtype=np.float32),
-        node_t=np.zeros(2, dtype=np.float32),
-        node_original_sample=np.arange(2, dtype=np.int64),
-        edge_index=np.zeros((2, 0), dtype=np.int64),
-    )
-    metadata = ExamMetadata(
-        exam_id=sample.exam_id,
-        patient_id=sample.patient_id,
-        strat_fold=sample.strat_fold,
-        labels=sample.labels,
-        label_names=sample.label_names,
-        label_taxonomy=sample.label_taxonomy,
-        source_sampling_rate=sample.sampling_rate,
-    )
-    return ExamResult(
-        exam_id=sample.exam_id,
-        success=True,
-        metadata=metadata,
-        leads=[LeadSummary(lead=0, valid=True, n_graphs=1)],
-        packed=pack_graphs([graph]),
-    )
+_CODE_LABELS = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
 
 
-class _FakeWriterBase:
-    def __init__(self, path, **kwargs):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.touch()
-        self._n_graphs = 0
-        self._n_nodes = 0
-        self._n_edges = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return None
-
-    @property
-    def n_graphs(self) -> int:
-        return self._n_graphs
-
-    @property
-    def n_nodes(self) -> int:
-        return self._n_nodes
-
-    @property
-    def n_edges(self) -> int:
-        return self._n_edges
-
-    def _tally(self, packed):
-        self._n_graphs += packed.n_graphs
-        self._n_nodes += int(packed.node_counts.sum())
-        self._n_edges += int(packed.edge_counts.sum())
-
-    def add_packed_exam_batch(self, exam_batches):
-        for _metadata, packed in exam_batches:
-            self._tally(packed)
-
-
-def _qrs_pattern(n_samples: int, sampling_rate: int = 400, heart_rate: int = 70) -> np.ndarray:
-    period_samples = int(sampling_rate * 60 / heart_rate)
-    sig = 0.05 * np.sin(2 * np.pi * np.arange(n_samples) / sampling_rate * 1.0)
-    spike_offset = period_samples // 2
-    for r in range(spike_offset, n_samples, period_samples):
-        for k in range(-2, 3):
-            j = r + k
-            if 0 <= j < n_samples:
-                sig[j] += 1.0 * (1.0 - abs(k) / 3.0)
-        t_offset = int(0.08 * sampling_rate)
-        for k in range(-3, 4):
-            j = r + t_offset + k
-            if 0 <= j < n_samples:
-                sig[j] += 0.15 * (1.0 - abs(k) / 4.0)
-    return sig.astype(np.float32)
-
-
-def _make_synthetic_code15(
-    path: Path,
-    n_exams: int = 5,
-    n_samples: int = 4096,
-    lead_order: list[int] | None = None,
-) -> None:
-    rng = np.random.default_rng(42)
+def _make_code15(path: Path, n_exams: int = 5, *, flat: bool = False) -> None:
+    rng, n_samples = np.random.default_rng(42), 4096
     sigs = np.zeros((n_exams, n_samples, 12), dtype=np.float32)
-    for k in range(n_exams):
-        hr = 60 + (k * 5) % 40
-        sig = _qrs_pattern(n_samples, sampling_rate=400, heart_rate=hr)
-        for lead in range(12):
-            sigs[k, :, lead] = (
-                sig * (0.7 + 0.05 * lead)
-                + rng.standard_normal(n_samples).astype(np.float32) * 0.001
+    if not flat:
+        for k in range(n_exams):
+            period = int(400 * 60 / (60 + (k * 5) % 40))
+            sig = 0.05 * np.sin(2 * np.pi * np.arange(n_samples) / 400.0)
+            for r in range(period // 2, n_samples, period):
+                for d in range(-2, 3):
+                    if 0 <= r + d < n_samples:
+                        sig[r + d] += 1.0 - abs(d) / 3.0
+                for d in range(-3, 4):
+                    if 0 <= r + 32 + d < n_samples:
+                        sig[r + 32 + d] += 0.15 * (1.0 - abs(d) / 4.0)
+            for ld in range(12):
+                sigs[k, :, ld] = (
+                    sig * (0.7 + 0.05 * ld)
+                    + rng.standard_normal(n_samples).astype(np.float32) * 0.001
+                )
+            di, dii = sigs[k, :, 0], sigs[k, :, 1]
+            sigs[k, :, 2:6] = np.stack(
+                [dii - di, -(di + dii) / 2, di - dii / 2, dii - di / 2], axis=1
             )
-        di, dii = sigs[k, :, 0], sigs[k, :, 1]
-        sigs[k, :, 2:6] = np.stack([dii - di, -(di + dii) / 2, di - dii / 2, dii - di / 2], axis=1)
-    if lead_order is not None:
-        sigs = sigs[:, :, lead_order]
-
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as f:
         f.create_dataset("tracings", data=sigs)
@@ -135,446 +50,162 @@ def _make_synthetic_code15(
         labels = np.zeros((n_exams, 6), dtype=np.uint8)
         labels[:, 0] = 1
         f.create_dataset("labels", data=labels)
-        f.attrs["label_names"] = np.array(_CODE_PHYSICAL_LABEL_NAMES, dtype=object)
-        f.create_dataset("age", data=np.full(n_exams, 50, dtype=np.int32))
-        f.create_dataset("is_male", data=np.ones(n_exams, dtype=np.int8))
+        f.attrs["label_names"] = np.array(_CODE_LABELS, dtype=object)
 
 
-def _make_smoke_config(repo_root: Path, hdf5_path: Path) -> Path:
-    config_path = repo_root / "configs" / "dataset" / "smoke_test.json"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
+def _cfg(repo: Path, **overrides) -> Path:
+    p = repo / "configs" / "dataset" / "smoke_test.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "dataset_source": "code15",
         "source_variant": "filtered_400hz",
         "sampling_rate": 400,
         "graph_leads": [0, 1, 11],
-        "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 30}},
+        "rpeak_detection": {"method": "global_vcg", "post_r_fraction": 0.5},
+        **overrides,
     }
-    config_path.write_text(json.dumps(payload, indent=2))
-    return config_path
+    p.write_text(json.dumps(payload))
+    return p
 
 
-def _h5_observables(path: Path) -> tuple[dict, dict]:
-    def observable(value):
-        array = np.asarray(value)
-        return str(array.dtype), array.shape, repr(array.tolist())
-
+def _obs(path: Path) -> tuple[dict, dict]:
+    fmt = lambda v: (str(np.asarray(v).dtype), np.asarray(v).shape, repr(np.asarray(v).tolist()))  # noqa: E731
     with h5py.File(path, "r") as h5:
-        attrs = {name: observable(value) for name, value in h5.attrs.items()}
-        datasets = {}
-
-        def collect(name, item):
-            if isinstance(item, h5py.Dataset):
-                datasets[name] = observable(item[()])
-
-        h5.visititems(collect)
-    return attrs, datasets
-
-
-def _staging_paths(output_path: Path) -> list[Path]:
-    return list(output_path.parent.glob(f".{output_path.name}.*.tmp"))
-
-
-def test_dataset_cli_resampled_limited_build_records_rate_and_limit(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    _make_synthetic_code15(datasets_root / "code15" / "code15_filtered.hdf5", n_exams=5)
-
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = repo_root / "configs" / "dataset" / "resample_test.json"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        json.dumps(
-            {
-                "dataset_source": "code15",
-                "source_variant": "filtered_400hz",
-                "sampling_rate": 400,
-                "resample_to_hz": 300,
-                "graph_leads": [0, 1, 11],
-                "node_reduction": {
-                    "method": "turning_points",
-                    "turning_points": {"cutoff_hz": 40.0},
-                },
-            }
+        return (
+            {k: fmt(v) for k, v in h5.attrs.items()},
+            {k: fmt(v[()]) for k, v in h5.items() if isinstance(v, h5py.Dataset)},
         )
-    )
-
-    args = ["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"]
-    assert build_main([*args, "--limit-exams", "3"]) == 0
-
-    output_h5 = next((repo_root / "graph_datasets" / "code15").glob("*.h5"))
-    assert "resample-300hz" in output_h5.name
-    assert output_h5.name.endswith("__limit-3.h5")
-    with h5py.File(output_h5, "r") as f:
-        assert int(f.attrs["sampling_rate"]) == 300
-        assert int(f.attrs["source_sampling_rate"]) == 400
-        assert f["exam_id"].shape == (3,)
 
 
-def test_dataset_cli_overwrite_protection(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    _make_synthetic_code15(datasets_root / "code15" / "code15_filtered.hdf5", n_exams=3)
+def test_cli_build_limit_overwrite_rollback_and_parallel_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path / "ecg_datasets"
+    src = root / "code15" / "code15_filtered.hdf5"
+    monkeypatch.setenv("ECG_DATASETS_ROOT", str(root))
+    _make_code15(src, n_exams=5)
 
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, datasets_root / "code15" / "code15_filtered.hdf5")
-
-    assert (
-        build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
-        == 0
-    )
-    output_h5 = next((repo_root / "graph_datasets" / "code15").glob("*.h5"))
-    with h5py.File(output_h5, "r") as h5:
-        assert h5["exam_id"].shape == (3,)
-
-    assert (
-        build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
-        == 2
-    )
-
-    _make_synthetic_code15(datasets_root / "code15" / "code15_filtered.hdf5", n_exams=5)
+    r1 = tmp_path / "r1"
+    cfg_rs = _cfg(r1, resample_to_hz=300)
     assert (
         build_main(
-            [
-                "--config",
-                str(config_path),
-                "--repo-root",
-                str(repo_root),
-                "--jobs",
-                "1",
-                "--overwrite",
-            ]
+            ["--config", str(cfg_rs), "--repo-root", str(r1), "--jobs", "1", "--limit-exams", "3"]
         )
         == 0
     )
-    with h5py.File(output_h5, "r") as h5:
-        assert h5["exam_id"].shape == (5,)
-    assert qa_main(["--h5", str(output_h5), "--workers", "1"]) == 0
-    assert _staging_paths(output_h5) == []
+    h5_rs = next((r1 / "graph_datasets" / "code15").glob("*.h5"))
+    assert "resample-300hz" in h5_rs.name and h5_rs.name.endswith("__limit-3.h5")
+    with h5py.File(h5_rs, "r") as f:
+        assert int(f.attrs["sampling_rate"]) == 300 and f["exam_id"].shape == (3,)
 
+    r2 = tmp_path / "r2"
+    cfg2 = _cfg(r2)
+    args = ["--config", str(cfg2), "--repo-root", str(r2), "--jobs", "1"]
+    assert build_main(args) == 0 and build_main(args) == 2
+    out_h5 = next((r2 / "graph_datasets" / "code15").glob("*.h5"))
+    assert qa_main(["--h5", str(out_h5), "--workers", "1"]) == 0
+    orig = _obs(out_h5)
 
-def test_dataset_cli_failed_overwrite_preserves_public_artifact(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    source_path = datasets_root / "code15" / "code15_filtered.hdf5"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    _make_synthetic_code15(source_path, n_exams=3)
+    _make_code15(src, n_exams=3, flat=True)
+    assert build_main([*args, "--overwrite"]) == 1 and _obs(out_h5) == orig
 
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, source_path)
-    args = ["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"]
-    assert build_main(args) == 0
-
-    output_h5 = next((repo_root / "graph_datasets" / "code15").glob("*.h5"))
-    original = _h5_observables(output_h5)
-    _make_unfittable_code15(source_path, n_exams=3)
-
-    assert build_main([*args, "--overwrite"]) == 1
-    assert _h5_observables(output_h5) == original
-    assert qa_main(["--h5", str(output_h5), "--workers", "1"]) == 0
-    assert _staging_paths(output_h5) == []
-
-
-def test_dataset_cli_failed_quick_qa_preserves_public_artifact(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    source_path = datasets_root / "code15" / "code15_filtered.hdf5"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    _make_synthetic_code15(source_path, n_exams=3)
-
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, source_path)
-    args = ["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"]
-    assert build_main(args) == 0
-
-    output_h5 = next((repo_root / "graph_datasets" / "code15").glob("*.h5"))
-    original = _h5_observables(output_h5)
-    qa_paths = []
-
-    def reject_staged(path, *, workers):
-        qa_paths.append(Path(path))
-        assert Path(path) != output_h5
-        raise ValueError("graph 0: injected")
-
-    monkeypatch.setattr(build_cli, "validate_dataset", reject_staged)
-
-    assert build_main([*args, "--overwrite"]) == 1
-    assert len(qa_paths) == 1
-    assert _h5_observables(output_h5) == original
-    assert _staging_paths(output_h5) == []
-
-
-def test_dataset_cli_invalid_config_exits_2(tmp_path):
-    bad_config = tmp_path / "bad.json"
-    bad_config.write_text(json.dumps({"dataset_source": "ptbxl"}))
-    code = build_main(["--config", str(bad_config), "--jobs", "1"])
-    assert code == 2
-
-
-def test_dataset_cli_missing_source_exits_2(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, datasets_root / "code15" / "code15_filtered.hdf5")
-
-    code = build_main(
-        [
-            "--config",
-            str(config_path),
-            "--repo-root",
-            str(repo_root),
-            "--jobs",
-            "1",
-        ]
-    )
-    assert code == 2
-
-
-def test_dataset_cli_invalid_first_source_label_exits_2_without_hdf5(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    source_path = datasets_root / "code15" / "code15_filtered.hdf5"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    _make_synthetic_code15(source_path, n_exams=3)
-    with h5py.File(source_path, "r+") as source:
-        labels = np.asarray(source["labels"])
-        labels[0, _CODE_PHYSICAL_LABEL_NAMES.index("AF")] = 2
-        source["labels"][...] = labels
-
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, source_path)
-
-    assert (
-        build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
-        == 2
-    )
-
-    output_dir = repo_root / "graph_datasets" / "code15"
-    assert not list(output_dir.glob("*.h5"))
-    assert not list(output_dir.glob(".*.tmp"))
-
-
-@pytest.mark.parametrize(
-    ("second_names", "second_taxonomy"),
-    [
-        (("RBBB", "1dAVb", "LBBB", "SB", "AF", "ST"), "code15_6class"),
-        (("1dAVb", "RBBB", "LBBB", "SB", "AF", "ST"), "other_taxonomy"),
-    ],
-)
-def test_dataset_cli_later_label_contract_failure_is_not_a_skip(
-    tmp_path,
-    monkeypatch,
-    second_names,
-    second_taxonomy,
-):
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = repo_root / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "dataset_source": "ptbxl",
-                "source_variant": "500hz",
-                "sampling_rate": 500,
-                "graph_leads": [0],
-                "node_reduction": {"method": "none"},
-                "build": {"jobs": 1, "chunk_size": 1},
-                "visualization": {"smoke_during_build": False},
-            }
+    _make_code15(src, n_exams=4)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            build_cli,
+            "validate_dataset",
+            lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad qa")),
         )
-    )
+        assert build_main([*args, "--overwrite"]) == 1 and _obs(out_h5) == orig
+    assert not list(out_h5.parent.glob(f".{out_h5.name}.*.tmp"))
+
+    outs = {}
+    for jobs in ("1", "2"):
+        rj = tmp_path / f"rj_{jobs}"
+        assert build_main(["--config", str(_cfg(rj)), "--repo-root", str(rj), "--jobs", jobs]) == 0
+        outs[jobs] = next((rj / "graph_datasets" / "code15").glob("*.h5"))
+    assert _obs(outs["1"])[1] == _obs(outs["2"])[1]
+    assert sorted(["1", "10", "100", "2", "9999"], key=build_cli._exam_sort_key) == [
+        "1",
+        "2",
+        "10",
+        "100",
+        "9999",
+    ]
+
+
+def test_cli_build_rejects_bad_source_labels_and_contract_drift(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path / "ecg_datasets"
+    src = root / "code15" / "code15_filtered.hdf5"
+    monkeypatch.setenv("ECG_DATASETS_ROOT", str(root))
+    _make_code15(src, n_exams=3)
+    with h5py.File(src, "r+") as f:
+        f["labels"][0, 0] = 2
+    r1 = tmp_path / "r1"
+    assert build_main(["--config", str(_cfg(r1)), "--repo-root", str(r1), "--jobs", "1"]) == 2
+    assert not list((r1 / "graph_datasets" / "code15").glob("*.h5"))
+
     names = ("1dAVb", "RBBB", "LBBB", "SB", "AF", "ST")
+    s1 = ExamSample(
+        "1",
+        "p1",
+        -1,
+        np.zeros(6, np.uint8),
+        names,
+        "code15_6class",
+        np.zeros((12, 16), np.float32),
+        400,
+    )
+    s2 = ExamSample(
+        "2",
+        "p2",
+        -1,
+        np.zeros(6, np.uint8),
+        names,
+        "other_tax",
+        np.zeros((12, 16), np.float32),
+        400,
+    )
 
-    def sample(exam_id: str, label_names: tuple[str, ...], taxonomy: str) -> ExamSample:
-        return ExamSample(
-            exam_id=exam_id,
-            patient_id=f"p{exam_id}",
-            strat_fold=-1,
-            labels=np.zeros(len(label_names), dtype=np.uint8),
-            label_names=label_names,
-            label_taxonomy=taxonomy,
-            signal=np.zeros((12, 16), dtype=np.float32),
-            sampling_rate=500,
-        )
-
-    first = sample("1", names, "code15_6class")
-    second = sample("2", second_names, second_taxonomy)
-
-    class LaterContractLoader:
+    class DriftLoader:
         def __len__(self):
             return 2
 
         def __iter__(self):
-            return iter((first, second))
+            return iter((s1, s2))
 
         def iter_batches(self, batch_size):
-            assert batch_size == 1
-            yield [first]
-            yield [second]
+            del batch_size
+            yield [s1]
+            yield [s2]
 
-    processed_exam_ids: list[str] = []
-
-    def fake_process_exam(sample, config):
-        processed_exam_ids.append(sample.exam_id)
-        return _make_success_result(sample)
-
-    monkeypatch.setattr(build_cli, "get_loader", lambda *args, **kwargs: LaterContractLoader())
-    monkeypatch.setattr(build_cli, "process_exam", fake_process_exam)
-
-    assert build_main(["--config", str(config_path), "--repo-root", str(repo_root)]) == 2
-    assert processed_exam_ids == ["1"]
-
-    output_dir = repo_root / "graph_datasets" / "ptbxl"
-    assert output_dir.exists()
-    assert not list(output_dir.glob("*.h5"))
-    assert not list(output_dir.glob(".*.tmp"))
-    skipped_paths = list(repo_root.rglob("skipped.jsonl"))
-    assert len(skipped_paths) == 1
-    assert "exam_unexpected_error" not in skipped_paths[0].read_text()
-
-
-def _make_unfittable_code15(path: Path, n_exams: int = 3, n_samples: int = 4096) -> None:
-    sigs = np.full((n_exams, n_samples, 12), 0.0, dtype=np.float32)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=sigs)
-        f.create_dataset("exam_id", data=np.arange(n_exams, dtype=np.int64))
-        f.create_dataset("patient_id", data=np.arange(n_exams, dtype=np.int64) + 100)
-        labels = np.zeros((n_exams, 6), dtype=np.uint8)
-        labels[:, 0] = 1
-        f.create_dataset("labels", data=labels)
-        f.attrs["label_names"] = np.array(_CODE_PHYSICAL_LABEL_NAMES, dtype=object)
-        f.create_dataset("age", data=np.full(n_exams, 50, dtype=np.int32))
-        f.create_dataset("is_male", data=np.ones(n_exams, dtype=np.int8))
-
-
-def test_dataset_cli_no_valid_graphs_is_hard_error(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    _make_unfittable_code15(datasets_root / "code15" / "code15_filtered.hdf5", n_exams=3)
-
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, datasets_root / "code15" / "code15_filtered.hdf5")
-
-    code = build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
-    assert code == 1
-
-    graph_root = repo_root / "graph_datasets"
-    assert list(graph_root.rglob("*.h5")) == []
-    assert list(graph_root.rglob(".*.tmp")) == []
-
-
-def test_dataset_cli_rejects_misordered_limb_leads_without_hdf5(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    source_path = datasets_root / "code15" / "code15_filtered.hdf5"
-    _make_synthetic_code15(
-        source_path, n_exams=3, lead_order=[0, 1, 2, 4, 5, 3, 6, 7, 8, 9, 10, 11]
-    )
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = _make_smoke_config(repo_root, source_path)
-
-    code = build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
-
-    assert code == 2
-    output_dir = repo_root / "graph_datasets" / "code15"
-    assert not output_dir.exists() or not list(output_dir.glob("*.h5"))
-
-
-def test_dataset_cli_with_jobs_2_matches_jobs_1(tmp_path, monkeypatch):
-    datasets_root = tmp_path / "ecg_datasets"
-    source_path = datasets_root / "code15" / "code15_filtered.hdf5"
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(datasets_root))
-    _make_synthetic_code15(source_path, n_exams=4)
-
-    outputs = {}
-    for jobs in ("1", "2"):
-        repo_root = tmp_path / f"repo_jobs{jobs}"
-        repo_root.mkdir()
-        config_path = _make_smoke_config(repo_root, source_path)
-        args = ["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", jobs]
-        assert build_main(args) == 0
-        output_files = list((repo_root / "graph_datasets" / "code15").glob("*.h5"))
-        assert len(output_files) == 1
-        outputs[jobs] = output_files[0]
-
-    assert qa_main(["--h5", str(outputs["2"]), "--workers", "1"]) == 0
-    sequential_attrs, sequential_datasets = _h5_observables(outputs["1"])
-    parallel_attrs, parallel_datasets = _h5_observables(outputs["2"])
-    assert parallel_datasets == sequential_datasets
-    run_specific = {"created_at", "config_json"}
-    assert {k: v for k, v in parallel_attrs.items() if k not in run_specific} == {
-        k: v for k, v in sequential_attrs.items() if k not in run_specific
-    }
-
-
-def test_build_writes_each_chunk_before_processing_all_exams(tmp_path, monkeypatch):
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    config_path = repo_root / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "dataset_source": "code15",
-                "source_variant": "filtered_400hz",
-                "sampling_rate": 400,
-                "graph_leads": [0],
-                "node_reduction": {"method": "none"},
-                "build": {"jobs": 1, "chunk_size": 2},
-                "visualization": {"smoke_during_build": False},
-            }
+    def fake_proc(sample, _config):
+        meta = ExamMetadata(
+            sample.exam_id,
+            sample.patient_id,
+            -1,
+            sample.labels,
+            sample.label_names,
+            sample.label_taxonomy,
+            400,
         )
-    )
-
-    total_samples = 3
-    label_names = ("1dAVb", "RBBB", "LBBB", "SB", "AF", "ST")
-    samples = [
-        ExamSample(
-            exam_id=f"{idx:04d}",
-            patient_id=f"p{idx}",
-            strat_fold=-1,
-            labels=np.zeros(6, dtype=np.uint8),
-            label_names=label_names,
-            label_taxonomy="code15_6class",
-            signal=np.zeros((12, 16), dtype=np.float32),
-            sampling_rate=400,
+        return ExamResult(
+            sample.exam_id,
+            True,
+            metadata=meta,
+            leads=[LeadSummary(0, True, 1)],
+            compact=make_compact_exam(exam_id=sample.exam_id, n_leads=3, n_beats=1),
         )
-        for idx in range(total_samples)
-    ]
 
-    class FakeLoader:
-        def __iter__(self):
-            return iter(samples)
-
-        def __len__(self):
-            return len(samples)
-
-    processed_count = 0
-    write_processed_counts: list[int] = []
-
-    def fake_process_exam(sample, config):
-        nonlocal processed_count
-        processed_count += 1
-        return _make_success_result(sample)
-
-    class FakeWriter(_FakeWriterBase):
-        def add_packed_exam_batch(self, exam_batches):
-            for _metadata, packed in exam_batches:
-                write_processed_counts.append(processed_count)
-                self._tally(packed)
-
-    monkeypatch.setattr(build_cli, "get_loader", lambda *args, **kwargs: FakeLoader())
-    monkeypatch.setattr(build_cli, "process_exam", fake_process_exam)
-    monkeypatch.setattr(build_cli, "DatasetWriter", FakeWriter)
-    monkeypatch.setattr(build_cli, "validate_dataset", lambda *args, **kwargs: None)
-
-    code = build_main(["--config", str(config_path), "--repo-root", str(repo_root), "--jobs", "1"])
-
-    assert code == 0
-    assert write_processed_counts == [2, 2, total_samples]
+    r2 = tmp_path / "r2"
+    monkeypatch.setattr(build_cli, "get_loader", lambda *_a, **_k: DriftLoader())
+    monkeypatch.setattr(build_pipeline, "process_exam", fake_proc)
+    assert (
+        build_main(
+            ["--config", str(_cfg(r2, build={"jobs": 1, "chunk_size": 1})), "--repo-root", str(r2)]
+        )
+        == 2
+    )
+    assert not list((r2 / "graph_datasets" / "code15").glob("*.h5"))

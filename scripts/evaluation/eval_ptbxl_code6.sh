@@ -5,8 +5,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
 PTBXL_DIR="graph_datasets/ptbxl"
-SUFFIX="bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5"
-STRICT="${PTBXL_DIR}/ptbxl__turning_points__40hz-original-mgap80ms__500hz__code6strict__${SUFFIX}"
+SUFFIX="bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5"
+STRICT="${PTBXL_DIR}/ptbxl__vw_pip__k20-p3-l2__500hz__code6strict__${SUFFIX}"
 
 if [ "$#" -eq 0 ]; then
     echo "usage: $0 <ckpt> [ckpt ...]" >&2

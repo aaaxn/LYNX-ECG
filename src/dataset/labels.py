@@ -1,9 +1,4 @@
-"""Pure validation helpers for label definitions and binary label arrays.
-
-The class-name order and taxonomy are semantic parts of the dataset contract.
-Raw values are checked without a lossy dtype conversion; only valid binary
-vectors and matrices are returned as ``np.uint8``.
-"""
+"""Pure validation helpers for label definitions and binary label arrays."""
 
 from __future__ import annotations
 

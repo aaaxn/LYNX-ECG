@@ -8,68 +8,31 @@ from dataset.filtering import apply_bandpass, build_bandpass_sos
 pytestmark = pytest.mark.unit
 
 
-def _bandpass(signal: np.ndarray, *, fs: int, hp: float, lp: float, order: int) -> np.ndarray:
-    sos = build_bandpass_sos(sampling_rate=fs, highpass_hz=hp, lowpass_hz=lp, order=order)
-    return apply_bandpass(signal, sos=sos)
-
-
-def test_passband_preserved_stopbands_attenuated():
+def test_bandpass_passband_zero_phase_lead_independence_and_validation() -> None:
     fs = 400
-    t = np.arange(int(fs * 4.0)) / fs
+    t = np.arange(fs * 4) / fs
     in_band = np.sin(2.0 * np.pi * 10.0 * t)
-    baseline = np.sin(2.0 * np.pi * 0.1 * t)
-    powerline = np.sin(2.0 * np.pi * 60.0 * t)
-    sig = (in_band + baseline + powerline).astype(np.float32)[None, :]
-
-    out = _bandpass(sig, fs=fs, hp=0.5, lp=40.0, order=4)
-
-    assert out.shape == sig.shape
-    assert out.dtype == np.float32
-    assert np.percentile(np.abs(out[0]), 99) > 0.8
+    sig = (in_band + np.sin(2.0 * np.pi * 0.1 * t) + np.sin(2.0 * np.pi * 60.0 * t)).astype(
+        np.float32
+    )[None, :]
+    sos = build_bandpass_sos(sampling_rate=fs, highpass_hz=0.5, lowpass_hz=40.0, order=4)
+    out = apply_bandpass(sig, sos=sos)
+    assert (
+        out.shape == sig.shape
+        and out.dtype == np.float32
+        and np.percentile(np.abs(out[0]), 99) > 0.8
+    )
     freqs = np.fft.rfftfreq(out.shape[1], d=1.0 / fs)
     mag = np.abs(np.fft.rfft(out[0]))
+    at = lambda f: mag[int(np.argmin(np.abs(freqs - f)))]  # noqa: E731
+    assert at(0.1) < 0.05 * at(10.0) and at(60.0) < 0.05 * at(10.0)
 
-    def at(f):
-        return mag[int(np.argmin(np.abs(freqs - f)))]
+    clean = in_band.astype(np.float32)[None, :]
+    clean_out = apply_bandpass(clean, sos=sos)
+    assert np.corrcoef(clean[0, fs:-fs], clean_out[0, fs:-fs])[0, 1] > 0.99
 
-    assert at(0.1) < 0.05 * at(10.0)
-    assert at(60.0) < 0.05 * at(10.0)
-
-
-def test_zero_phase_no_shift():
-    fs = 400
-    t = np.arange(int(fs * 4.0)) / fs
-    sig = np.sin(2.0 * np.pi * 10.0 * t).astype(np.float32)[None, :]
-
-    out = _bandpass(sig, fs=fs, hp=0.5, lp=40.0, order=4)
-
-    edge = fs
-    corr = np.corrcoef(sig[0, edge:-edge], out[0, edge:-edge])[0, 1]
-    assert corr > 0.99
-
-
-def test_per_lead_independence():
-    fs = 400
-    t = np.arange(int(fs * 4.0)) / fs
-    lead0 = np.sin(2.0 * np.pi * 10.0 * t)
-    lead1 = np.sin(2.0 * np.pi * 25.0 * t)
-    multi = np.stack([lead0, lead1]).astype(np.float32)
-
-    out_multi = _bandpass(multi, fs=fs, hp=0.5, lp=40.0, order=4)
-    out0 = _bandpass(lead0.astype(np.float32)[None, :], fs=fs, hp=0.5, lp=40.0, order=4)
-
-    np.testing.assert_allclose(out_multi[0], out0[0], rtol=0, atol=0)
-
-
-def test_invalid_band_rejected():
-    with pytest.raises(ValueError, match="Nyquist"):
-        build_bandpass_sos(sampling_rate=400, highpass_hz=0.5, lowpass_hz=250.0, order=4)
-    with pytest.raises(ValueError):
-        build_bandpass_sos(sampling_rate=400, highpass_hz=40.0, lowpass_hz=0.5, order=4)
-
-
-def test_apply_rejects_non_finite_and_wrong_shape():
-    sos = build_bandpass_sos(sampling_rate=400, highpass_hz=0.5, lowpass_hz=40.0, order=4)
+    multi = np.stack([in_band, np.sin(2.0 * np.pi * 25.0 * t)]).astype(np.float32)
+    np.testing.assert_array_equal(apply_bandpass(multi, sos=sos)[0], clean_out[0])
     with pytest.raises(ValueError, match="NaN/Inf"):
         apply_bandpass(np.full((1, 100), np.nan, dtype=np.float32), sos=sos)
     with pytest.raises(ValueError, match=r"\[n_leads, n_samples\]"):

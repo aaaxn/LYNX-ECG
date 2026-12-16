@@ -1,17 +1,4 @@
-"""Background prefetch for iterators.
-
-The build pipeline is a serial producer (loader I/O in the main process)
-feeding parallel consumers (worker pool). Without overlap, wall-clock is
-``load + process`` per chunk; :func:`prefetch_iter` runs the producer on a
-daemon thread with a bounded queue so the next chunk loads while the current
-one is being processed, bringing wall-clock toward ``max(load, process)``.
-
-Exceptions raised by the producer are re-raised at the consumer's ``next()``
-call site, preserving the unwrapped iteration's error semantics. Closing the
-generator early (``break`` / ``.close()``) signals the producer to stop; the
-thread is a daemon, so a producer blocked inside the underlying iterable can
-never prevent interpreter exit.
-"""
+"""Background prefetch for iterators."""
 
 from __future__ import annotations
 
@@ -24,12 +11,7 @@ _STOP_POLL_SECONDS = 0.1
 
 
 def prefetch_iter[T](iterable: Iterable[T], *, depth: int = 2) -> Iterator[T]:
-    """Yield from *iterable*, producing up to *depth* items ahead on a thread.
-
-    Item order is preserved. The producer thread starts on the first
-    ``next()`` call (generator semantics), holds at most *depth* finished
-    items, and blocks (backpressure) once the queue is full.
-    """
+    """Yield from *iterable*, producing up to *depth* items ahead on a thread."""
     if depth < 1:
         raise ValueError(f"depth must be >= 1, got {depth}")
 

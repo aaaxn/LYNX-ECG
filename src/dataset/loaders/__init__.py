@@ -1,14 +1,4 @@
-"""Streaming loaders for raw ECG datasets.
-
-The builder consumes ``ExamSample`` instances. Each loader is an iterable
-that yields ``ExamSample`` for one exam at a time.
-
-The factory :func:`get_loader` resolves ``(dataset_source, source_variant)``
-through the registry in ``dataset.sources`` and instantiates the
-appropriate concrete loader. Loaders yield raw native-rate samples;
-:func:`prepare_exam_sample` applies the config-driven band-pass / resample
-transforms per sample.
-"""
+"""Streaming loaders for raw ECG datasets."""
 
 from __future__ import annotations
 
@@ -21,6 +11,8 @@ import numpy as np
 from dataset.sources import get_source_variant, resolve_source_path
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from config.models import AmplitudeNormalizationConfig, SignalFilterConfig
 
 
@@ -29,11 +21,7 @@ CODE_6CLASS_LABEL_NAMES: tuple[str, ...] = ("1dAVb", "RBBB", "LBBB", "SB", "AF",
 
 @dataclass(frozen=True)
 class ExamSample:
-    """One exam streamed from a source.
-
-    ``signal`` has shape ``[n_leads, n_samples]`` (leads first, samples last).
-    ``labels`` is a 1-D multi-hot ``uint8`` array.
-    """
+    """One exam streamed from a source."""
 
     exam_id: str
     patient_id: str
@@ -59,19 +47,7 @@ def prepare_exam_sample(
     amplitude_normalization: AmplitudeNormalizationConfig | None = None,
     graph_leads: Sequence[int] | None = None,
 ) -> ExamSample:
-    """Apply the config-driven source transforms to one exam.
-
-    Order is fixed: the optional zero-phase band-pass runs first, at the
-    sample's **native** rate. Then the optional anti-aliased
-    resample re-stamps ``sampling_rate``, and finally the optional per-exam
-    amplitude normalization rescales the (already filtered, resampled) signal
-    into a gain-invariant canonical scale. Labels, ids, and taxonomy pass
-    through unchanged. Resampling to the sample's own rate is a no-op.
-
-    Raises:
-        DegenerateAmplitudeError: ``amplitude_normalization`` is set and the
-            exam's amplitude scale is zero or non-finite.
-    """
+    """Apply the config-driven source transforms to one exam."""
     if signal_filter is not None:
         from dataset.filtering import apply_bandpass, cached_bandpass_sos
 
@@ -110,12 +86,9 @@ def get_loader(
     *,
     limit_exams: int | None = None,
     ptbxl_label_mapping: str = "superclass5",
+    packed_dir: Path | None = None,
 ) -> Iterable[ExamSample]:
-    """Resolve and instantiate the loader for the given source/variant.
-
-    ``ptbxl_label_mapping`` selects the PTB-XL label space; it is
-    ignored by the CODE loaders, which carry the 6-class labels natively.
-    """
+    """Resolve and instantiate the loader for the given source/variant."""
     sv = get_source_variant(dataset_source, source_variant)
     path = resolve_source_path(dataset_source, source_variant)
 
@@ -126,7 +99,10 @@ def get_loader(
             root_dir=path,
             sampling_rate=sv.sampling_rate,
             limit_exams=limit_exams,
+            packed_dir=packed_dir,
         )
+    if packed_dir is not None:
+        raise ValueError(f"{sv.dataset_source}: only code100 reads a packed source")
 
     rate = sv.sampling_rate
     if rate is None:

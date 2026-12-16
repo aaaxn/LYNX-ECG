@@ -12,11 +12,7 @@ RHYTHM: Literal["rhythm"] = "rhythm"
 
 @dataclass(frozen=True)
 class RegionWindow:
-    """A time window relative to a beat's R-peak, in seconds.
-
-    ``lo``/``hi`` are offsets from the R-peak (negative = before it). A window
-    spanning the QRS therefore has ``lo < 0 < hi``.
-    """
+    """Half-open time window ``[lo, hi)`` relative to a beat's R peak, in seconds."""
 
     lo: float
     hi: float
@@ -28,11 +24,12 @@ class RegionWindow:
 
 FIXED_PR_WINDOW = RegionWindow(-0.35, -0.07)
 FIXED_QRS_WINDOW = RegionWindow(-0.06, 0.12)
-FIXED_STANDARDIZED_T_WINDOW = RegionWindow(0.15, 0.45)
+FIXED_T_WINDOW = RegionWindow(0.15, 0.45)
 
 _MORPHOLOGY_WINDOWS: dict[ECGRegion, RegionWindow] = {
     ECGRegion.PR: FIXED_PR_WINDOW,
     ECGRegion.QRS: FIXED_QRS_WINDOW,
+    ECGRegion.T: FIXED_T_WINDOW,
 }
 
 _DECOY_REGION: dict[ECGRegion, ECGRegion] = {
@@ -49,10 +46,7 @@ CLINICAL_REGIONS: dict[str, RegionWindow | Literal["rhythm"]] = {
 
 
 def region_window(class_name: str) -> RegionWindow | None:
-    """Return the fiducial window for ``class_name``, or ``None`` if it has no
-    within-beat region, i.e. a rhythm class (:data:`RHYTHM`) or any class outside
-    this morphology taxonomy (e.g. PTB-XL superclasses).
-    """
+    """Return the fiducial R-relative window for ``class_name``, or ``None`` for rhythm classes."""
     spec = CLINICAL_REGIONS.get(class_name)
     return spec if isinstance(spec, RegionWindow) else None
 
@@ -64,18 +58,9 @@ def decoy_region_window(class_name: str) -> RegionWindow | None:
     return _MORPHOLOGY_WINDOWS[_DECOY_REGION[expected]]
 
 
-@dataclass
+@dataclass(frozen=True)
 class AlignmentScore:
-    """How concentrated node importance is in a class's fiducial region.
-
-    - ``lift``: ``region_importance_fraction / region_node_fraction``. >1 means
-      importance concentrates in the region more than a uniform spread would;
-      ~1 is chance; <1 is anti-concentration. ``nan`` if undefined (no region
-      nodes, or zero total importance).
-    - ``region_importance_fraction``: share of total |importance| inside the region.
-    - ``region_node_fraction``: share of nodes inside the region.
-    - ``n_region_nodes`` / ``n_nodes``: counts behind the fractions.
-    """
+    """Concentration of node importance inside a class's fiducial R-relative window."""
 
     lift: float
     region_importance_fraction: float
@@ -84,41 +69,15 @@ class AlignmentScore:
     n_nodes: int
 
 
-def region_node_mask(
-    node_t: torch.Tensor,
-    node_beat: torch.Tensor,
-    beat_r_peak_t: torch.Tensor,
-    window: RegionWindow,
-) -> torch.Tensor:
-    """Mark nodes whose beat-local time falls in the window around their R-peak.
-
-    - ``node_t`` ``[N]``: each node's time within its beat, **in seconds from beat
-      start**. Obtain ``node_t`` (and ``beat_r_peak_t``) from the
-      HDF5 metadata via :mod:`explain.ecg_timing`.
-    - ``node_beat`` ``[N]``: each node's beat (subgraph) id.
-    - ``beat_r_peak_t`` ``[num_beats]``: each beat's R-peak time (seconds from
-      beat start), indexable by ``node_beat``.
-    Returns a ``[N]`` boolean mask.
-    """
-    if node_t.shape != node_beat.shape:
-        raise ValueError(
-            f"node_t {tuple(node_t.shape)} and node_beat {tuple(node_beat.shape)} differ"
-        )
-    if node_beat.numel() and int(node_beat.max()) >= beat_r_peak_t.numel():
-        raise ValueError(
-            f"node_beat references beat {int(node_beat.max())} but beat_r_peak_t has "
-            f"{beat_r_peak_t.numel()} entries"
-        )
-    r_per_node = beat_r_peak_t[node_beat]
-    return (node_t >= r_per_node + window.lo) & (node_t <= r_per_node + window.hi)
+def region_node_mask(node_rpeak_t: torch.Tensor, window: RegionWindow) -> torch.Tensor:
+    """Return boolean mask of nodes whose R-relative time falls in ``[window.lo, window.hi)``."""
+    if node_rpeak_t.ndim != 1:
+        raise ValueError(f"node_rpeak_t must be 1-D, got {tuple(node_rpeak_t.shape)}")
+    return (node_rpeak_t >= window.lo) & (node_rpeak_t < window.hi)
 
 
 def region_alignment(importance: torch.Tensor, region_mask: torch.Tensor) -> AlignmentScore:
-    """Lift of importance mass in the region vs the region's share of nodes.
-
-    ``importance`` ``[N]`` may be signed (e.g. Integrated Gradients); its
-    absolute value is used. ``region_mask`` ``[N]`` is boolean.
-    """
+    """Lift of ``|importance|`` mass inside ``region_mask`` vs the region's share of nodes."""
     if importance.shape != region_mask.shape:
         raise ValueError(
             f"importance {tuple(importance.shape)} and region_mask "
@@ -135,11 +94,11 @@ def region_alignment(importance: torch.Tensor, region_mask: torch.Tensor) -> Ali
 
     region_node_fraction = (n_region / n_nodes) if n_nodes else float("nan")
     region_importance_fraction = (region_total / total) if total > 0 else float("nan")
-    if n_region == 0 or total == 0:
-        lift = float("nan")
-    else:
-        lift = region_importance_fraction / region_node_fraction
-
+    lift = (
+        float("nan")
+        if n_region == 0 or total == 0
+        else region_importance_fraction / region_node_fraction
+    )
     return AlignmentScore(
         lift=lift,
         region_importance_fraction=region_importance_fraction,
@@ -152,18 +111,12 @@ def region_alignment(importance: torch.Tensor, region_mask: torch.Tensor) -> Ali
 def expand_subgraph_scores_to_nodes(
     subgraph_scores: torch.Tensor, subgraph_node_batch: torch.Tensor
 ) -> torch.Tensor:
-    """Broadcast per-subgraph importance to per-node importance.
-
-    Each node inherits its subgraph's score. ``subgraph_scores`` is
-    ``[num_subgraphs]`` and the result is ``[N]`` aligned with the node feature rows.
-    """
     if subgraph_scores.dim() != 1:
         raise ValueError(f"subgraph_scores must be 1-D, got shape {tuple(subgraph_scores.shape)}")
     num_subgraphs = int(subgraph_node_batch.max()) + 1 if subgraph_node_batch.numel() else 0
     if subgraph_scores.numel() != num_subgraphs:
         raise ValueError(
             f"subgraph_scores has {subgraph_scores.numel()} entries but "
-            f"subgraph_node_batch implies {num_subgraphs} subgraphs (ids 0..max); "
-            f"ids must be contiguous from 0"
+            f"subgraph_node_batch implies {num_subgraphs} subgraphs"
         )
     return subgraph_scores[subgraph_node_batch]

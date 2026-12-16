@@ -1,15 +1,16 @@
-"""Pydantic models for the current dataset-build configuration contract."""
+"""Pydantic models for the LYNX v3 (compact_nodes_v2) dataset-build config."""
 
 from __future__ import annotations
 
 import json
-import warnings
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from config.vocabulary import RPeakPolarityMode
+
+DEFAULT_POST_R_FRACTION = 0.5
 
 
 def _default_edge_attr_names() -> list[Literal["delta_t", "delta_y"]]:
@@ -20,91 +21,43 @@ def _default_node_features() -> list[Literal["amplitude", "t_norm_beat", "dt_con
     return ["amplitude", "t_norm_beat"]
 
 
-class PipAnchoredConfig(BaseModel):
+class VwPipConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    target_nodes: int = Field(gt=0)
-    normalize_distance_axes: bool = True
+    target_nodes: int = Field(default=20, ge=7, le=255)
+    pip_steps: int = Field(default=3, ge=0)
+    metric: Literal["l1", "l2"] = "l2"
+    protect_p_t: bool = True
+    max_gap_ms: float | None = Field(default=None, gt=0.0)
 
     @model_validator(mode="after")
-    def _validate(self) -> PipAnchoredConfig:
-        if self.target_nodes < 3:
+    def _validate(self) -> VwPipConfig:
+        min_base = 7 if self.protect_p_t else 5
+        if self.target_nodes - self.pip_steps < min_base:
             raise ValueError(
-                f"target_nodes must be >= 3 for pip_anchored: the start, r_peak, "
-                f"and end anchors are always preserved, got {self.target_nodes}"
+                f"vw_pip requires target_nodes - pip_steps >= {min_base}, got "
+                f"target_nodes={self.target_nodes}, pip_steps={self.pip_steps}"
             )
         return self
-
-
-class UniformConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    target_nodes: int = Field(gt=0)
-
-
-class MedianPoolConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    target_nodes: int = Field(gt=0)
-
-
-class TurningPointsConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    cutoff_hz: float = Field(default=40.0, gt=0.0)
-    amplitude_source: Literal["original", "filtered"] = "original"
-    max_gap_ms: float | None = Field(default=None, gt=0.0)
 
 
 class NodeReductionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["none", "uniform", "median_pool", "pip_anchored", "turning_points"]
+    method: Literal["vw_pip"] = "vw_pip"
+    vw_pip: VwPipConfig = Field(default_factory=VwPipConfig)
 
-    pip_anchored: PipAnchoredConfig | None = None
-    uniform: UniformConfig | None = None
-    median_pool: MedianPoolConfig | None = None
-    turning_points: TurningPointsConfig | None = None
-
-    @model_validator(mode="after")
-    def _validate_method_subconfig(self) -> NodeReductionConfig:
-        method_to_field = {
-            "pip_anchored": "pip_anchored",
-            "uniform": "uniform",
-            "median_pool": "median_pool",
-            "turning_points": "turning_points",
-        }
-
-        if self.method == "none":
-            for field_name in method_to_field.values():
-                if getattr(self, field_name) is not None:
-                    warnings.warn(
-                        f"{field_name} sub-config is ignored when method='none'",
-                        stacklevel=2,
-                    )
-            return self
-
-        expected_field = method_to_field.get(self.method)
-        if expected_field is None:
-            return self
-
-        if getattr(self, expected_field) is None:
-            raise ValueError(f"method={self.method!r} requires a '{expected_field}' sub-config")
-
-        for field_name in method_to_field.values():
-            if field_name != expected_field and getattr(self, field_name) is not None:
-                raise ValueError(
-                    f"method={self.method!r} does not accept '{field_name}' sub-config"
-                )
-
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_legacy_nulls(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            data = dict(data)
+            for key in ("pip_anchored", "uniform", "median_pool", "turning_points"):
+                if key in data and data[key] is None:
+                    data.pop(key)
+        return data
 
 
 class SignalFilterConfig(BaseModel):
-    """Source-level pre-filter applied to each lead at its native rate, before
-    R-peak detection, resampling, and graph construction.
-
-    Set it when building a *raw* source (e.g. code100 WFDB) that must match the
-    filtered amplitude domain of code15/codetest. Leave unset (``None``) for
-    sources whose signal is already filtered upstream.
-    """
-
     model_config = ConfigDict(extra="forbid")
 
     method: Literal["bandpass_butterworth_zero_phase"] = "bandpass_butterworth_zero_phase"
@@ -123,63 +76,53 @@ class SignalFilterConfig(BaseModel):
 
 
 class AmplitudeNormalizationConfig(BaseModel):
-    """Per-exam amplitude rescaling applied as a source transform, after the
-    optional band-pass and resample and before R-peak detection and graph
-    construction.
-
-    Divides every lead of an exam by a single per-exam scale so the node
-    amplitude feature lives in a gain-invariant canonical scale, independent of
-    the storage units / recording gain of the source. Because one scalar is
-    applied to all leads, inter-lead amplitude ratios are preserved (and the
-    visibility-graph topology, which is invariant to a positive uniform scale,
-    is unchanged, only the stored amplitude feature value differs).
-
-    ``p95_lead_median``: the scale is the median across ``graph_leads`` of each
-    lead's 95th-percentile absolute amplitude. The inner p95 is robust to
-    isolated spikes within a lead; the outer median is robust to a single
-    dead/noisy lead. Leads whose index is out of the signal's bounds are
-    excluded from the statistic (they are reported per-lead downstream).
-
-    Leave unset (``None``) to store raw source amplitudes. Enabling it changes
-    the meaning of ``qc.beat_min_amplitude`` from an absolute physical threshold
-    to one relative to the exam's canonical scale.
-    """
-
     model_config = ConfigDict(extra="forbid")
-
     method: Literal["p95_lead_median"] = "p95_lead_median"
 
 
 class GraphConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["natural", "horizontal"] = "natural"
-    x_axis: Literal["index", "time"] = "index"
-    temporal_edges: list[int] = Field(default_factory=list)
-    include_edge_type: bool = False
+    type: Literal["natural"] = "natural"
+    x_axis: Literal["time_int"] = "time_int"
+    storage: Literal["compact_nodes_v2"] = "compact_nodes_v2"
+    amplitude_quant_scale: int = Field(default=256, ge=1, le=1024)
     edge_attr_names: list[Literal["delta_t", "delta_y"]] = Field(
         default_factory=_default_edge_attr_names
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_legacy_defaults(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            data = dict(data)
+            if data.get("temporal_edges") == []:
+                data.pop("temporal_edges")
+            if data.get("include_edge_type") is False:
+                data.pop("include_edge_type")
+        return data
+
     @model_validator(mode="after")
     def _validate_graph(self) -> GraphConfig:
-        if self.temporal_edges:
-            raise ValueError(
-                "temporal_edges must be []; non-empty temporal edges are not implemented"
-            )
-        if self.include_edge_type:
-            raise ValueError(
-                "include_edge_type must be False; edge_type is only meaningful "
-                "with temporal_edges != [], which is not supported"
-            )
+        if not self.edge_attr_names:
+            raise ValueError("compact_nodes_v2 storage requires non-empty graph.edge_attr_names")
         return self
 
 
 class RPeakDetectionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["neurokit", "hamilton2002", "elgendi2010"] = "neurokit"
+    method: Literal["global_vcg"] = "global_vcg"
     polarity_mode: RPeakPolarityMode = "auto"
+    post_r_fraction: float = Field(default=DEFAULT_POST_R_FRACTION, gt=0.1, lt=0.9)
+
+    @model_validator(mode="after")
+    def _validate_rpeaks(self) -> RPeakDetectionConfig:
+        if self.polarity_mode != "auto":
+            raise ValueError(
+                "rpeak_detection.method='global_vcg' only supports polarity_mode='auto'"
+            )
+        return self
 
 
 class QCConfig(BaseModel):
@@ -219,15 +162,6 @@ class ReportingConfig(BaseModel):
     reports_dir: str = "reports"
 
 
-class VisualizationConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    smoke_during_build: bool = True
-    format: Literal["png", "pdf"] = "png"
-    dpi: int = Field(default=120, gt=0)
-    seed: int = 42
-
-
 class BuildConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -253,31 +187,32 @@ class DatasetConfig(BaseModel):
     graph_leads: list[int]
 
     resample_to_hz: int | None = Field(default=None, gt=0)
-
     limit_exams: int | None = None
     output_path: str | None = None
-
     ptbxl_label_mapping: Literal["superclass5", "code6_strict"] = "superclass5"
 
     node_features: list[Literal["amplitude", "t_norm_beat", "dt_consecutive"]] = Field(
         default_factory=_default_node_features
     )
-
     signal_filter: SignalFilterConfig | None = None
-
     amplitude_normalization: AmplitudeNormalizationConfig | None = None
-
-    node_reduction: NodeReductionConfig
+    node_reduction: NodeReductionConfig = Field(default_factory=NodeReductionConfig)
     graph: GraphConfig = Field(default_factory=GraphConfig)
     rpeak_detection: RPeakDetectionConfig = Field(default_factory=RPeakDetectionConfig)
     qc: QCConfig = Field(default_factory=QCConfig)
     reporting: ReportingConfig = Field(default_factory=ReportingConfig)
-    visualization: VisualizationConfig = Field(default_factory=VisualizationConfig)
     build: BuildConfig = Field(default_factory=BuildConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_legacy_visualization(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "visualization" in data:
+            data = dict(data)
+            data.pop("visualization")
+        return data
 
     @property
     def effective_sampling_rate(self) -> int:
-        """The rate the built graphs live at: ``resample_to_hz`` if set, else the source rate."""
         rate = self.resample_to_hz if self.resample_to_hz is not None else self.sampling_rate
         if rate is None:
             raise ValueError("a mixed-rate source has no graph rate without resample_to_hz")
@@ -294,7 +229,6 @@ class DatasetConfig(BaseModel):
                 f"ptbxl_label_mapping={self.ptbxl_label_mapping!r} is only valid for "
                 f"dataset_source='ptbxl', got dataset_source={self.dataset_source!r}"
             )
-
         if self.sampling_rate is None and self.resample_to_hz is None:
             raise ValueError(
                 f"source_variant={self.source_variant!r} is mixed-rate; set resample_to_hz "
@@ -302,43 +236,25 @@ class DatasetConfig(BaseModel):
             )
         if self.resample_to_hz is not None and self.resample_to_hz == self.sampling_rate:
             raise ValueError(
-                f"resample_to_hz={self.resample_to_hz} equals the source sampling_rate; "
-                "omit it (a no-op resample is a config mistake)"
+                f"resample_to_hz={self.resample_to_hz} equals the source sampling_rate; omit it"
             )
-
         if not self.graph_leads:
             raise ValueError("graph_leads cannot be empty")
         if any(lead < 0 for lead in self.graph_leads):
             raise ValueError(f"graph_leads must be non-negative, got {self.graph_leads}")
         if len(set(self.graph_leads)) != len(self.graph_leads):
             raise ValueError(f"graph_leads must be unique, got {self.graph_leads}")
-
+        if len(self.graph_leads) > 16:
+            raise ValueError(
+                f"compact_nodes_v2 exam_lead_mask (uint16) supports at most 16 leads, "
+                f"got {len(self.graph_leads)}"
+            )
         if self.limit_exams is not None and self.limit_exams <= 0:
             raise ValueError(f"limit_exams must be positive when set, got {self.limit_exams}")
-
-        if "amplitude" not in self.node_features:
-            raise ValueError(
-                "node_features must contain 'amplitude' (column 0 is required for "
-                "the delta_y edge attribute formula)"
-            )
-        if self.node_features[0] != "amplitude":
-            raise ValueError("node_features[0] must be 'amplitude' (delta_y reads column 0)")
+        if not self.node_features or self.node_features[0] != "amplitude":
+            raise ValueError("node_features[0] must be 'amplitude'")
         if len(set(self.node_features)) != len(self.node_features):
             raise ValueError(f"node_features must be unique, got {self.node_features}")
-
-        if (
-            self.node_reduction.method == "turning_points"
-            and self.node_reduction.turning_points is not None
-        ):
-            nyquist = self.effective_sampling_rate / 2.0
-            cutoff = self.node_reduction.turning_points.cutoff_hz
-            if cutoff >= nyquist:
-                raise ValueError(
-                    f"turning_points cutoff_hz={cutoff} must be below Nyquist "
-                    f"frequency ({nyquist} Hz for effective sampling rate "
-                    f"{self.effective_sampling_rate})"
-                )
-
         if self.signal_filter is not None and self.sampling_rate is not None:
             nyquist = self.sampling_rate / 2.0
             if self.signal_filter.lowpass_hz >= nyquist:
@@ -347,12 +263,37 @@ class DatasetConfig(BaseModel):
                     f"below Nyquist frequency ({nyquist} Hz for source sampling rate "
                     f"{self.sampling_rate})"
                 )
-
         return self
 
 
+def canonical_config_dict(config: DatasetConfig) -> dict[str, Any]:
+    return json.loads(config.model_dump_json())
+
+
+def canonical_config_json(config: DatasetConfig) -> str:
+    return config.model_dump_json()
+
+
+def normalize_legacy_config_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strip legacy v1/v2 null/default fields from an HDF5 ``config_json`` dict."""
+    out = dict(payload)
+    out.pop("visualization", None)
+    if isinstance(out.get("node_reduction"), dict):
+        nr = dict(out["node_reduction"])
+        for key in ("pip_anchored", "uniform", "median_pool", "turning_points"):
+            if key in nr and nr[key] is None:
+                nr.pop(key)
+        out["node_reduction"] = nr
+    if isinstance(out.get("graph"), dict):
+        gr = dict(out["graph"])
+        if gr.get("temporal_edges") == []:
+            gr.pop("temporal_edges")
+        if gr.get("include_edge_type") is False:
+            gr.pop("include_edge_type")
+        out["graph"] = gr
+    return out
+
+
 def load_config(path: Path | str) -> DatasetConfig:
-    p = Path(path)
-    with p.open("r") as f:
-        data = json.load(f)
-    return DatasetConfig.model_validate(data)
+    with Path(path).open("r") as f:
+        return DatasetConfig.model_validate(json.load(f))

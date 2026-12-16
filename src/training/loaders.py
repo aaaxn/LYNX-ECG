@@ -15,17 +15,11 @@ from training.packed_batch import PackedBatch
 from training.sampling import BlockShuffleSampler, DynamicPosNegSampler
 
 if TYPE_CHECKING:
-    from config.train_models import SamplingConfig, SubgraphRepresentationConfig
+    from config.train_models import AugmentConfig, SamplingConfig, SubgraphRepresentationConfig
 
 
 class EvalShardSampler(Sampler[int]):
-    """Partition dataset indices across DDP ranks for evaluation WITHOUT padding.
-
-    PyTorch's ``DistributedSampler(drop_last=False)`` repeats samples so every
-    rank receives an equal count. Here each rank takes a strided,
-    non-overlapping slice of ``range(len(dataset))``. The union across ranks
-    is exactly the dataset, with every sample scored exactly once.
-    """
+    """Partition dataset indices across DDP ranks for evaluation WITHOUT padding."""
 
     def __init__(self, dataset_len: int, num_replicas: int, rank: int) -> None:
         if num_replicas < 1:
@@ -46,15 +40,7 @@ def _collate(items: PackedBatch | list[Data]) -> PackedBatch | Batch:
 
 
 def exam_loader(ds: ExamGraphDataset, **kwargs: Any) -> DataLoader:
-    """Loader over ``ds`` with the keyword arguments of a torch ``DataLoader``.
-
-    A packed dataset reads each batch whole in the worker, and the loader yields
-    that :class:`training.packed_batch.PackedBatch`. For other datasets the loader
-    yields the PyG batch of the items. Both have ``x``, ``y``, ``num_graphs`` and a
-    ``to(device)`` that returns the tensors of the model.
-
-    A PyG ``DataLoader`` cannot read a packed dataset.
-    """
+    """Loader over ``ds`` with the keyword arguments of a torch ``DataLoader``."""
     return DataLoader(ds, collate_fn=_collate, **kwargs)
 
 
@@ -66,33 +52,24 @@ def build_datasets(
     val_idx: np.ndarray,
     test_idx: np.ndarray,
     test_dataset_path: Path | None,
-    symmetrize_edges: bool = False,
     subgraph_representation: SubgraphRepresentationConfig | None = None,
+    augment: AugmentConfig | None = None,
 ) -> tuple[ExamGraphDataset, ExamGraphDataset, ExamGraphDataset | None]:
-    """Construct the train/val/test datasets once.
-
-    ``symmetrize_edges`` is forwarded identically to all three datasets.
-
-    ``subgraph_representation`` is likewise forwarded as one immutable value
-    to train, validation, and test, including a separately stored test HDF5.
-
-    ``test_dataset_path=None`` builds no test dataset.
-    """
+    """Construct train/val/test datasets once over shared :class:`GraphIndexArrays`."""
     arrays = GraphIndexArrays.from_hdf5(dataset_path)
     train_ds = ExamGraphDataset(
         dataset_path,
         np.asarray(train_idx),
         num_leads=num_leads,
         arrays=arrays,
-        symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
+        augment=augment,
     )
     val_ds = ExamGraphDataset(
         dataset_path,
         np.asarray(val_idx),
         num_leads=num_leads,
         arrays=arrays,
-        symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
     )
     if test_dataset_path is None:
@@ -107,7 +84,6 @@ def build_datasets(
         np.asarray(test_idx),
         num_leads=num_leads,
         arrays=test_arrays,
-        symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
     )
     return train_ds, val_ds, test_ds
@@ -127,19 +103,7 @@ def build_loaders_from_datasets(
     eval_batch_size: int | None = None,
     sampling: SamplingConfig | None = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader | None]:
-    """Build train/val/test loaders over pre-built datasets with :func:`exam_loader`.
-
-    The test loader is ``None`` when ``test_ds`` is ``None``.
-
-    ``sampling`` selects the train epoch. Natural sampling (the default, also
-    for ``None``) visits every train exam once per epoch. ``dynamic_pos_neg``
-    uses :class:`training.sampling.DynamicPosNegSampler` on the train labels.
-    ``shuffle_block_exams`` sets the locality-preserving
-    read window of the train sampler (``None`` = fully random order).
-
-    ``eval_batch_size`` sizes the val/test loaders independently of the train
-    ``batch_size``. ``None`` = same as ``batch_size``.
-    """
+    """Build train/val/test loaders over pre-built datasets with :func:`exam_loader`."""
     common_kwargs: dict[str, object] = {
         "num_workers": num_workers,
         "pin_memory": device.type == "cuda",
@@ -157,6 +121,7 @@ def build_loaders_from_datasets(
         train_sampler = DynamicPosNegSampler.from_labels(
             train_ds.labels,
             n_neg=sampling.n_neg,
+            cyclic_ipw=sampling.cyclic_ipw,
             seed=seed,
             num_replicas=ddp.world_size() if distributed else 1,
             rank=ddp.rank() if distributed else 0,
@@ -203,9 +168,9 @@ def build_loaders(
     test_dataset_path: Path | None,
     shuffle_block_exams: int | None = None,
     eval_batch_size: int | None = None,
-    symmetrize_edges: bool = False,
     subgraph_representation: SubgraphRepresentationConfig | None = None,
     sampling: SamplingConfig | None = None,
+    augment: AugmentConfig | None = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader | None]:
     """Build datasets and their loaders in one call (datasets built fresh)."""
     train_ds, val_ds, test_ds = build_datasets(
@@ -215,8 +180,8 @@ def build_loaders(
         val_idx=val_idx,
         test_idx=test_idx,
         test_dataset_path=test_dataset_path,
-        symmetrize_edges=symmetrize_edges,
         subgraph_representation=subgraph_representation,
+        augment=augment,
     )
     return build_loaders_from_datasets(
         train_ds=train_ds,

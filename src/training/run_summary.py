@@ -71,11 +71,7 @@ def build_run_summary(
     model_parameter_count: int | None = None,
     trainable_parameter_count: int | None = None,
 ) -> dict[str, Any]:
-    """Compute the run-summary dict.
-
-    All inputs are already loaded; this function does not touch IO. The shape
-    of the output is what gets written to ``run_summary.json``.
-    """
+    """Compute the run-summary dict."""
     names = [_normalize_class_name(n) for n in class_names]
     num_classes = len(names)
     if exam_labels.shape[1] != num_classes:
@@ -131,10 +127,7 @@ def build_run_summary(
             "leads": int(num_leads),
             "representation_provenance": asdict(representation_provenance),
         },
-        "subgraph_representation": {
-            **preset.subgraph_representation.model_dump(),
-            "symmetrize_edges": bool(preset.symmetrize_edges),
-        },
+        "subgraph_representation": preset.subgraph_representation.model_dump(),
         "splits": splits,
         "classes": {"count": num_classes, "names": names},
         "prevalence": prevalence,
@@ -157,6 +150,7 @@ def build_run_summary(
         per_epoch = dict(pool)
     summary["sampling"] = {
         "mode": preset.sampling.mode,
+        "cyclic_ipw": bool(preset.sampling.cyclic_ipw),
         "pool": pool,
         "per_epoch": {"exams": per_epoch["n_pos"] + per_epoch["n_neg"], **per_epoch},
     }
@@ -176,55 +170,40 @@ def _fmt_count_pct(cell: dict[str, float | int]) -> str:
 
 def format_run_summary(summary: dict[str, Any]) -> str:
     """Render the banner string."""
-    lines: list[str] = []
     rule = "═" * BANNER_WIDTH
     label = " run summary "
     pad = (BANNER_WIDTH - len(label)) // 2
-    header = "═" * pad + label + "═" * (BANNER_WIDTH - pad - len(label))
-    lines.append(header)
+    lines = ["═" * pad + label + "═" * (BANNER_WIDTH - pad - len(label))]
 
     def section(name: str, body: list[str]) -> None:
-        prefix = f"{name:<{SECTION_LABEL_WIDTH}}"
-        cont = " " * SECTION_LABEL_WIDTH
         for i, line in enumerate(body):
-            lines.append((prefix if i == 0 else cont) + line)
+            lines.append(
+                (f"{name:<{SECTION_LABEL_WIDTH}}" if i == 0 else " " * SECTION_LABEL_WIDTH) + line
+            )
+        lines.append("")
 
-    ds = summary["dataset"]
+    ds, prov, rep, split, sp = (
+        summary["dataset"],
+        summary["dataset"]["representation_provenance"],
+        summary["subgraph_representation"],
+        summary["split"],
+        summary["splits"],
+    )
     section(
         "dataset",
         [
             ds["path"],
-            (
-                f"exams={ds['exams']}  beat-graphs={ds['beat_graphs']}  "
-                f"sampling_rate={ds['sampling_rate_hz']}Hz  leads={ds['leads']}"
-            ),
+            f"exams={ds['exams']}  beat-graphs={ds['beat_graphs']}  sampling_rate={ds['sampling_rate_hz']}Hz  leads={ds['leads']}",
         ],
     )
-    lines.append("")
-    provenance = ds["representation_provenance"]
     section(
         "provenance",
         [
-            (f"graph_type={provenance['graph_type']}  graph_x_axis={provenance['graph_x_axis']}"),
-            f"node_reduction={json.dumps(provenance['node_reduction'], sort_keys=True)}",
+            f"graph_type={prov['graph_type']}  graph_x_axis={prov['graph_x_axis']}",
+            f"node_reduction={json.dumps(prov['node_reduction'], sort_keys=True)}",
         ],
     )
-    lines.append("")
-
-    representation = summary["subgraph_representation"]
-    section(
-        "subgraph",
-        [
-            (
-                f"adjacency={representation['adjacency']}  "
-                f"edge_attributes={representation['edge_attributes']}  "
-                f"symmetrize_edges={representation['symmetrize_edges']}"
-            )
-        ],
-    )
-    lines.append("")
-
-    split = summary["split"]
+    section("subgraph", [f"adjacency={rep['adjacency']}  edge_attributes={rep['edge_attributes']}"])
     section(
         "split",
         [
@@ -232,97 +211,70 @@ def format_run_summary(summary: dict[str, Any]) -> str:
             + (f"  path={split['path']}" if "path" in split else "")
             + f"  test_part={split['test_part']['exams']} exams",
             "split exams absent from the dataset: "
-            + "  ".join(f"{part}={n}" for part, n in split["ids_absent_from_dataset"].items()),
+            + "  ".join(f"{p}={n}" for p, n in split["ids_absent_from_dataset"].items()),
         ],
     )
-    lines.append("")
-
-    sp = summary["splits"]
     total_exams = sp["train"]["exams"] + sp["val"]["exams"] + sp["test"]["exams"]
-
-    def pct(n: int) -> str:
-        return f"{(n / total_exams * 100.0) if total_exams else 0.0:4.1f}%"
-
-    split_lines = []
-    for split_name in ("train", "val", "test"):
-        cell = sp[split_name]
-        edge_suffix = (
-            f"  subgraph-edges={cell['subgraph_edges']}" if "subgraph_edges" in cell else ""
-        )
-        split_lines.append(
-            f"{split_name:<5}={cell['exams']:>5d} ({pct(cell['exams'])})  "
-            f"graphs={cell['graphs']}{edge_suffix}"
-        )
-    section("splits", split_lines)
-    lines.append("")
-
+    pct = lambda n: f"{(n / total_exams * 100.0) if total_exams else 0.0:4.1f}%"  # noqa: E731
+    section(
+        "splits",
+        [
+            f"{k:<5}={sp[k]['exams']:>5d} ({pct(sp[k]['exams'])})  graphs={sp[k]['graphs']}"
+            + (f"  subgraph-edges={sp[k]['subgraph_edges']}" if "subgraph_edges" in sp[k] else "")
+            for k in ("train", "val", "test")
+        ],
+    )
     cls = summary["classes"]
     section("classes", [f"{cls['count']}: {cls['names']}"])
-    lines.append("")
-
     name_w = max((len(n) for n in cls["names"]), default=8)
     name_w = max(name_w, 8)
-    cell_w = 14
-    header_row = (
-        f"  {'class':<{name_w}}  "
-        f"{'train':>{cell_w}}  {'val':>{cell_w}}  {'test':>{cell_w}}  pos_weight(train)"
-    )
-    section("prevalence", [header_row])
+    prev_rows = [
+        f"  {'class':<{name_w}}  {'train':>14}  {'val':>14}  {'test':>14}  pos_weight(train)"
+    ]
     for name in cls["names"]:
-        row = summary["prevalence"][name]
-        lines.append(
-            " " * SECTION_LABEL_WIDTH
-            + f"  {name:<{name_w}}  "
-            + f"{_fmt_count_pct(row['train']):>{cell_w}}  "
-            + f"{_fmt_count_pct(row['val']):>{cell_w}}  "
-            + f"{_fmt_count_pct(row['test']):>{cell_w}}  "
-            + f"{_fmt_pos_weight(row['pos_weight_train']):>10}"
+        r = summary["prevalence"][name]
+        prev_rows.append(
+            f"  {name:<{name_w}}  {_fmt_count_pct(r['train']):>14}  {_fmt_count_pct(r['val']):>14}  "
+            f"{_fmt_count_pct(r['test']):>14}  {_fmt_pos_weight(r['pos_weight_train']):>10}"
         )
-    lines.append("")
-
+    section("prevalence", prev_rows)
     m = summary["model"]
     section(
         "model",
         [
-            (
-                f"HierGNNModel | hidden={m['hidden_channels']}  "
-                f"beat_encoder={m['beat_encoder']['method']}  "
-                f"beat_encoder_layers={m['beat_encoder']['layers']}  "
-                f"gatv2_heads={m['gatv2_heads']}  gatv2_layers={m['gatv2_layers']}  "
-                f"edge_step={m['gatv2_edge_step_mode']}"
-                + (f"  params={m['parameter_count']['total']:,}" if "parameter_count" in m else "")
-            ),
+            f"LynxECGModel | hidden={m['hidden_channels']}  beat_gps_layers={m['beat_encoder']['layers']}  "
+            f"axial_layers={m['axial_layers']}  axial_lead_layers={m['axial_lead_layers']}  axial_heads={m['axial_heads']}"
+            + (f"  params={m['parameter_count']['total']:,}" if "parameter_count" in m else "")
         ],
     )
-    lines.append("")
-
     samp = summary["sampling"]
     pool, epoch = samp["pool"], samp["per_epoch"]
-    description = {
-        "natural": "every train exam once per epoch",
-        "dynamic_pos_neg": "all positives + fresh negatives each epoch",
-    }[samp["mode"]]
+    desc = (
+        "all positives + cyclic negative ring with exact IPW BCE"
+        if samp["mode"] == "dynamic_pos_neg" and samp.get("cyclic_ipw")
+        else {
+            "natural": "every train exam once per epoch",
+            "dynamic_pos_neg": "all positives + fresh negatives each epoch",
+        }[samp["mode"]]
+    )
     section(
         "sampling",
         [
-            f"{samp['mode']}: {description}",
+            f"{samp['mode']}: {desc}",
             f"pool: n_pos={pool['n_pos']}  n_neg={pool['n_neg']}",
             f"per_epoch: exams={epoch['exams']}  n_pos={epoch['n_pos']}  n_neg={epoch['n_neg']}",
         ],
     )
-    lines.append("")
-
     rt = summary["runtime"]
+    lines.pop()  # keep runtime flush before closing rule
+    lines.append("")
     section(
         "runtime",
         [
-            (
-                f"device={rt['device']}  world_size={rt['world_size']}  "
-                f"batch_size={rt['batch_size']}  num_workers={rt['num_workers']}  seed={rt['seed']}"
-            ),
+            f"device={rt['device']}  world_size={rt['world_size']}  batch_size={rt['batch_size']}  num_workers={rt['num_workers']}  seed={rt['seed']}"
         ],
     )
-    lines.append(rule)
+    lines[-1] = rule
     return "\n".join(lines)
 
 
@@ -346,9 +298,3 @@ def write_preset_snapshot(preset: TrainPreset, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as f:
         json.dump(preset.model_dump(), f, indent=2)
-
-
-def read_preset_snapshot_seed(path: Path) -> int:
-    """Return ``optim.seed`` of a preset snapshot."""
-    with path.open() as f:
-        return json.load(f)["optim"]["seed"]

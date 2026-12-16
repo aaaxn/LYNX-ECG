@@ -10,8 +10,6 @@ import pytest
 if "GPU_INDEX" not in os.environ:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
-# The tests use small tensors. torch's default of one thread per core makes
-# them wait on thread synchronization, worst on a loaded many-core host.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 
@@ -19,8 +17,8 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 def ecg_datasets_root() -> Path:
     root = os.environ.get("ECG_DATASETS_ROOT")
     if not root:
-        pytest.skip("ECG_DATASETS_ROOT is not set")
+        pytest.fail("ECG_DATASETS_ROOT is not set. A smoke test verifies nothing without the data.")
     path = Path(root)
     if not path.exists():
-        pytest.skip(f"datasets root not found on disk: {path}")
+        pytest.fail(f"ECG_DATASETS_ROOT does not exist: {path}")
     return path

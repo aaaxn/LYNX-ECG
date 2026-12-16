@@ -7,24 +7,12 @@ import torch
 
 from explain._inputs import validate_input_keys
 from explain.replicate import replicate_inputs
-from models.hier_model import HierGNNModel
+from models.hier_model import LynxECGModel
 
 
 @dataclass
 class NodeAttribution:
-    """Result of an Integrated Gradients attribution for one exam and class.
-
-    - ``node_importance`` ``[N]``: signed IG attribution per subgraph node,
-      summed over the input feature dimensions. Positive pushes the target
-      logit up; negative pushes it down.
-    - ``feature_importance`` ``[N, in_channels]``: per-feature IG, before the
-      sum over features (e.g. amplitude vs. ``t_norm_beat`` contribution).
-    - ``target_class`` / ``target_exam``: what was attributed.
-    - ``prediction_gap``: ``f(x) - f(baseline)`` for the target logit.
-    - ``completeness_gap``: ``|sum(IG) - prediction_gap|``. Small relative to
-      ``|prediction_gap|`` confirms the integration converged; a large value
-      means too few ``steps`` (or a degenerate baseline).
-    """
+    """Result of an Integrated Gradients attribution for one exam and class."""
 
     node_importance: torch.Tensor
     feature_importance: torch.Tensor
@@ -35,7 +23,7 @@ class NodeAttribution:
 
 
 def integrated_gradients(
-    model: HierGNNModel,
+    model: LynxECGModel,
     inputs: dict[str, Any],
     *,
     target_class: int,
@@ -44,20 +32,7 @@ def integrated_gradients(
     steps: int = 64,
     micro_batch: int = 16,
 ) -> NodeAttribution:
-    """Attribute the ``target_class`` logit of ``target_exam`` to input nodes.
-
-    ``inputs`` is the keyword-argument dict accepted by
-    :meth:`HierGNNModel.forward` (``x``, ``edge_index``, ..., ``batch_size``).
-    Unknown keys are rejected.
-    ``baseline`` defaults to an all-zeros node-feature tensor (a flat,
-    origin-time reference beat); pass an explicit tensor of the same shape as
-    ``inputs['x']`` to use a different reference. Attribution runs in eval mode
-    so the result is deterministic (no dropout) and does not change the model.
-
-    Uses the midpoint Riemann rule with ``steps`` samples along the straight
-    path from ``baseline`` to ``x``. Lower ``micro_batch`` to trade speed for peak
-    memory.
-    """
+    """Attribute ``target_class`` logit of ``target_exam`` to input node features ``x``."""
     validate_input_keys(inputs)
     if steps < 1:
         raise ValueError(f"steps must be >= 1, got {steps}")
@@ -85,7 +60,6 @@ def integrated_gradients(
     try:
         delta = attributed - baseline
         n_items, n_features = attributed.shape
-
         alphas = (
             torch.arange(steps, dtype=attributed.dtype, device=attributed.device) + 0.5
         ) / steps

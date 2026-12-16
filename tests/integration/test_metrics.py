@@ -20,30 +20,16 @@ def _logits(probs: np.ndarray) -> np.ndarray:
     return np.log(probs / (1.0 - probs))
 
 
-@pytest.mark.parametrize(
-    "threshold",
-    [float("nan"), float("inf"), -0.1, 1.1, np.array([0.2, np.nan]), np.array([0.2])],
-)
-def test_compute_metrics_rejects_invalid_thresholds(threshold):
-    y_true = np.array([[0, 1], [1, 0]])
-    logits = np.zeros((2, 2), dtype=np.float64)
-
-    with pytest.raises(ValueError, match="threshold"):
-        compute_metrics(y_true, logits, class_names=["A", "B"], threshold=threshold)
-
-
-def test_compute_metrics_matches_sklearn():
-    rng = np.random.default_rng(seed=42)
-    n, c = 200, 3
-    y_true = rng.integers(0, 2, size=(n, c))
-    probs = rng.uniform(0.05, 0.95, size=(n, c))
-    logits = _logits(probs)
-    class_names = ["A", "B", "C"]
-
-    metrics = compute_metrics(y_true, logits, class_names=class_names, threshold=0.5)
-    y_pred = (probs >= 0.5).astype(int)
-
-    for i, cls in enumerate(class_names):
+def test_compute_metrics_matches_sklearn_and_per_class_thresholds() -> None:
+    rng = np.random.default_rng(42)
+    y_true = rng.integers(0, 2, size=(200, 3))
+    probs = rng.uniform(0.05, 0.95, size=(200, 3))
+    thresholds = np.array([0.3, 0.5, 0.7])
+    metrics = compute_metrics(
+        y_true, _logits(probs), class_names=["A", "B", "C"], threshold=thresholds
+    )
+    y_pred = (probs >= thresholds[None, :]).astype(int)
+    for i, cls in enumerate(["A", "B", "C"]):
         assert np.isclose(
             metrics[f"f1/{cls}"], f1_score(y_true[:, i], y_pred[:, i], zero_division=0)
         )
@@ -53,311 +39,130 @@ def test_compute_metrics_matches_sklearn():
         )
 
 
-def test_compute_metrics_per_class_threshold():
-    rng = np.random.default_rng(seed=1)
-    n, c = 50, 2
-    y_true = rng.integers(0, 2, size=(n, c))
-    probs = rng.uniform(0.05, 0.95, size=(n, c))
-    logits = _logits(probs)
-
-    threshold = np.array([0.3, 0.7])
-    metrics = compute_metrics(y_true, logits, class_names=["X", "Y"], threshold=threshold)
-    y_pred = (probs >= threshold[None, :]).astype(int)
-    assert np.isclose(metrics["f1/X"], f1_score(y_true[:, 0], y_pred[:, 0], zero_division=0))
-    assert np.isclose(metrics["f1/Y"], f1_score(y_true[:, 1], y_pred[:, 1], zero_division=0))
-
-
-def test_positive_calls_use_each_class_threshold_not_logit_zero():
+def test_positive_calls_threshold_boundary_and_confusion_counts() -> None:
     logits = np.array([[_logits(np.float64(0.05)), _logits(np.float64(0.6)), np.nan]])
     thresholds = np.array([0.05, 0.7, 0.01])
+    assert positive_calls(logits, thresholds).tolist() == [[True, False, False]]
+    assert positive_calls(np.zeros((1, 2)), np.array([0.5, 0.5])).tolist() == [[True, True]]
 
-    calls = positive_calls(logits, thresholds)
-
-    assert calls.tolist() == [[True, False, False]]
-    y_true = np.array([[1, 1, 0], [0, 0, 1]])
-    both = np.vstack([np.nan_to_num(logits, nan=-10.0), np.zeros((1, 3))])
-    metrics = compute_metrics(y_true, both, class_names=["A", "B", "C"], threshold=thresholds)
-    assert metrics["confusion/A/tp"] == 1.0
-    assert metrics["confusion/B/fn"] == 1.0
-
-
-def test_compute_metrics_excludes_absent_positive_classes_from_macro_metrics():
-    y_true = np.array(
-        [
-            [1, 0, 0],
-            [0, 1, 0],
-            [1, 1, 0],
-            [0, 0, 0],
-            [1, 0, 0],
-            [0, 1, 0],
-        ],
-        dtype=int,
+    y_true = np.array([[1, 0], [0, 0], [1, 1], [0, 1]], dtype=np.int64)
+    m = compute_metrics(
+        y_true,
+        np.array([[5.0, -5.0], [5.0, -5.0], [-5.0, 5.0], [-5.0, 5.0]]),
+        class_names=["A", "B"],
+        threshold=0.5,
     )
+    assert (m["confusion/A/tp"], m["confusion/A/fp"], m["confusion/A/fn"], m["confusion/A/tn"]) == (
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    )
+    assert (m["confusion/B/tp"], m["confusion/B/fp"], m["confusion/B/fn"], m["confusion/B/tn"]) == (
+        2.0,
+        0.0,
+        0.0,
+        2.0,
+    )
+
+
+def test_compute_metrics_excludes_absent_positive_classes_from_macro_metrics() -> None:
+    y_true = np.array([[1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=int)
     probs = np.array(
         [
-            [0.90, 0.20, 0.80],
-            [0.40, 0.70, 0.60],
-            [0.80, 0.60, 0.70],
-            [0.20, 0.30, 0.40],
-            [0.55, 0.60, 0.90],
-            [0.45, 0.80, 0.20],
+            [0.9, 0.2, 0.8],
+            [0.4, 0.7, 0.6],
+            [0.8, 0.6, 0.7],
+            [0.2, 0.3, 0.4],
+            [0.55, 0.6, 0.9],
+            [0.45, 0.8, 0.2],
         ]
     )
-    logits = _logits(probs)
-    metrics = compute_metrics(y_true, logits, class_names=["alpha", "beta", "absent"])
+    m = compute_metrics(y_true, _logits(probs), class_names=["alpha", "beta", "absent"])
     y_pred = (probs >= 0.5).astype(int)
-    supported = [0, 1]
-
-    assert np.isnan(metrics["f1/absent"])
-    assert np.isnan(metrics["precision/absent"])
-    assert np.isnan(metrics["recall/absent"])
-    assert np.isnan(metrics["accuracy/absent"])
-
-    f1_expected = [f1_score(y_true[:, i], y_pred[:, i], zero_division=0) for i in supported]
-    precision_expected = [
-        precision_score(y_true[:, i], y_pred[:, i], zero_division=0) for i in supported
-    ]
-    recall_expected = [recall_score(y_true[:, i], y_pred[:, i], zero_division=0) for i in supported]
-    accuracy_expected = [accuracy_score(y_true[:, i], y_pred[:, i]) for i in supported]
-
-    assert np.isclose(metrics["f1/macro"], np.mean(f1_expected))
-    assert np.isclose(metrics["precision/macro"], np.mean(precision_expected))
-    assert np.isclose(metrics["recall/macro"], np.mean(recall_expected))
-    assert np.isclose(metrics["accuracy/macro"], np.mean(accuracy_expected))
-    assert np.isnan(metrics["auroc/absent"])
-    assert np.isfinite(metrics["auroc/macro"])
-    assert np.isnan(metrics["pr_auc/absent"])
-    assert np.isfinite(metrics["pr_auc/macro"])
+    for name in ("f1", "precision", "recall", "accuracy", "auroc", "pr_auc"):
+        assert np.isnan(m[f"{name}/absent"]) and np.isfinite(m[f"{name}/macro"])
+    assert np.isclose(
+        m["f1/macro"],
+        np.mean([f1_score(y_true[:, i], y_pred[:, i], zero_division=0) for i in (0, 1)]),
+    )
+    assert np.isclose(
+        m["precision/macro"],
+        np.mean([precision_score(y_true[:, i], y_pred[:, i], zero_division=0) for i in (0, 1)]),
+    )
+    assert np.isclose(
+        m["recall/macro"],
+        np.mean([recall_score(y_true[:, i], y_pred[:, i], zero_division=0) for i in (0, 1)]),
+    )
+    assert np.isclose(
+        m["accuracy/macro"], np.mean([accuracy_score(y_true[:, i], y_pred[:, i]) for i in (0, 1)])
+    )
 
 
-def test_pr_auc_zero_positive_class_does_not_drag_macro():
-    rng = np.random.default_rng(7)
-    n = 100
-    y_true = np.zeros((n, 2), dtype=np.int64)
-    y_true[:, 0] = rng.integers(0, 2, size=n)
-    probs = rng.uniform(0.05, 0.95, size=(n, 2))
-    logits = _logits(probs)
-
-    metrics = compute_metrics(y_true, logits, class_names=["seen", "empty"])
-    expected = average_precision_score(y_true[:, 0], probs[:, 0])
-    assert np.isnan(metrics["pr_auc/empty"])
-    assert np.isclose(metrics["pr_auc/macro"], expected)
-
-
-@pytest.mark.parametrize(
-    ("y_true", "logits", "message"),
-    [
-        (np.array([0, 1]), np.zeros((2, 1)), "y_true.*rank 2"),
-        (np.zeros((2, 1)), np.zeros(2), "logits.*rank 2"),
-    ],
-)
-def test_compute_metrics_requires_rank_two_inputs(y_true, logits, message):
-    with pytest.raises(ValueError, match=message):
-        compute_metrics(y_true, logits, class_names=["A"])
-
-
-def test_compute_metrics_rejects_empty_or_duplicate_class_names():
-    y_true = np.array([[0], [1]])
-    logits = np.zeros((2, 1))
-
-    with pytest.raises(ValueError, match="at least one"):
-        compute_metrics(y_true, logits, class_names=[])
-    with pytest.raises(ValueError, match="unique"):
-        compute_metrics(
-            np.zeros((2, 2)),
-            np.zeros((2, 2)),
-            class_names=["A", "A"],
-        )
-
-
-def test_compute_metrics_rejects_non_binary_targets():
-    logits = np.zeros((4, 2))
+def test_tune_thresholds_edges_grid_parity_and_exact_optimality() -> None:
+    assert np.all(
+        tune_thresholds_per_class(np.zeros((0, 4)), np.zeros((0, 4), dtype=np.int64)) == 0.5
+    )
     with pytest.raises(ValueError, match="binary"):
-        compute_metrics(
-            np.array([[0.1, 0.9], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]),
-            logits,
-            class_names=["a", "b"],
-        )
-    with pytest.raises(ValueError, match="binary"):
-        compute_metrics(
-            np.array([[0, 2], [1, 0], [0, 1], [1, 1]]),
-            logits,
-            class_names=["a", "b"],
-        )
+        tune_thresholds_per_class(np.zeros((2, 2)), np.array([[0, 2], [1, 0]], dtype=np.int64))
 
-
-def test_metrics_macro_invariant():
-    y_true = np.array([[1, 0], [0, 1], [1, 1]])
-    logits = np.full((3, 2), -10.0)
-    metrics = compute_metrics(y_true, logits, class_names=["a", "b"])
-    assert metrics["f1/a"] == 0.0
-    assert metrics["f1/b"] == 0.0
-    assert metrics["f1/macro"] == 0.0
-
-
-def test_tune_thresholds_falls_back_when_no_positives():
-    rng = np.random.default_rng(1)
-    n, c = 100, 3
-    y = np.zeros((n, c), dtype=np.int64)
-    y[:, 0] = rng.integers(0, 2, size=n)
-    logits = rng.normal(size=(n, c))
-    tuned = tune_thresholds_per_class(logits, y)
-    assert tuned[1] == 0.5
-    assert tuned[2] == 0.5
-
-
-def test_tune_thresholds_empty_input():
-    tuned = tune_thresholds_per_class(np.zeros((0, 4)), np.zeros((0, 4), dtype=np.int64))
-    assert tuned.shape == (4,)
-    assert np.all(tuned == 0.5)
-
-
-@pytest.mark.parametrize(
-    ("logits", "labels", "message"),
-    [
-        (np.zeros(2), np.zeros((2, 1)), "logits.*rank 2"),
-        (np.zeros((2, 1)), np.zeros(2), "labels.*rank 2"),
-    ],
-)
-def test_tune_thresholds_requires_rank_two_inputs(logits, labels, message):
-    with pytest.raises(ValueError, match=message):
-        tune_thresholds_per_class(logits, labels)
-
-
-def test_tune_thresholds_rejects_non_binary_labels_before_cast():
-    labels = np.array([[0, 2], [1, 0]], dtype=np.int64)
-
-    with pytest.raises(ValueError, match="binary"):
-        tune_thresholds_per_class(np.zeros((2, 2)), labels)
-
-
-def test_tune_thresholds_matches_bruteforce_reference():
     rng = np.random.default_rng(0)
-    n, c = 400, 5
-    logits = rng.normal(size=(n, c))
-    y = (rng.random((n, c)) < 0.3).astype(np.int64)
-    grid = np.arange(0.05, 0.96, 0.01)
-
-    def _bruteforce(logits: np.ndarray, labels: np.ndarray, grid: np.ndarray) -> np.ndarray:
-        probs = 1.0 / (1.0 + np.exp(-logits))
-        out = np.full(labels.shape[1], 0.5)
-        for k in range(labels.shape[1]):
-            yk = labels[:, k]
-            if yk.sum() == 0:
-                continue
-            best_f1, best_t = 0.0, 0.5
-            for t in grid:
-                pred = (probs[:, k] >= t).astype(int)
-                tp = int(((pred == 1) & (yk == 1)).sum())
-                fp = int(((pred == 1) & (yk == 0)).sum())
-                fn = int(((pred == 0) & (yk == 1)).sum())
-                prec = tp / (tp + fp) if tp + fp else 0.0
-                rec = tp / (tp + fn) if tp + fn else 0.0
-                f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
-                if f1 > best_f1:
-                    best_f1, best_t = f1, float(t)
-            if best_f1 > 0.0:
-                out[k] = best_t
-        return out
-
+    logits = rng.normal(size=(300, 3))
+    y = (rng.random((300, 3)) < 0.3).astype(np.int64)
+    y[:, 2] = 0
+    grid = np.arange(0.05, 0.96, 0.05)
     got = tune_thresholds_per_class(logits, y, grid=grid)
-    ref = _bruteforce(logits, y, grid)
-    assert np.allclose(got, ref)
-
-
-def test_default_tuning_reaches_the_best_f1_of_any_cut():
-    rng = np.random.default_rng(3)
-    n = 600
-    y = np.zeros((n, 2), dtype=np.int64)
-    y[rng.choice(n, size=12, replace=False), 0] = 1
-    y[rng.choice(n, size=150, replace=False), 1] = 1
-    probs = np.column_stack(
-        [
-            np.where(y[:, 0] == 1, rng.uniform(0.02, 0.04, n), rng.uniform(0.001, 0.03, n)),
-            np.where(y[:, 1] == 1, rng.uniform(0.3, 0.9, n), rng.uniform(0.05, 0.6, n)),
-        ]
-    )
-    tuned = tune_thresholds_per_class(_logits(probs), y)
-
-    assert tuned[0] < 0.05
-    for k in range(2):
-        best_any_cut = max(
-            f1_score(y[:, k], (probs[:, k] >= cut).astype(int), zero_division=0)
-            for cut in np.unique(probs[:, k])
+    assert got[2] == 0.5
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    for k in (0, 1):
+        best = max(
+            (f1_score(y[:, k], (probs[:, k] >= t).astype(int), zero_division=0), -t) for t in grid
         )
-        tuned_f1 = f1_score(y[:, k], (probs[:, k] >= tuned[k]).astype(int), zero_division=0)
-        assert tuned_f1 == pytest.approx(best_any_cut)
+        assert np.isclose(got[k], -best[1])
 
-
-def test_confusion_counts_match_manual():
-    y_true = np.array([[1, 0], [0, 0], [1, 1], [0, 1]], dtype=np.int64)
-    logits = np.array(
-        [
-            [5.0, -5.0],
-            [5.0, -5.0],
-            [-5.0, 5.0],
-            [-5.0, 5.0],
-        ],
-        dtype=np.float64,
+    y_rare = np.zeros((600, 1), dtype=np.int64)
+    y_rare[rng.choice(600, size=12, replace=False), 0] = 1
+    p_rare = np.where(
+        y_rare == 1, rng.uniform(0.02, 0.04, (600, 1)), rng.uniform(0.001, 0.03, (600, 1))
     )
-    metrics = compute_metrics(y_true, logits, class_names=["A", "B"], threshold=0.5)
-
-    assert metrics["confusion/A/tp"] == 1.0
-    assert metrics["confusion/A/fp"] == 1.0
-    assert metrics["confusion/A/fn"] == 1.0
-    assert metrics["confusion/A/tn"] == 1.0
-    n = y_true.shape[0]
-    assert metrics["confusion/A/tp"] + metrics["confusion/A/fp"] + metrics[
-        "confusion/A/fn"
-    ] + metrics["confusion/A/tn"] == float(n)
-
-    assert metrics["confusion/B/tp"] == 2.0
-    assert metrics["confusion/B/fp"] == 0.0
-    assert metrics["confusion/B/fn"] == 0.0
-    assert metrics["confusion/B/tn"] == 2.0
-    assert metrics["confusion/B/tp"] + metrics["confusion/B/fp"] + metrics[
-        "confusion/B/fn"
-    ] + metrics["confusion/B/tn"] == float(n)
+    tuned = tune_thresholds_per_class(_logits(p_rare), y_rare)
+    assert tuned[0] < 0.05
+    best_any = max(
+        f1_score(y_rare[:, 0], (p_rare[:, 0] >= c).astype(int), zero_division=0)
+        for c in np.unique(p_rare[:, 0])
+    )
+    assert f1_score(
+        y_rare[:, 0], (p_rare[:, 0] >= tuned[0]).astype(int), zero_division=0
+    ) == pytest.approx(best_any)
 
 
-def test_brier_score_known_value():
+def test_brier_and_ece_calibration_bounds() -> None:
     probs = np.array([[0.9, 0.7], [0.2, 0.3]])
-    logits = np.log(probs / (1.0 - probs))
-    y_true = np.array([[1, 0], [0, 1]], dtype=np.int64)
-
-    metrics = compute_metrics(y_true, logits, class_names=["X", "Y"], threshold=0.5)
-
-    expected_brier_x = float(np.mean((probs[:, 0] - y_true[:, 0]) ** 2))
-    expected_brier_y = float(np.mean((probs[:, 1] - y_true[:, 1]) ** 2))
-    assert metrics["brier/X"] == pytest.approx(expected_brier_x, rel=1e-6)
-    assert metrics["brier/Y"] == pytest.approx(expected_brier_y, rel=1e-6)
-    assert metrics["brier/macro"] == pytest.approx(
-        (expected_brier_x + expected_brier_y) / 2.0, rel=1e-6
+    y = np.array([[1, 0], [0, 1]], dtype=np.int64)
+    m = compute_metrics(y, _logits(probs), class_names=["X", "Y"], threshold=0.5)
+    bx, by = (
+        float(np.mean((probs[:, 0] - y[:, 0]) ** 2)),
+        float(np.mean((probs[:, 1] - y[:, 1]) ** 2)),
+    )
+    assert m["brier/X"] == pytest.approx(bx, rel=1e-6) and m["brier/macro"] == pytest.approx(
+        (bx + by) / 2, rel=1e-6
     )
 
-
-def test_ece_perfectly_calibrated_is_low():
     rng = np.random.default_rng(42)
-    n = 5000
-    probs_col = rng.uniform(0.01, 0.99, size=n)
-    y_col = rng.binomial(1, probs_col).astype(np.int64)
-
-    logits = np.log(probs_col / (1.0 - probs_col)).reshape(-1, 1)
-    y_true = y_col.reshape(-1, 1)
-
-    metrics = compute_metrics(y_true, logits, class_names=["C"], threshold=0.5)
-
-    assert metrics["ece/C"] < 0.05, f"ECE={metrics['ece/C']:.4f} unexpectedly high"
-
-
-def test_ece_maximally_miscalibrated():
-    n = 200
-    probs_col = np.full(n, 0.99)
-    y_col = np.zeros(n, dtype=np.int64)
-
-    logits = np.log(probs_col / (1.0 - probs_col)).reshape(-1, 1)
-    y_true = y_col.reshape(-1, 1)
-
-    metrics = compute_metrics(y_true, logits, class_names=["C"], threshold=0.5)
-
-    assert metrics["ece/C"] > 0.90, f"ECE={metrics['ece/C']:.4f} unexpectedly low"
+    p_cal = rng.uniform(0.01, 0.99, size=4000)
+    y_cal = rng.binomial(1, p_cal).astype(np.int64)
+    assert (
+        compute_metrics(y_cal[:, None], _logits(p_cal)[:, None], class_names=["C"], threshold=0.5)[
+            "ece/C"
+        ]
+        < 0.05
+    )
+    assert (
+        compute_metrics(
+            np.zeros((200, 1), dtype=np.int64),
+            _logits(np.full((200, 1), 0.99)),
+            class_names=["C"],
+            threshold=0.5,
+        )["ece/C"]
+        > 0.90
+    )

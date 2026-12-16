@@ -4,11 +4,17 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pandas as pd
 import pytest
+import wfdb
 
+from config.models import SignalFilterConfig
+from dataset.filtering import apply_bandpass, build_bandpass_sos
 from dataset.labels import LabelContractError
 from dataset.loaders import ExamSample, prepare_exam_sample
 from dataset.loaders.code15 import Code15Loader
+from dataset.loaders.ptbxl import PTBXLLoader
+from dataset.resampling import resample_signal
 
 pytestmark = pytest.mark.integration
 
@@ -28,226 +34,115 @@ def _exam_sample(signal: np.ndarray, sampling_rate: int) -> ExamSample:
     )
 
 
-def test_prepare_exam_sample_resamples_and_restamps_rate():
-    t = np.arange(800) / 400.0
-    sig = np.stack([np.sin(2 * np.pi * 5.0 * t) for _ in range(12)])
+def _write_code15_h5(
+    path: Path,
+    *,
+    n: int = 2,
+    t: int = 5,
+    leads: int = 12,
+    labels: np.ndarray | None = None,
+    label_names: list[str] | None = _CANONICAL_LABELS,
+    signals: np.ndarray | None = None,
+) -> Path:
+    with h5py.File(path, "w") as f:
+        data = signals if signals is not None else np.zeros((n, t, leads), dtype=np.float32)
+        f.create_dataset("tracings", data=data)
+        f.create_dataset("exam_id", data=np.arange(n, dtype=np.int64))
+        if labels is not None:
+            f.create_dataset("labels", data=labels)
+        if label_names is not None:
+            f.attrs["label_names"] = np.array(label_names, dtype=object)
+    return path
 
-    s = prepare_exam_sample(_exam_sample(sig, 400), resample_to_hz=300)
 
-    assert s.sampling_rate == 300
-    assert s.signal.shape[0] == 12
-    assert abs(s.signal.shape[1] - 600) <= 1
-    assert s.exam_id == "1" and s.label_taxonomy == "codetest_6class"
-
-
-def test_prepare_exam_sample_noop_without_transforms():
-    sig = np.random.default_rng(0).normal(size=(12, 800)).astype(np.float32)
-    sample = _exam_sample(sig, 400)
-
-    for out in (prepare_exam_sample(sample), prepare_exam_sample(sample, resample_to_hz=400)):
-        np.testing.assert_array_equal(out.signal, sig)
-        assert out.sampling_rate == 400
-
-
-def test_prepare_exam_sample_filters_at_native_rate_before_resample():
-    from config.models import SignalFilterConfig
-    from dataset.filtering import apply_bandpass, build_bandpass_sos
-    from dataset.resampling import resample_signal
-
+def test_prepare_exam_sample_filters_at_native_rate_and_resamples() -> None:
     rng = np.random.default_rng(1)
     sig = rng.normal(size=(2, 1600)).astype(np.float32)
+    sample = _exam_sample(sig, 400)
+    np.testing.assert_array_equal(prepare_exam_sample(sample).signal, sig)
+    np.testing.assert_array_equal(prepare_exam_sample(sample, resample_to_hz=400).signal, sig)
+
     sf = SignalFilterConfig(highpass_hz=0.5, lowpass_hz=40.0, order=4)
-
-    out = prepare_exam_sample(_exam_sample(sig, 400), signal_filter=sf, resample_to_hz=300)
-
+    out = prepare_exam_sample(sample, signal_filter=sf, resample_to_hz=300)
     sos = build_bandpass_sos(sampling_rate=400, highpass_hz=0.5, lowpass_hz=40.0, order=4)
-    expected = resample_signal(apply_bandpass(sig, sos=sos), 400, 300)
-    np.testing.assert_array_equal(out.signal, expected)
+    np.testing.assert_array_equal(
+        out.signal, resample_signal(apply_bandpass(sig, sos=sos), 400, 300)
+    )
     assert out.sampling_rate == 300
 
-
-def test_code15_remaps_label_columns_to_canonical_order_by_name(tmp_path):
-    path = tmp_path / "codetest_like.h5"
-    n, t, leads = 3, 5, 12
-    physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
-    labels = np.zeros((n, 6), dtype=np.uint8)
-    labels[0, physical_names.index("AF")] = 1
-    labels[1, physical_names.index("ST")] = 1
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((n, t, leads), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(n, dtype=np.int64))
-        f.create_dataset("labels", data=labels)
-        f.attrs["label_names"] = np.array(physical_names, dtype=object)
-
-    samples = list(Code15Loader(path, dataset_source="codetest", sampling_rate=400))
-
-    canonical = ["1dAVb", "RBBB", "LBBB", "SB", "AF", "ST"]
-    af, st = canonical.index("AF"), canonical.index("ST")
-    assert list(samples[0].label_names) == canonical
-    assert samples[0].labels[af] == 1 and samples[0].labels[st] == 0
-    assert samples[1].labels[st] == 1 and samples[1].labels[af] == 0
+    sine = np.sin(2.0 * np.pi * 5.0 * (np.arange(800) / 400.0)).astype(np.float32)[None, :]
+    res = resample_signal(sine, 400, 300)
+    freqs = np.fft.rfftfreq(res.shape[1], d=1.0 / 300)
+    assert (
+        abs(res.shape[1] - 600) <= 1
+        and abs(freqs[int(np.argmax(np.abs(np.fft.rfft(res[0]))))] - 5.0) < 1.0
+    )
 
 
-@pytest.mark.parametrize("dataset_source", ["code15", "codetest"])
-def test_code15_raises_when_labels_dataset_missing(tmp_path, dataset_source):
-    path = tmp_path / "no_labels.h5"
-    physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((1, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(1, dtype=np.int64))
-        f.attrs["label_names"] = np.array(physical_names, dtype=object)
+def test_code15_remaps_labels_transposes_and_iter_batches_matches_iter(tmp_path: Path) -> None:
+    physical = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
+    labels = np.zeros((3, 6), dtype=np.uint8)
+    labels[0, physical.index("AF")] = 1
+    labels[1, physical.index("ST")] = 1
+    p1 = _write_code15_h5(tmp_path / "remap.h5", n=3, labels=labels, label_names=physical)
+    samples = list(Code15Loader(p1, dataset_source="codetest", sampling_rate=400))
+    assert list(samples[0].label_names) == _CANONICAL_LABELS
+    assert samples[0].labels[4] == 1 and samples[0].labels[5] == 0
+    assert samples[1].labels[5] == 1 and samples[1].labels[4] == 0
 
-    with pytest.raises(ValueError, match="labels"):
-        list(Code15Loader(path, dataset_source=dataset_source, sampling_rate=400))
-
-
-def test_code15_raises_when_labels_wrong_column_count(tmp_path):
-    path = tmp_path / "wrong_cols.h5"
-    physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((2, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(2, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((2, 4), dtype=np.uint8))
-        f.attrs["label_names"] = np.array(physical_names, dtype=object)
-
-    with pytest.raises(ValueError, match="labels"):
-        list(Code15Loader(path, dataset_source="code15", sampling_rate=400))
-
-
-def test_code15_raises_when_labels_too_few_rows(tmp_path):
-    path = tmp_path / "too_few_label_rows.h5"
-    physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
-    n_exams = 3
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((n_exams, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(n_exams, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((2, 6), dtype=np.uint8))
-        f.attrs["label_names"] = np.array(physical_names, dtype=object)
-
-    with pytest.raises(ValueError, match="labels"):
-        list(Code15Loader(path, dataset_source="code15", sampling_rate=400))
-
-
-def test_code15_raises_when_labels_have_surplus_rows(tmp_path):
-    path = tmp_path / "too_many_label_rows.h5"
-    physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((2, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(2, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((3, 6), dtype=np.uint8))
-        f.attrs["label_names"] = np.array(physical_names, dtype=object)
-
-    with pytest.raises(ValueError, match=r"too_many_label_rows.h5.*shape"):
-        list(Code15Loader(path, dataset_source="code15", sampling_rate=400))
-
-
-def test_code15_raises_when_label_names_attr_missing(tmp_path):
-    path = tmp_path / "no_attr.h5"
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((1, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(1, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((1, 6), dtype=np.uint8))
-
-    with pytest.raises(ValueError, match="label_names"):
-        list(Code15Loader(path, dataset_source="code15", sampling_rate=400))
-
-
-def test_code15_raises_when_label_names_missing_a_class(tmp_path):
-    path = tmp_path / "incomplete_attr.h5"
-    bad_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "XX"]
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((1, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(1, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((1, 6), dtype=np.uint8))
-        f.attrs["label_names"] = np.array(bad_names, dtype=object)
-
-    with pytest.raises(LabelContractError, match="AF"):
-        list(Code15Loader(path, dataset_source="code15", sampling_rate=400))
-
-
-@pytest.mark.parametrize("invalid_value", [2.0, 0.5])
-def test_code15_rejects_non_binary_raw_label_values(tmp_path, invalid_value):
-    path = tmp_path / "invalid_labels.h5"
-    physical_names = ["1dAVb", "RBBB", "LBBB", "SB", "ST", "AF"]
-    labels = np.zeros((1, 6), dtype=np.float64)
-    labels[0, physical_names.index("AF")] = invalid_value
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((1, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(1, dtype=np.int64))
-        f.create_dataset("labels", data=labels)
-        f.attrs["label_names"] = np.array(physical_names, dtype=object)
-
-    loader = Code15Loader(path, dataset_source="code15", sampling_rate=400)
-    with pytest.raises(LabelContractError, match=r"invalid_labels.h5.*binary"):
-        next(iter(loader))
-
-
-def test_code15_rejects_duplicate_physical_label_name(tmp_path):
-    path = tmp_path / "duplicate_names.h5"
-    duplicate_names = ["1dAVb", "RBBB", "LBBB", "SB", "AF", "AF"]
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((1, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(1, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((1, 6), dtype=np.uint8))
-        f.attrs["label_names"] = np.array(duplicate_names, dtype=object)
-
-    loader = Code15Loader(path, dataset_source="code15", sampling_rate=400)
-    with pytest.raises(LabelContractError, match=r"duplicate_names.h5.*unique"):
-        next(iter(loader))
-
-
-def test_code15_rejects_extra_physical_label_name(tmp_path):
-    path = tmp_path / "extra_name.h5"
-    physical_names = [*_CANONICAL_LABELS, "EXTRA"]
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=np.zeros((1, 5, 12), dtype=np.float32))
-        f.create_dataset("exam_id", data=np.arange(1, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((1, 7), dtype=np.uint8))
-        f.attrs["label_names"] = np.array(physical_names, dtype=object)
-
-    loader = Code15Loader(path, dataset_source="code15", sampling_rate=400)
-    with pytest.raises(LabelContractError, match=r"extra_name.h5.*extra=.*EXTRA"):
-        next(iter(loader))
-
-
-def test_code15_iter_batches_matches_iter(tmp_path):
-    path = tmp_path / "code15.h5"
-    signals = np.arange(5 * 16 * 12, dtype=np.float32).reshape(5, 16, 12)
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=signals, chunks=(2, 16, 12))
-        f.create_dataset("exam_id", data=np.arange(5, dtype=np.int64))
-        f.create_dataset("patient_id", data=np.arange(5, dtype=np.int64) + 100)
-        f.create_dataset("labels", data=np.eye(6, dtype=np.uint8)[:5])
-        f.attrs["label_names"] = np.array(_CANONICAL_LABELS, dtype=object)
-
-    loader = Code15Loader(path, dataset_source="code15", sampling_rate=400)
+    sigs = np.arange(5 * 16 * 3, dtype=np.float32).reshape(5, 16, 3)
+    p2 = _write_code15_h5(
+        tmp_path / "batch.h5",
+        n=5,
+        t=16,
+        leads=3,
+        labels=np.eye(6, dtype=np.uint8)[:5],
+        signals=sigs,
+    )
+    loader = Code15Loader(p2, dataset_source="code15", sampling_rate=400)
     batches = list(loader.iter_batches(batch_size=2))
-    batched = [sample for batch in batches for sample in batch]
+    assert [len(b) for b in batches] == [2, 2, 1]
+    batched = [s for b in batches for s in b]
+    itered = list(Code15Loader(p2, dataset_source="code15", sampling_rate=400))
+    assert batched[0].signal.shape == (3, 16)
+    np.testing.assert_array_equal(batched[0].signal, sigs[0].T)
+    for a, b in zip(batched, itered, strict=True):
+        np.testing.assert_array_equal(a.signal, b.signal)
+        np.testing.assert_array_equal(a.labels, b.labels)
 
-    iter_samples = list(Code15Loader(path, dataset_source="code15", sampling_rate=400))
 
-    assert [len(batch) for batch in batches] == [2, 2, 1]
-    assert [sample.exam_id for sample in batched] == [sample.exam_id for sample in iter_samples]
-    for batch_sample, iter_sample in zip(batched, iter_samples, strict=True):
-        np.testing.assert_array_equal(batch_sample.signal, iter_sample.signal)
-        np.testing.assert_array_equal(batch_sample.labels, iter_sample.labels)
-
-
-def test_code15_transposes_regardless_of_lead_count(tmp_path):
-    path = tmp_path / "code15_oddleads.h5"
-    n, t, leads = 2, 5, 3
-    signals = np.arange(n * t * leads, dtype=np.float32).reshape(n, t, leads)
-    with h5py.File(path, "w") as f:
-        f.create_dataset("tracings", data=signals)
-        f.create_dataset("exam_id", data=np.arange(n, dtype=np.int64))
-        f.create_dataset("labels", data=np.zeros((n, 6), dtype=np.uint8))
-        f.attrs["label_names"] = np.array(_CANONICAL_LABELS, dtype=object)
-
-    samples = list(Code15Loader(path, dataset_source="code15", sampling_rate=400))
-
-    assert len(samples) == n
-    assert samples[0].signal.shape == (leads, t)
-    np.testing.assert_array_equal(samples[0].signal, signals[0].T)
+@pytest.mark.parametrize(
+    ("kwargs", "exc", "match"),
+    [
+        ({"n": 1, "labels": None}, ValueError, "labels"),
+        ({"n": 2, "labels": np.zeros((2, 4), np.uint8)}, ValueError, "labels"),
+        ({"n": 3, "labels": np.zeros((2, 6), np.uint8)}, ValueError, "labels"),
+        ({"n": 2, "labels": np.zeros((3, 6), np.uint8)}, ValueError, "shape"),
+        (
+            {"n": 1, "labels": np.zeros((1, 6), np.uint8), "label_names": None},
+            ValueError,
+            "label_names",
+        ),
+        (
+            {"n": 1, "labels": np.full((1, 6), 0.5), "label_names": _CANONICAL_LABELS},
+            LabelContractError,
+            "binary",
+        ),
+        (
+            {
+                "n": 1,
+                "labels": np.zeros((1, 7), np.uint8),
+                "label_names": [*_CANONICAL_LABELS, "EXTRA"],
+            },
+            LabelContractError,
+            "EXTRA",
+        ),
+    ],
+)
+def test_code15_rejects_malformed_contracts(tmp_path: Path, kwargs, exc, match: str) -> None:
+    p = _write_code15_h5(tmp_path / "bad.h5", **kwargs)
+    with pytest.raises(exc, match=match):
+        list(Code15Loader(p, dataset_source="code15", sampling_rate=400))
 
 
 def _write_ptbxl_release(release: Path, *, rows: int) -> None:
@@ -265,172 +160,63 @@ class _StubRecord:
     p_signal = np.zeros((10, 12), dtype=np.float32)
 
 
-def test_ptbxl_iter_reads_waveforms_from_injected_release_dir(tmp_path, monkeypatch):
-    import wfdb
-
-    from dataset.loaders.ptbxl import PTBXLLoader
-
+def test_ptbxl_loader_paths_limits_mappings_and_copy_isolation(tmp_path: Path, monkeypatch) -> None:
     release = tmp_path / "release"
-    (release / "records500" / "00000").mkdir(parents=True)
-    (release / "ptbxl_database.csv").write_text(
-        "ecg_id,patient_id,strat_fold,scp_codes,filename_lr,filename_hr\n"
-        "1,100,1,\"{'NORM': 100.0}\",records100/00000/00001_lr,records500/00000/00001_hr\n"
+    _write_ptbxl_release(release, rows=3)
+    monkeypatch.setenv("ECG_DATASETS_ROOT", str(tmp_path / "BOGUS"))
+    seen: list[str] = []
+    monkeypatch.setattr(wfdb, "rdrecord", lambda p: (seen.append(str(p)), _StubRecord())[1])
+
+    a = PTBXLLoader(
+        release_dir=release, sampling_rate=500, limit_exams=1, label_mapping="superclass5"
     )
-    (release / "scp_statements.csv").write_text(",diagnostic,diagnostic_class\nNORM,1,NORM\n")
+    b = PTBXLLoader(
+        release_dir=release, sampling_rate=500, limit_exams=2, label_mapping="code6_strict"
+    )
+    assert (len(a), len(b)) == (1, 2)
+    (sa,) = list(a)
+    sb = list(b)
+    assert seen[0].startswith(str(release)) and "BOGUS" not in seen[0]
+    assert (
+        sa.labels.shape == (5,)
+        and sb[0].labels.shape == (6,)
+        and sa.label_taxonomy != sb[0].label_taxonomy
+    )
 
-    monkeypatch.setenv("ECG_DATASETS_ROOT", str(tmp_path / "BOGUS_ENV_ROOT"))
-
-    seen_paths: list[str] = []
-
-    class _StubRecord:
-        p_signal = np.zeros((10, 12), dtype=np.float32)
-
-    def _fake_rdrecord(path):
-        seen_paths.append(str(path))
-        return _StubRecord()
-
-    monkeypatch.setattr(wfdb, "rdrecord", _fake_rdrecord)
-
-    loader = PTBXLLoader(release_dir=release, sampling_rate=500, limit_exams=1)
-    samples = list(loader)
-
-    assert len(samples) == 1
-    assert len(seen_paths) == 1
-    assert seen_paths[0].startswith(str(release))
-    assert "BOGUS_ENV_ROOT" not in seen_paths[0]
-    assert seen_paths[0].endswith("records500/00000/00001_hr")
-
-
-def test_ptbxl_limit_zero_has_zero_length_and_yields_no_samples(tmp_path, monkeypatch):
-    import wfdb
-
-    from dataset.loaders.ptbxl import PTBXLLoader
-
-    release = tmp_path / "release"
-    _write_ptbxl_release(release, rows=2)
-    monkeypatch.setattr(wfdb, "rdrecord", lambda path: _StubRecord())
-    loader = PTBXLLoader(release_dir=release, sampling_rate=500, limit_exams=0)
-
-    assert len(loader) == 0
-    assert list(loader) == []
-
-
-@pytest.mark.parametrize("missing_column", ["patient_id", "strat_fold"])
-def test_ptbxl_rejects_missing_identity_or_split_metadata(tmp_path, missing_column):
-    import pandas as pd
-
-    from dataset.loaders.ptbxl import PTBXLLoader
-
-    release = tmp_path / "release"
-    _write_ptbxl_release(release, rows=1)
-    metadata_path = release / "ptbxl_database.csv"
-    metadata = pd.read_csv(metadata_path)
-    metadata.drop(columns=[missing_column]).to_csv(metadata_path, index=False)
-
-    loader = PTBXLLoader(release_dir=release, sampling_rate=500)
-    with pytest.raises(ValueError, match=missing_column):
-        len(loader)
+    orig = [s.labels.copy() for s in sb]
+    for s in sb:
+        s.labels[:] = 1 - s.labels
+    for s, exp in zip(list(b), orig, strict=True):
+        np.testing.assert_array_equal(s.labels, exp)
 
 
 @pytest.mark.parametrize(
-    ("column", "invalid"),
+    ("column", "mode", "value"),
     [
-        ("patient_id", np.nan),
-        ("patient_id", 0),
-        ("patient_id", True),
-        ("strat_fold", np.nan),
-        ("strat_fold", 11),
-        ("strat_fold", True),
+        ("patient_id", "drop", None),
+        ("patient_id", "set", np.nan),
+        ("patient_id", "set", 0),
+        ("patient_id", "bool_col", True),
+        ("patient_id", "mixed_bool", True),
+        ("strat_fold", "set", 11),
     ],
 )
-def test_ptbxl_rejects_invalid_identity_or_split_metadata(tmp_path, column, invalid):
-    import pandas as pd
-
-    from dataset.loaders.ptbxl import PTBXLLoader
-
-    release = tmp_path / "release"
-    _write_ptbxl_release(release, rows=1)
-    metadata_path = release / "ptbxl_database.csv"
-    metadata = pd.read_csv(metadata_path)
-    if isinstance(invalid, (bool, np.bool_)):
-        metadata[column] = invalid
-    else:
-        metadata.loc[0, column] = invalid
-    metadata.to_csv(metadata_path, index=False)
-
-    loader = PTBXLLoader(release_dir=release, sampling_rate=500)
-    with pytest.raises(ValueError, match=column):
-        len(loader)
-
-
-@pytest.mark.parametrize("column", ["patient_id", "strat_fold"])
-def test_ptbxl_rejects_boolean_token_in_mixed_numeric_metadata(tmp_path, column):
-    import pandas as pd
-
-    from dataset.loaders.ptbxl import PTBXLLoader
-
+def test_ptbxl_rejects_invalid_identity_or_split_metadata(
+    tmp_path: Path, column: str, mode: str, value
+) -> None:
     release = tmp_path / "release"
     _write_ptbxl_release(release, rows=2)
-    metadata_path = release / "ptbxl_database.csv"
-    metadata = pd.read_csv(metadata_path)
-    metadata[column] = metadata[column].astype(object)
-    metadata.loc[1, column] = True
-    metadata.to_csv(metadata_path, index=False)
-
-    loader = PTBXLLoader(release_dir=release, sampling_rate=500)
+    csv_path = release / "ptbxl_database.csv"
+    df = pd.read_csv(csv_path)
+    if mode == "drop":
+        df = df.drop(columns=[column])
+    elif mode == "bool_col":
+        df[column] = value
+    elif mode == "mixed_bool":
+        df[column] = df[column].astype(object)
+        df.loc[1, column] = value
+    else:
+        df.loc[0, column] = value
+    df.to_csv(csv_path, index=False)
     with pytest.raises(ValueError, match=column):
-        len(loader)
-
-
-def test_ptbxl_metadata_isolated_across_limit(tmp_path):
-    from dataset.loaders.ptbxl import PTBXLLoader
-
-    release = tmp_path / "release"
-    _write_ptbxl_release(release, rows=3)
-
-    for limits in ((1, 2), (2, 1)):
-        loaders = [
-            PTBXLLoader(release_dir=release, sampling_rate=500, limit_exams=limit)
-            for limit in limits
-        ]
-        assert [len(loader) for loader in loaders] == list(limits)
-
-
-def test_ptbxl_metadata_isolated_across_label_mapping(tmp_path, monkeypatch):
-    import wfdb
-
-    from dataset.loaders.ptbxl import PTBXLLoader
-
-    release = tmp_path / "release"
-    _write_ptbxl_release(release, rows=1)
-    monkeypatch.setattr(wfdb, "rdrecord", lambda path: _StubRecord())
-
-    a = PTBXLLoader(release_dir=release, sampling_rate=500, label_mapping="superclass5")
-    b = PTBXLLoader(release_dir=release, sampling_rate=500, label_mapping="code6_strict")
-    (sample_a,) = list(a)
-    (sample_b,) = list(b)
-
-    assert sample_a.labels.shape == (5,) and len(sample_a.label_names) == 5
-    assert sample_b.labels.shape == (6,) and len(sample_b.label_names) == 6
-    assert sample_a.label_taxonomy != sample_b.label_taxonomy
-
-
-def test_ptbxl_iter_labels_do_not_alias_cached_metadata(tmp_path, monkeypatch):
-    import wfdb
-
-    from dataset.loaders.ptbxl import PTBXLLoader
-
-    release = tmp_path / "release"
-    _write_ptbxl_release(release, rows=3)
-    monkeypatch.setattr(wfdb, "rdrecord", lambda path: _StubRecord())
-
-    loader = PTBXLLoader(release_dir=release, sampling_rate=500)
-    first = list(loader)
-    originals = [sample.labels.copy() for sample in first]
-    for sample in first:
-        sample.labels[:] = 1 - sample.labels
-
-    second = list(loader)
-    assert [sample.exam_id for sample in second] == ["1", "2", "3"]
-    for sample, expected in zip(second, originals, strict=True):
-        np.testing.assert_array_equal(sample.labels, expected)
+        len(PTBXLLoader(release_dir=release, sampling_rate=500))

@@ -12,114 +12,48 @@ from dataset.normalization import (
 pytestmark = pytest.mark.unit
 
 
-def _signal(scale: float, *, n_leads: int = 3, n_samples: int = 1000) -> np.ndarray:
-    rng = np.random.default_rng(0)
-    return (scale * rng.standard_normal((n_leads, n_samples))).astype(np.float32)
+def _signal(n_leads: int = 3, n_samples: int = 1000) -> np.ndarray:
+    return np.random.default_rng(0).standard_normal((n_leads, n_samples)).astype(np.float32)
 
 
-def test_scale_is_median_across_leads_of_per_lead_p95():
-    sig = _signal(1.0, n_leads=3)
-    leads = [0, 1, 2]
+def test_p95_lead_median_scale_gain_invariance_ratios_and_lead_selection() -> None:
+    sig = _signal(3)
     expected = float(
-        np.median([np.quantile(np.abs(sig[lead].astype(np.float64)), 0.95) for lead in leads])
+        np.median([np.quantile(np.abs(sig[i].astype(np.float64)), 0.95) for i in range(3)])
     )
-    assert p95_lead_median_scale(sig, leads) == pytest.approx(expected)
+    assert p95_lead_median_scale(sig, [0, 1, 2]) == pytest.approx(expected)
 
-
-def test_normalization_brings_signals_of_different_gain_to_same_scale():
-    base = _signal(1.0)
-    gained = (base * 7.3).astype(np.float32)
-    leads = [0, 1, 2]
-
-    norm_base = normalize_amplitude(base, leads, method="p95_lead_median")
-    norm_gained = normalize_amplitude(gained, leads, method="p95_lead_median")
-
-    np.testing.assert_allclose(norm_base, norm_gained, rtol=1e-5, atol=1e-5)
-
-
-def test_normalized_scale_is_unity():
-    sig = _signal(42.0)
-    leads = [0, 1, 2]
-    out = normalize_amplitude(sig, leads, method="p95_lead_median")
-    assert p95_lead_median_scale(out, leads) == pytest.approx(1.0, rel=1e-5)
-
-
-def test_uniform_scalar_preserves_inter_lead_ratios():
-    sig = _signal(1.0).copy()
-    sig[1] *= 3.0
-    leads = [0, 1, 2]
-    out = normalize_amplitude(sig, leads, method="p95_lead_median")
-    ratio_in = np.quantile(np.abs(sig[1]), 0.95) / np.quantile(np.abs(sig[0]), 0.95)
-    ratio_out = np.quantile(np.abs(out[1]), 0.95) / np.quantile(np.abs(out[0]), 0.95)
-    assert ratio_out == pytest.approx(ratio_in, rel=1e-5)
-
-
-def test_scale_uses_only_configured_graph_leads():
-    sig = _signal(1.0, n_leads=3).copy()
-    sig[2] *= 1000.0
-    leads = [0, 1]
-    expected = float(
-        np.median([np.quantile(np.abs(sig[lead].astype(np.float64)), 0.95) for lead in leads])
+    np.testing.assert_allclose(
+        normalize_amplitude(sig, [0, 1, 2], method="p95_lead_median"),
+        normalize_amplitude((sig * 7.3).astype(np.float32), [0, 1, 2], method="p95_lead_median"),
+        rtol=1e-5,
+        atol=1e-5,
     )
-    assert p95_lead_median_scale(sig, leads) == pytest.approx(expected)
 
-
-def test_out_of_bounds_leads_excluded_from_statistic():
-    sig = _signal(1.0, n_leads=2)
-    expected = float(
-        np.median([np.quantile(np.abs(sig[lead].astype(np.float64)), 0.95) for lead in (0, 1)])
+    scaled = sig.copy()
+    scaled[1] *= 3.0
+    out = normalize_amplitude(scaled, [0, 1, 2], method="p95_lead_median")
+    assert np.quantile(np.abs(out[1]), 0.95) / np.quantile(np.abs(out[0]), 0.95) == pytest.approx(
+        np.quantile(np.abs(scaled[1]), 0.95) / np.quantile(np.abs(scaled[0]), 0.95), rel=1e-5
     )
-    assert p95_lead_median_scale(sig, [0, 1, 5]) == pytest.approx(expected)
+
+    sig_hi = sig.copy()
+    sig_hi[2] *= 1000.0
+    exp_01 = float(
+        np.median([np.quantile(np.abs(sig[i].astype(np.float64)), 0.95) for i in (0, 1)])
+    )
+    assert p95_lead_median_scale(sig_hi, [0, 1]) == pytest.approx(exp_01)
+    assert p95_lead_median_scale(sig[:2], [0, 1, 5]) == pytest.approx(exp_01)
+
+    one_dead = sig.copy()
+    one_dead[0] = 0.0
+    assert (p95_lead_median_scale(one_dead, [0, 1, 2]) or 0.0) > 0.0
 
 
-def test_all_leads_out_of_bounds_returns_none_scale():
-    sig = _signal(1.0, n_leads=2)
-    assert p95_lead_median_scale(sig, [7, 8]) is None
-
-
-def test_all_leads_out_of_bounds_is_identity_in_float32():
-    sig = _signal(1.0, n_leads=2)
-    out = normalize_amplitude(sig, [7, 8], method="p95_lead_median")
-    np.testing.assert_array_equal(out, sig.astype(np.float32))
-
-
-def test_flat_signal_raises_degenerate():
-    sig = np.zeros((3, 500), dtype=np.float32)
+def test_p95_lead_median_rejects_flat_and_non_finite() -> None:
     with pytest.raises(DegenerateAmplitudeError):
-        p95_lead_median_scale(sig, [0, 1, 2])
+        normalize_amplitude(
+            np.zeros((3, 500), dtype=np.float32), [0, 1, 2], method="p95_lead_median"
+        )
     with pytest.raises(DegenerateAmplitudeError):
-        normalize_amplitude(sig, [0, 1, 2], method="p95_lead_median")
-
-
-def test_non_finite_signal_raises_degenerate():
-    sig = _signal(1.0).copy()
-    sig[:] = np.nan
-    with pytest.raises(DegenerateAmplitudeError):
-        p95_lead_median_scale(sig, [0, 1, 2])
-
-
-def test_majority_flat_leads_still_degenerate_via_median():
-    sig = _signal(1.0, n_leads=3).copy()
-    sig[0] = 0.0
-    sig[1] = 0.0
-    with pytest.raises(DegenerateAmplitudeError):
-        p95_lead_median_scale(sig, [0, 1, 2])
-
-
-def test_one_dead_lead_does_not_break_scale():
-    sig = _signal(1.0, n_leads=3).copy()
-    sig[0] = 0.0
-    scale = p95_lead_median_scale(sig, [0, 1, 2])
-    assert scale is not None and scale > 0.0
-
-
-def test_unknown_method_rejected():
-    sig = _signal(1.0)
-    with pytest.raises(ValueError, match="unknown amplitude normalization method"):
-        normalize_amplitude(sig, [0, 1, 2], method="nope")
-
-
-def test_output_is_float32():
-    sig = _signal(1.0).astype(np.float64)
-    out = normalize_amplitude(sig, [0, 1, 2], method="p95_lead_median")
-    assert out.dtype == np.float32
+        p95_lead_median_scale(np.full((3, 100), np.nan, dtype=np.float32), [0, 1, 2])

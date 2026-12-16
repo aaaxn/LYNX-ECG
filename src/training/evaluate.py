@@ -91,13 +91,7 @@ def evaluate_loader(
     thresholds: ThresholdPolicy = 0.5,
     desc: str = "eval",
 ) -> EvalReport:
-    """Gather predictions (DDP-aware), resolve per-class thresholds, score.
-
-    ``thresholds`` is a fixed scalar, the sentinel ``"tune_f1"`` (tune per-class
-    F1-optimal cutoffs on this loader's gathered data), or an explicit ``[C]``
-    array. An empty loader yields an empty metric dict while still returning a
-    valid ``avg_loss`` and the resolved thresholds.
-    """
+    """Gather predictions (DDP-aware), resolve per-class thresholds, score."""
     preds = gather_predictions(model, loader, device, num_classes=len(class_names), desc=desc)
     resolved = _resolve_thresholds(thresholds, preds, len(class_names))
     if preds.logits.shape[0] == 0:
@@ -117,12 +111,7 @@ def evaluate_test(
     device: torch.device,
     out_json: Path | None = None,
 ) -> dict[str, float]:
-    """Load ``ckpt_path`` (typically ``best_f1_val.pt``) into ``model`` and evaluate the test split.
-
-    The test split uses the per-class thresholds that the checkpoint tuned on
-    the val split. The checkpoint must carry valid cutoffs and an exactly
-    matching class-name order.
-    """
+    """Load ``ckpt_path`` (typically ``best_f1_val.pt``) into ``model`` and evaluate the test split."""
     state = load_checkpoint(ckpt_path)
     epoch = require_checkpoint_epoch(state, label=f"checkpoint {ckpt_path}")
     base_model = load_model_state(model, state)

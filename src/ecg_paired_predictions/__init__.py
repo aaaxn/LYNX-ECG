@@ -21,20 +21,12 @@ _MEMBERS = frozenset(
     ("ids", "labels", "y_true", "models", "seeds", "y_prob", "thresholds", "metadata_json")
 )
 _METADATA_KEYS = frozenset(("dataset", "models", "seeds", "sources"))
-_SOURCE_KEYS = frozenset(("model", "seed", "kind", "provenance"))
+_SOURCE_KEYS = frozenset(("model", "seed", "kind"))
 
 
 @dataclass(frozen=True)
 class PairedPredictionCohort:
-    """Predictions from multiple models and seeds on one exact exam cohort.
-
-    ``y_prob`` is shaped ``[models, seeds, exams, classes]``. Every model must
-    provide every listed seed.
-
-    ``thresholds`` is shaped ``[models, seeds, classes]``: the per-class
-    decision thresholds that each trained model tuned on the validation split.
-    Threshold metrics such as F1 use them; they never come from the cohort itself.
-    """
+    """Predictions from multiple models and seeds on one exact exam cohort."""
 
     dataset: str
     ids: np.ndarray
@@ -82,12 +74,7 @@ def _seed_vector(value: object) -> np.ndarray:
 
 
 def _require_string_keys(value: object, *, name: str) -> None:
-    """Reject non-string mapping keys anywhere beneath ``value``.
-
-    ``json.dumps`` silently coerces non-string keys (``{1: x}`` becomes
-    ``{"1": x}``), so a payload carrying one would not survive a write/reload
-    round-trip unchanged.
-    """
+    """Reject non-string mapping keys anywhere beneath ``value``."""
     if isinstance(value, dict):
         for key, item in value.items():
             if not isinstance(key, str):
@@ -125,14 +112,12 @@ def _validate_sources(
         model = source["model"]
         seed = source["seed"]
         kind = source["kind"]
-        provenance = source["provenance"]
         if not isinstance(model, str) or model not in models:
             raise ValueError(f"metadata.sources[{index}].model is not a cohort model")
         if isinstance(seed, bool) or not isinstance(seed, int) or seed not in seeds:
             raise ValueError(f"metadata.sources[{index}].seed is not a cohort seed")
         if not isinstance(kind, str) or not kind:
             raise ValueError(f"metadata.sources[{index}].kind must be a non-empty string")
-        _json_object(provenance, name=f"metadata.sources[{index}].provenance")
         observed.append((model, seed))
         validated.append(source)
 

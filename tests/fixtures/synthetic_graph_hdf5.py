@@ -1,78 +1,126 @@
 from __future__ import annotations
 
+import tempfile
 import zlib
+from collections import Counter
+from collections.abc import Sequence
+from itertools import batched
 from pathlib import Path
 
 import numpy as np
 
+from cli.build import BLOCK_EXAMS, _BlockWriter, _dataset_writer
 from config.models import DatasetConfig
-from dataset.hdf5_writer import DatasetWriter
-from dataset.records import ExamMetadata, GraphRecord
+from dataset.nvg_int import nvg_time_int_count_batch
+from dataset.pipeline import encode_block, save_compact_block
+from dataset.records import CompactExamBatch, ExamMetadata
+from dataset.report import BuildReport
 
 PTBXL_LABEL_NAMES = ("NORM", "MI", "STTC", "CD", "HYP")
 PTBXL_LABEL_TAXONOMY = "ptbxl_superclass_v1.0.3"
 
 
-def tiny_dataset_config(*, graph_leads: tuple[int, ...] = (0, 1)) -> DatasetConfig:
+def tiny_dataset_config(
+    *, graph_leads: tuple[int, ...] = (0, 1), sampling_rate: int = 500, target_nodes: int = 12
+) -> DatasetConfig:
     return DatasetConfig.model_validate(
         {
             "dataset_source": "ptbxl",
-            "source_variant": "500hz",
-            "sampling_rate": 500,
+            "source_variant": f"{sampling_rate}hz",
+            "sampling_rate": sampling_rate,
             "graph_leads": list(graph_leads),
-            "node_features": ["amplitude", "t_norm_beat"],
-            "node_reduction": {"method": "pip_anchored", "pip_anchored": {"target_nodes": 8}},
-            "graph": {
-                "type": "natural",
-                "edge_attr_names": ["delta_t", "delta_y"],
-                "temporal_edges": [],
-                "include_edge_type": False,
+            "node_reduction": {
+                "method": "vw_pip",
+                "vw_pip": {"target_nodes": target_nodes, "pip_steps": 3, "metric": "l2"},
             },
+            "rpeak_detection": {"method": "global_vcg", "post_r_fraction": 0.5},
         }
     )
 
 
-def make_beat_graph(
+def make_compact_exam(
     *,
     exam_id: str,
-    lead: int,
-    beat_index: int,
-    n_nodes: int = 8,
-    sampling_rate: float = 500.0,
-) -> GraphRecord:
-    rng = np.random.default_rng(seed=zlib.crc32(f"{exam_id}:{lead}:{beat_index}".encode()))
-    start = beat_index * 1000
-    end = start + 700
-    rpeak = start + 350
-    sample_indices = np.linspace(start, end, n_nodes).round().astype(np.int64)
-    sample_indices[0] = start
-    sample_indices[-1] = end
-    sample_indices = np.sort(np.unique(sample_indices))
-    n_nodes = sample_indices.size
-    node_t = ((sample_indices - start) / sampling_rate).astype(np.float32)
-    amplitude = rng.standard_normal(n_nodes).astype(np.float32)
-    t_norm = node_t / max(float(node_t[-1]), 1e-12)
-    node_x = np.column_stack([amplitude, t_norm]).astype(np.float32)
-    edges = [(i, i + 1) for i in range(n_nodes - 1)] + [(0, n_nodes - 1)]
-    edge_arr = np.asarray(edges, dtype=np.int64)
-    src = np.minimum(edge_arr[:, 0], edge_arr[:, 1])
-    dst = np.maximum(edge_arr[:, 0], edge_arr[:, 1])
-    edge_index = np.column_stack([src, dst]).T
-    return GraphRecord(
-        exam_id=exam_id,
-        lead=lead,
-        beat_index=beat_index,
-        boundary_type=0,
-        start_sample=start,
-        end_sample=end,
-        r_peak_sample=rpeak,
-        rpeak_polarity=1,
-        original_num_nodes=end - start + 1,
-        node_x=node_x,
-        node_t=node_t,
-        node_original_sample=sample_indices.astype(np.int64),
-        edge_index=edge_index,
+    n_leads: int = 2,
+    n_beats: int = 3,
+    n_nodes: int = 12,
+    quant_scale: int = 256,
+    lead_mask: int | None = None,
+) -> CompactExamBatch:
+    mask = ((1 << n_leads) - 1) if lead_mask is None else int(lead_mask)
+    active = [pos for pos in range(n_leads) if mask & (1 << pos)]
+    beat_start = np.array([b * 701 for b in range(n_beats)], dtype=np.uint32)
+    beat_end, beat_rpeak = beat_start + 700, beat_start + 350
+
+    t_parts, y_parts, counts = [], [], []
+    for pos in active:
+        for b in range(n_beats):
+            rng = np.random.default_rng(zlib.crc32(f"{exam_id}:{pos}:{b}".encode()))
+            t = np.linspace(0, 700, max(n_nodes - 1, 3)).round()
+            t[0], t[-1] = 0, 700
+            t = np.sort(np.unique(np.append(t, 350))).astype(np.uint16)
+            y_q = np.clip(np.rint(rng.standard_normal(t.size) * quant_scale), -32767, 32767).astype(
+                np.int16
+            )
+            t_parts.append(t)
+            y_parts.append(y_q)
+            counts.append(int(t.size))
+
+    t_all, y_all = (
+        np.concatenate(t_parts).astype(np.uint16),
+        np.concatenate(y_parts).astype(np.int16),
     )
+    graph_n_nodes = np.asarray(counts, dtype=np.uint16)
+    node_ptr = np.concatenate([[0], np.cumsum(graph_n_nodes, dtype=np.int64)])
+    n_edges = int(nvg_time_int_count_batch(t_all, y_all, node_ptr).sum())
+    polarity = np.zeros((1, n_leads), dtype=np.int8)
+    for pos in active:
+        polarity[0, pos] = 1
+    return CompactExamBatch(
+        n_exams=1,
+        exam_scale=np.array([1.0], dtype=np.float32),
+        exam_lead_mask=np.array([mask], dtype=np.uint16),
+        exam_lead_polarity=polarity,
+        exam_n_edges=np.array([n_edges], dtype=np.uint32),
+        beats_per_exam=np.array([n_beats], dtype=np.int64),
+        graphs_per_exam=np.array([len(counts)], dtype=np.int64),
+        nodes_per_exam=np.array([t_all.size], dtype=np.int64),
+        beat_start=beat_start,
+        beat_end=beat_end,
+        beat_rpeak=beat_rpeak,
+        graph_n_nodes=graph_n_nodes,
+        node_t_sample=t_all,
+        node_y_q=y_all,
+    )
+
+
+def write_exams(
+    path: Path, config: DatasetConfig, exams: Sequence[tuple[ExamMetadata, CompactExamBatch]]
+) -> Path:
+    first = exams[0][0]
+    with tempfile.TemporaryDirectory(prefix="ecg-fixture-") as scratch_dir:
+        scratch = Path(scratch_dir)
+        rep = BuildReport(
+            scratch / "reports", config=config, dataset_filename=path.name, hdf5_path=path
+        )
+        writer = _dataset_writer(path, config, first.label_taxonomy, first.label_names)
+        with rep, _BlockWriter(writer, rep) as bw:
+            for idx, block in enumerate(batched(exams, BLOCK_EXAMS)):
+                out = save_compact_block(
+                    scratch / f"block{idx:07d}",
+                    list(block),
+                    label_names=first.label_names,
+                    num_graph_leads=len(config.graph_leads),
+                    context=f"fixture block {idx}",
+                    skips=[],
+                    counts=Counter(),
+                    exams_skipped=0,
+                    limb_residuals=np.zeros(len(block)),
+                )
+                carries = bw.tables(out, idx, last_in_chunk=True)
+                bw.chunks(out, encode_block(out.directory, carries, config.build.compression))
+            bw.close()
+    return path
 
 
 def make_exam_metadata(
@@ -87,13 +135,13 @@ def make_exam_metadata(
     labels = np.zeros(len(label_names), dtype=np.uint8)
     labels[label_index] = 1
     return ExamMetadata(
-        exam_id=exam_id,
-        patient_id=f"p_{exam_id}",
-        strat_fold=int(fold),
-        labels=labels,
-        label_names=label_names,
-        label_taxonomy=label_taxonomy,
-        source_sampling_rate=source_sampling_rate,
+        exam_id,
+        f"p_{exam_id}",
+        int(fold),
+        labels,
+        label_names,
+        label_taxonomy,
+        source_sampling_rate,
     )
 
 
@@ -103,87 +151,43 @@ def write_current_hdf5(
     n_exams: int,
     label_names: tuple[str, ...],
     sampling_rate: int = 500,
-    graph_type: str = "natural",
-    graph_x_axis: str = "index",
-    target_nodes: int = 30,
-    overwrite: bool = False,
+    target_nodes: int = 12,
+    n_beats: int = 3,
+    graph_leads: tuple[int, ...] = (0, 1),
 ) -> Path:
-    config = DatasetConfig.model_validate(
-        {
-            "dataset_source": "ptbxl",
-            "source_variant": f"{sampling_rate}hz",
-            "sampling_rate": sampling_rate,
-            "graph_leads": [0, 1],
-            "node_features": ["amplitude", "t_norm_beat"],
-            "node_reduction": {
-                "method": "pip_anchored",
-                "pip_anchored": {"target_nodes": target_nodes},
-            },
-            "graph": {"type": graph_type, "x_axis": graph_x_axis},
-        }
+    cfg = tiny_dataset_config(
+        graph_leads=graph_leads, sampling_rate=sampling_rate, target_nodes=target_nodes
     )
-    writer = DatasetWriter(
-        path,
-        config=config,
-        label_taxonomy="test",
-        label_names=label_names,
-        created_by_version="test",
-        overwrite=overwrite,
-    )
-    for exam_idx in range(n_exams):
-        exam_id = f"T{exam_idx}"
-        graphs = [
-            make_beat_graph(
-                exam_id=exam_id,
-                lead=lead,
-                beat_index=0,
-                sampling_rate=float(sampling_rate),
-            )
-            for lead in (0, 1)
-        ]
-        writer.add_exam(
+    exams = [
+        (
             make_exam_metadata(
-                exam_id,
-                exam_idx % len(label_names),
-                exam_idx + 1,
+                f"T{i}",
+                i % len(label_names),
+                i + 1,
                 label_names=label_names,
                 label_taxonomy="test",
                 source_sampling_rate=sampling_rate,
             ),
-            graphs,
+            make_compact_exam(
+                exam_id=f"T{i}",
+                n_leads=len(graph_leads),
+                n_beats=n_beats,
+                n_nodes=min(target_nodes, 12),
+            ),
         )
-    writer.finalize()
-    return path
+        for i in range(n_exams)
+    ]
+    return write_exams(path, cfg, exams)
 
 
 def build_tiny_hdf5(tmp_path: Path) -> str:
-    out = tmp_path / "tiny.h5"
-    cfg = tiny_dataset_config(graph_leads=(0, 1))
-    writer = DatasetWriter(
-        out,
-        config=cfg,
-        label_taxonomy=PTBXL_LABEL_TAXONOMY,
-        label_names=PTBXL_LABEL_NAMES,
-        created_by_version="test",
-    )
-    fold_seq = [1, 9, 10]
-    label_seq = [0, 1, 2]
-    exam_ids = ["E001", "E002", "E003"]
-    for exam_id, fold, lab in zip(exam_ids, fold_seq, label_seq, strict=True):
-        graphs = [
-            make_beat_graph(exam_id=exam_id, lead=lead, beat_index=beat)
-            for lead in (0, 1)
-            for beat in (0, 1, 2)
-        ]
-        writer.add_exam(
+    exams = [
+        (
             make_exam_metadata(
-                exam_id,
-                lab,
-                fold,
-                label_names=PTBXL_LABEL_NAMES,
-                label_taxonomy=PTBXL_LABEL_TAXONOMY,
+                eid, lab, fold, label_names=PTBXL_LABEL_NAMES, label_taxonomy=PTBXL_LABEL_TAXONOMY
             ),
-            graphs,
+            make_compact_exam(exam_id=eid, n_leads=2, n_beats=3, n_nodes=12),
         )
-    writer.finalize()
-    return str(out)
+        for eid, fold, lab in (("E001", 1, 0), ("E002", 9, 1), ("E003", 10, 2))
+    ]
+    return str(write_exams(tmp_path / "tiny.h5", tiny_dataset_config(), exams))

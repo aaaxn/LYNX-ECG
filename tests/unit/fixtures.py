@@ -7,14 +7,14 @@ import torch
 import torch.nn as nn
 
 from models.hier_model import ModelOutput
+from training.beat_timing import BEAT_FEATURE_NAMES
 from training.splits import PART_TRAIN, SplitRecord, exam_ids_sha256
 
 OTHER_FILE_SPLIT_RECORD = SplitRecord(
     name="split_paper",
-    exam_ids_sha256=exam_ids_sha256(np.array(["exam of another file"])),
+    sorted_exam_ids_sha256=exam_ids_sha256(np.array(["exam of another file"])),
     part=np.array([PART_TRAIN], dtype=np.uint8),
 )
-"""Split record of a training file that no test HDF5 matches, so a test file is scored whole."""
 
 
 @dataclass
@@ -26,11 +26,11 @@ class MinimalBatch:
         self.edge_index = torch.empty((2, 0), dtype=torch.long)
         self.edge_attr = torch.empty((0, 2))
         self.subgraph_node_batch = torch.zeros(1, dtype=torch.long)
-        self.super_edge_index = torch.empty((2, 0), dtype=torch.long)
-        self.super_edge_step = torch.empty(0, dtype=torch.long)
         self.subgraph_lead = torch.zeros(1, dtype=torch.long)
         self.subgraph_exam = torch.zeros(1, dtype=torch.long)
-        self.subgraph_beat = torch.zeros(1, dtype=torch.long)
+        self.node_rpeak_t = torch.zeros(1)
+        self.beat_feat = torch.zeros(1, len(BEAT_FEATURE_NAMES))
+        self.beat_rpeak_t = torch.zeros(1)
         self.num_graphs = 1
 
     def to(self, device: torch.device, non_blocking: bool = False) -> MinimalBatch:
@@ -49,6 +49,4 @@ class MinimalModel(nn.Module):
     def forward(self, **kwargs) -> ModelOutput:
         batch_size = int(kwargs["batch_size"])
         logits = torch.zeros(batch_size, 2) + self._dummy * 0
-        return ModelOutput(
-            logits=logits,
-        )
+        return ModelOutput(logits=logits)

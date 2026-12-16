@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 import h5py
 import numpy as np
+from scipy.special import expit
 
 from cli.run_arguments import seed_path_type
 from ecg_paired_predictions import write_paired_prediction_cohort
-from training.checkpoint import require_checkpoint_thresholds, resolve_symmetrize_edges
+from training.checkpoint import require_checkpoint_thresholds
 from training.inference import load_checkpoint_and_predict, resolve_device
 
 
@@ -22,52 +22,23 @@ def _positive_int(value: str) -> int:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Run one exact evaluation cohort through multiple checkpoints and "
-            "publish aligned probabilities, the val-tuned thresholds of each "
-            "checkpoint, and checkpoint provenance."
-        )
-    )
-    parser.add_argument("--dataset", required=True, type=Path, help="Evaluation graph HDF5.")
-    parser.add_argument(
-        "--dataset-name",
-        required=True,
-        help="Cohort identity shared with the baseline export (for example CODE-Test).",
-    )
-    parser.add_argument("--model-name", default="Ours")
-    parser.add_argument(
+    p = argparse.ArgumentParser(description="Export aligned multi-seed predictions and thresholds.")
+    p.add_argument("--dataset", required=True, type=Path)
+    p.add_argument("--dataset-name", required=True)
+    p.add_argument("--model-name", default="Ours")
+    p.add_argument(
         "--checkpoint",
         action="append",
         required=True,
         type=seed_path_type("SEED=CHECKPOINT"),
         metavar="SEED=PATH",
-        help="Checkpoint seed binding; repeat once per reported run.",
     )
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--batch-size", type=_positive_int, default=128)
-    parser.add_argument("--num-workers", type=int, default=12)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument(
-        "--allow-legacy-numpy-thresholds",
-        action="store_true",
-        help=(
-            "Explicitly allow the bounded weights-only loader for historical "
-            "checkpoints whose sole NumPy payload is the threshold vector."
-        ),
-    )
-    return parser.parse_args()
-
-
-def _sigmoid(logits: np.ndarray) -> np.ndarray:
-    values = np.asarray(logits, dtype=np.float64)
-    probabilities = np.empty_like(values)
-    positive = values >= 0
-    probabilities[positive] = 1.0 / (1.0 + np.exp(-values[positive]))
-    exp_values = np.exp(values[~positive])
-    probabilities[~positive] = exp_values / (1.0 + exp_values)
-    return probabilities
+    p.add_argument("--device", default="auto")
+    p.add_argument("--batch-size", type=_positive_int, default=128)
+    p.add_argument("--num-workers", type=int, default=12)
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--overwrite", action="store_true")
+    return p.parse_args()
 
 
 def main() -> None:
@@ -100,53 +71,29 @@ def main() -> None:
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             desc=f"{args.model_name} seed {seed}",
-            allow_legacy_numpy_thresholds=args.allow_legacy_numpy_thresholds,
         )
         seed_labels = tuple(result.meta.class_names)
         seed_truth = np.asarray(result.predictions.labels)
-        seed_probabilities = _sigmoid(result.predictions.logits)
+        seed_probabilities = np.asarray(
+            expit(np.asarray(result.predictions.logits, dtype=np.float64))
+        )
         expected_shape = (len(ids), len(seed_labels))
-        if seed_truth.shape != expected_shape:
+        if seed_truth.shape != expected_shape or seed_probabilities.shape != expected_shape:
             raise ValueError(
-                f"seed {seed}: gathered labels must have shape {expected_shape}, "
-                f"got {seed_truth.shape}"
-            )
-        if seed_probabilities.shape != expected_shape:
-            raise ValueError(
-                f"seed {seed}: probabilities must have shape {expected_shape}, "
-                f"got {seed_probabilities.shape}"
+                f"seed {seed}: shapes truth={seed_truth.shape}, prob={seed_probabilities.shape} "
+                f"must match {expected_shape}"
             )
         if labels is None:
-            labels = seed_labels
-            y_true = seed_truth.astype(np.uint8, copy=False)
-        else:
-            if seed_labels != labels:
-                raise ValueError(f"seed {seed}: class order differs from the first checkpoint")
-            if not np.array_equal(seed_truth, y_true):
-                raise ValueError(f"seed {seed}: target matrix differs from the first checkpoint")
+            labels, y_true = seed_labels, seed_truth.astype(np.uint8, copy=False)
+        elif seed_labels != labels or not np.array_equal(seed_truth, y_true):
+            raise ValueError(f"seed {seed}: class order or target matrix differs from first seed")
 
         probabilities_by_seed.append(seed_probabilities)
         thresholds_by_seed.append(
             require_checkpoint_thresholds(result.state, num_classes=len(seed_labels))
         )
         sources.append(
-            {
-                "model": args.model_name,
-                "seed": seed,
-                "kind": "graph_checkpoint_prediction",
-                "provenance": {
-                    "checkpoint": {
-                        "path": str(checkpoint.resolve()),
-                        "sha256": result.checkpoint_sha256,
-                        "epoch": int(result.state["epoch"]),
-                    },
-                    "dataset": {
-                        "path": str(args.dataset.resolve()),
-                        "fingerprint": asdict(result.meta.fingerprint),
-                    },
-                    "symmetrize_edges": resolve_symmetrize_edges(result.state),
-                },
-            }
+            {"model": args.model_name, "seed": seed, "kind": "graph_checkpoint_prediction"}
         )
 
     assert labels is not None

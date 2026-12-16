@@ -1,294 +1,452 @@
-"""Per-exam pipeline orchestration.
-
-All recoverable failures (R-peak detection failures, degenerate beats,
-leads with too few valid beats, exams with no valid leads) are returned
-as structured ``SkipEvent`` entries; only logic errors / bugs raise.
-"""
+"""Per-exam LYNX v3 (global 3D-VCG + VW-PIP + compact_nodes_v2) builder."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
 import numpy as np
 
 from config.models import DatasetConfig
-from dataset.beats import segment_beats
-from dataset.graph_ops import build_visibility_graph
+from dataset.filtering import apply_bandpass, cached_bandpass_sos, sosfiltfilt_padlen
+from dataset.kernels import (
+    BEAT_ANCHOR_OUT_OF_BOUNDS,
+    BEAT_DURATION_OUT_OF_RANGE,
+    BEAT_FLAT_AMPLITUDE,
+    BEAT_KEPT,
+    BEAT_NAN_OR_INF,
+    BEAT_PIP_INVALID_OUTPUT,
+    BEAT_TOO_FEW_SAMPLES,
+)
 from dataset.labels import validate_label_definition, validate_label_vector
-from dataset.loaders import ExamSample, prepare_exam_sample
-from dataset.normalization import DegenerateAmplitudeError
-from dataset.qc import (
-    SkipEvent,
-    validate_beat_anchor,
-    validate_beat_signal,
-    validate_selected_output,
+from dataset.loaders import ExamSample
+from dataset.normalization import DegenerateAmplitudeError, p95_lead_median_scale
+from dataset.nvg_int import nvg_time_int_count_batch
+from dataset.qc import SkipEvent
+from dataset.records import CompactExamBatch, ExamMetadata, ExamResult, LeadSummary
+from dataset.resampling import resample_signal
+from dataset.vcg_rpeaks import (
+    BEAT_SPAN_OVERFLOW,
+    GlobalRPeakFailure,
+    GlobalRPeakResult,
+    detect_global_vcg_peaks,
+    dominant_lead_polarity,
+    global_beat_spans,
 )
-from dataset.records import (
-    ExamMetadata,
-    ExamResult,
-    GraphRecord,
-    LeadResult,
-    LeadSummary,
-    pack_graphs,
-)
-from dataset.reduction import Beat, BeatReducer, LeadRejected, build_reducer
-from dataset.rpeaks import RPeakFailure, RPeakResult, detect_rpeaks
+from dataset.vw_pip import lead_vw_pip_select
+
+_BEAT_QC_REASONS = {
+    BEAT_TOO_FEW_SAMPLES: "beat_too_few_samples",
+    BEAT_NAN_OR_INF: "beat_nan_or_inf",
+    BEAT_DURATION_OUT_OF_RANGE: "beat_duration_out_of_range",
+    BEAT_FLAT_AMPLITUDE: "beat_flat_amplitude",
+    BEAT_ANCHOR_OUT_OF_BOUNDS: "beat_anchor_out_of_bounds",
+    BEAT_PIP_INVALID_OUTPUT: "beat_pip_invalid_output",
+    BEAT_SPAN_OVERFLOW: "beat_span_overflow",
+}
 
 
-def _build_node_features(
+class _SignalTooShortError(ValueError):
+    pass
+
+
+def _skip_lead(
+    lead: int, reason: str, exam_id: str, details: dict[str, Any] | None = None
+) -> LeadSummary:
+    return LeadSummary(
+        lead=lead,
+        valid=False,
+        n_graphs=0,
+        skips=[
+            SkipEvent(
+                level="lead", reason=reason, exam_id=exam_id, lead=lead, details=details or {}
+            )
+        ],
+    )
+
+
+def _skip_exam(
+    exam_id: str,
+    reason: str,
+    details: dict[str, Any],
     *,
-    amplitude: np.ndarray,
-    node_t: np.ndarray,
-    beat_duration_sec: float,
-    feature_names: Sequence[str],
-) -> np.ndarray:
-    """Compose ``node_x`` from the configured feature names. ``amplitude`` lands in column 0.
-
-    ``beat_duration_sec`` is the beat's full first-to-last-sample span in
-    seconds. ``t_norm_beat`` divides each node time by it.
-    """
-    n_nodes = int(node_t.size)
-    node_x = np.empty((n_nodes, len(feature_names)), dtype=np.float32)
-    for col_idx, name in enumerate(feature_names):
-        if name == "amplitude":
-            node_x[:, col_idx] = amplitude.astype(np.float32, copy=False)
-        elif name == "t_norm_beat":
-            denom = beat_duration_sec if beat_duration_sec > 1e-12 else 1.0
-            node_x[:, col_idx] = node_t.astype(np.float32, copy=False) / np.float32(denom)
-        elif name == "dt_consecutive":
-            dt = np.zeros(node_t.size, dtype=np.float32)
-            if node_t.size > 1:
-                dt[:-1] = node_t[1:] - node_t[:-1]
-            node_x[:, col_idx] = dt
-        else:
-            raise ValueError(f"Unknown node feature: {name!r}")
-    return node_x
+    leads: list[LeadSummary] | None = None,
+    error: str | None = None,
+) -> ExamResult:
+    return ExamResult(
+        exam_id=exam_id,
+        success=False,
+        leads=leads if leads is not None else [],
+        skips=[SkipEvent(level="exam", reason=reason, exam_id=exam_id, details=details)],
+        error=error,
+    )
 
 
-def _process_lead(
-    *,
+def _prepare_compact_signal(
     exam_sample: ExamSample,
-    lead_idx: int,
     config: DatasetConfig,
-    reducer: BeatReducer,
-) -> LeadResult:
+) -> tuple[np.ndarray, np.ndarray, int, float]:
+    raw = exam_sample.signal
+    if raw.ndim != 2:
+        raise ValueError(f"signal must be [n_leads, n_samples], got shape {raw.shape}")
+    n_leads, n_samples = raw.shape
+    lead_finite = np.all(np.isfinite(raw), axis=1)
+    finite_idx = np.flatnonzero(lead_finite)
+    fs = int(exam_sample.sampling_rate)
+
+    if finite_idx.size == 0:
+        out_samples = (
+            round(n_samples * int(config.resample_to_hz) / fs)
+            if config.resample_to_hz is not None and int(config.resample_to_hz) != fs
+            else n_samples
+        )
+        out_fs = int(config.resample_to_hz) if config.resample_to_hz is not None else fs
+        return np.zeros((n_leads, max(out_samples, 1)), dtype=np.float32), lead_finite, out_fs, 1.0
+
+    valid_block = np.ascontiguousarray(raw[finite_idx], dtype=np.float32)
+    if config.signal_filter is not None:
+        sos = cached_bandpass_sos(
+            sampling_rate=fs,
+            highpass_hz=float(config.signal_filter.highpass_hz),
+            lowpass_hz=float(config.signal_filter.lowpass_hz),
+            order=int(config.signal_filter.order),
+        )
+        padlen = sosfiltfilt_padlen(sos)
+        if valid_block.shape[1] <= padlen:
+            raise _SignalTooShortError(
+                f"signal length {valid_block.shape[1]} <= filter padlen {padlen}"
+            )
+        valid_block = apply_bandpass(valid_block, sos=sos)
+
+    if config.resample_to_hz is not None and int(config.resample_to_hz) != fs:
+        valid_block = resample_signal(valid_block, fs, int(config.resample_to_hz))
+        fs = int(config.resample_to_hz)
+
+    signal = np.zeros((n_leads, int(valid_block.shape[1])), dtype=np.float32)
+    signal[finite_idx] = valid_block.astype(np.float32, copy=False)
+    lead_finite = lead_finite & np.all(np.isfinite(signal), axis=1)
+    signal[~lead_finite] = 0.0
+
+    finite_cfg_leads = [
+        int(lead) for lead in config.graph_leads if 0 <= int(lead) < n_leads and lead_finite[lead]
+    ]
+    if config.amplitude_normalization is not None and finite_cfg_leads:
+        scale = p95_lead_median_scale(signal, finite_cfg_leads)
+        if scale is None:
+            exam_scale = 1.0
+        else:
+            exam_scale = float(scale)
+            signal[lead_finite] = (signal[lead_finite] / scale).astype(np.float32, copy=False)
+    else:
+        exam_scale = 1.0
+
+    return signal, lead_finite, fs, exam_scale
+
+
+def _stabilize_gapless_beats(
+    peaks: np.ndarray,
+    *,
+    n_samples: int,
+    fs: int,
+    post_r_fraction: float,
+    min_rr: float,
+    max_rr: float,
+    min_samples: int,
+    skip_boundary_dur: bool,
+    min_valid_beats: int,
+    exam_id: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[SkipEvent]]:
+    cur_peaks = np.ascontiguousarray(peaks, dtype=np.int64)
+    orig_indices = np.arange(cur_peaks.size, dtype=np.int64)
+    beat_skips: list[SkipEvent] = []
+
+    while cur_peaks.size >= min_valid_beats:
+        starts, ends, boundary, status = global_beat_spans(
+            cur_peaks,
+            n_samples,
+            fs,
+            post_r_fraction,
+            min_rr,
+            max_rr,
+            min_samples,
+            skip_boundary_dur,
+        )
+        bad = np.flatnonzero(status != BEAT_KEPT)
+        if bad.size == 0:
+            return starts, ends, cur_peaks, beat_skips
+
+        worst_idx = int(bad[0])
+        worst_key = (0, 0)
+        for cand_i, b in enumerate(bad.tolist()):
+            code = int(status[b])
+            span = int(ends[b] - starts[b] + 1)
+            prio = 0 if code in (BEAT_SPAN_OVERFLOW, BEAT_ANCHOR_OUT_OF_BOUNDS) else 1
+            key = (prio, span)
+            if cand_i == 0 or key < worst_key:
+                worst_key = key
+                worst_idx = b
+
+        code = int(status[worst_idx])
+        start, end = int(starts[worst_idx]), int(ends[worst_idx])
+        beat_skips.append(
+            SkipEvent(
+                level="beat",
+                reason=_BEAT_QC_REASONS.get(code, "beat_rejected"),
+                exam_id=exam_id,
+                lead=-1,
+                beat_index=int(orig_indices[worst_idx]),
+                details={
+                    "boundary_type": int(boundary[worst_idx]),
+                    "duration_sec": float((end - start + 1) / float(fs)),
+                    "start_sample": start,
+                    "end_sample": end,
+                    "r_peak_sample": int(cur_peaks[worst_idx]),
+                },
+            )
+        )
+        cur_peaks = np.delete(cur_peaks, worst_idx)
+        orig_indices = np.delete(orig_indices, worst_idx)
+
+    empty = np.empty(0, dtype=np.int64)
+    return empty, empty, empty, beat_skips
+
+
+def _build_compact_exam(
+    exam_sample: ExamSample,
+    config: DatasetConfig,
+    source_sampling_rate: int,
+) -> ExamResult:
     exam_id = exam_sample.exam_id
-    sampling_rate = int(exam_sample.sampling_rate)
-    skips: list[SkipEvent] = []
+    signal, lead_finite, fs, exam_scale = _prepare_compact_signal(exam_sample, config)
+    n_leads, n_samples = signal.shape
+    qc = config.qc
 
-    if lead_idx >= exam_sample.signal.shape[0] or lead_idx < 0:
-        skips.append(
-            SkipEvent(
-                level="lead",
-                reason="lead_index_out_of_bounds",
-                exam_id=exam_id,
-                lead=lead_idx,
-                details={"signal_leads": int(exam_sample.signal.shape[0])},
-            )
-        )
-        return LeadResult(lead=lead_idx, valid=False, skips=skips)
-
-    lead_signal = exam_sample.signal[lead_idx].astype(np.float32, copy=False)
-
-    prep = reducer.prepare_lead(lead_signal, sampling_rate)
-    if isinstance(prep, LeadRejected):
-        skips.append(
-            SkipEvent(
-                level="lead",
-                reason=prep.reason,
-                exam_id=exam_id,
-                lead=lead_idx,
-                details=dict(prep.details),
-            )
-        )
-        return LeadResult(lead=lead_idx, valid=False, skips=skips)
-
-    rpeak_res = detect_rpeaks(
-        lead_signal,
-        sampling_rate=sampling_rate,
-        method=config.rpeak_detection.method,
-        polarity_mode=config.rpeak_detection.polarity_mode,
-        min_count=int(config.qc.rpeak_min_count),
-        hr_range_bpm=tuple(config.qc.rpeak_hr_range_bpm),
+    finite_cfg_count = sum(
+        1 for lead in config.graph_leads if 0 <= int(lead) < n_leads and bool(lead_finite[lead])
     )
-
-    if isinstance(rpeak_res, RPeakFailure):
-        skips.append(
-            SkipEvent(
-                level="lead",
-                reason=rpeak_res.reason,
-                exam_id=exam_id,
-                lead=lead_idx,
-                details=dict(rpeak_res.details),
+    if finite_cfg_count < int(qc.min_valid_leads_per_exam):
+        lead_summaries = [
+            _skip_lead(
+                int(lead),
+                "lead_index_out_of_bounds"
+                if (int(lead) < 0 or int(lead) >= n_leads)
+                else "lead_non_finite",
+                exam_id,
             )
-        )
-        return LeadResult(lead=lead_idx, valid=False, skips=skips)
-
-    assert isinstance(rpeak_res, RPeakResult)
-
-    spans = segment_beats(signal_length=int(lead_signal.size), peaks=rpeak_res.peaks)
-
-    graphs: list[GraphRecord] = []
-    feature_names = list(config.node_features)
-    for beat_idx, span in enumerate(spans):
-        seg = lead_signal[span.start_sample : span.end_sample + 1]
-        duration = (span.end_sample - span.start_sample + 1) / float(sampling_rate)
-
-        qc_reason = validate_beat_signal(
-            seg,
-            duration_seconds=duration,
-            rr_range_seconds=tuple(config.qc.beat_rr_range_seconds),
-            min_amplitude=float(config.qc.beat_min_amplitude),
-            min_samples=int(config.qc.min_samples_per_beat),
-            boundary_type=span.boundary_type,
-            skip_duration_check_for_boundary=config.qc.skip_duration_check_for_boundary_beats,
-        )
-        if qc_reason is None:
-            qc_reason = validate_beat_anchor(span.start_sample, span.r_peak_sample, span.end_sample)
-        if qc_reason is not None:
-            skips.append(
-                SkipEvent(
-                    level="beat",
-                    reason=qc_reason,
-                    exam_id=exam_id,
-                    lead=lead_idx,
-                    beat_index=beat_idx,
-                    details={
-                        "boundary_type": int(span.boundary_type),
-                        "duration_sec": float(duration),
-                        "start_sample": int(span.start_sample),
-                        "end_sample": int(span.end_sample),
-                        "r_peak_sample": int(span.r_peak_sample),
-                    },
-                )
-            )
-            continue
-
-        filtered_seg = (
-            prep.filtered[span.start_sample : span.end_sample + 1]
-            if prep.filtered is not None
-            else None
-        )
-        beat = Beat(
-            seg=seg,
-            r_peak_local_idx=int(span.r_peak_local_idx),
-            filtered_seg=filtered_seg,
-            max_gap_samples=prep.max_gap_samples,
-        )
-
-        try:
-            selected_local = reducer.select(beat)
-        except ValueError as exc:
-            skips.append(
-                SkipEvent(
-                    level="beat",
-                    reason="pip_invalid_output",
-                    exam_id=exam_id,
-                    lead=lead_idx,
-                    beat_index=beat_idx,
-                    details={"exception": repr(exc)},
-                )
-            )
-            continue
-
-        pip_reason = validate_selected_output(
-            selected_local,
-            n_beat_samples=int(seg.size),
-            contract=reducer.qc_contract(beat),
-        )
-        if pip_reason is not None:
-            skips.append(
-                SkipEvent(
-                    level="beat",
-                    reason=pip_reason,
-                    exam_id=exam_id,
-                    lead=lead_idx,
-                    beat_index=beat_idx,
-                    details={
-                        "method": config.node_reduction.method,
-                        "n_beat_samples": int(seg.size),
-                        "selected_size": int(selected_local.size),
-                    },
-                )
-            )
-            continue
-
-        node_amplitude = reducer.node_amplitude(beat, selected_local)
-        node_original_sample = selected_local.astype(np.int64, copy=False) + int(span.start_sample)
-        node_t = (selected_local.astype(np.float64) / float(sampling_rate)).astype(np.float32)
-
-        node_x = _build_node_features(
-            amplitude=node_amplitude,
-            node_t=node_t,
-            beat_duration_sec=(int(span.end_sample) - int(span.start_sample))
-            / float(sampling_rate),
-            feature_names=feature_names,
-        )
-
-        vg_x = selected_local if config.graph.x_axis == "time" else None
-        edge_index = build_visibility_graph(node_amplitude, graph_type=config.graph.type, x=vg_x)
-
-        graphs.append(
-            GraphRecord(
-                exam_id=exam_id,
-                lead=lead_idx,
-                beat_index=beat_idx,
-                boundary_type=int(span.boundary_type),
-                start_sample=int(span.start_sample),
-                end_sample=int(span.end_sample),
-                r_peak_sample=int(span.r_peak_sample),
-                rpeak_polarity=int(rpeak_res.polarity),
-                original_num_nodes=int(seg.size),
-                node_x=node_x,
-                node_t=node_t,
-                node_original_sample=node_original_sample,
-                edge_index=edge_index,
-            )
-        )
-
-    if len(graphs) >= int(config.qc.min_valid_beats_per_lead):
-        return LeadResult(
-            lead=lead_idx,
-            valid=True,
-            graphs=graphs,
-            skips=skips,
-            rpeak_info={
-                "polarity": int(rpeak_res.polarity),
-                "method": rpeak_res.method,
-                "num_peaks": int(rpeak_res.peaks.size),
-                **{k: v for k, v in rpeak_res.info.items() if k != "polarity"},
+            for lead in config.graph_leads
+            if int(lead) < 0 or int(lead) >= n_leads or not bool(lead_finite[lead])
+        ]
+        return _skip_exam(
+            exam_id,
+            "exam_no_valid_leads",
+            {
+                "valid_leads": finite_cfg_count,
+                "min_valid_leads_per_exam": int(qc.min_valid_leads_per_exam),
             },
+            leads=lead_summaries,
         )
 
-    skips.append(
-        SkipEvent(
-            level="lead",
-            reason="too_few_valid_beats",
+    rpeak_res = detect_global_vcg_peaks(
+        signal,
+        config.graph_leads,
+        sampling_rate=fs,
+        min_count=int(qc.rpeak_min_count),
+        hr_range_bpm=tuple(qc.rpeak_hr_range_bpm),
+        valid_lead_mask=lead_finite,
+    )
+    if isinstance(rpeak_res, GlobalRPeakFailure):
+        return _skip_exam(exam_id, rpeak_res.reason, dict(rpeak_res.details))
+    assert isinstance(rpeak_res, GlobalRPeakResult)
+
+    kept_starts, kept_ends, kept_peaks, exam_skips = _stabilize_gapless_beats(
+        rpeak_res.peaks,
+        n_samples=n_samples,
+        fs=fs,
+        post_r_fraction=float(config.rpeak_detection.post_r_fraction),
+        min_rr=float(qc.beat_rr_range_seconds[0]),
+        max_rr=float(qc.beat_rr_range_seconds[1]),
+        min_samples=int(qc.min_samples_per_beat),
+        skip_boundary_dur=bool(qc.skip_duration_check_for_boundary_beats),
+        min_valid_beats=int(qc.min_valid_beats_per_lead),
+        exam_id=exam_id,
+    )
+    if kept_peaks.size < int(qc.min_valid_beats_per_lead):
+        return ExamResult(
             exam_id=exam_id,
-            lead=lead_idx,
-            details={
-                "valid_beats": len(graphs),
-                "min_valid_beats_per_lead": int(config.qc.min_valid_beats_per_lead),
-                "candidate_beats": len(spans),
-            },
+            success=False,
+            skips=[
+                *exam_skips,
+                SkipEvent(
+                    level="exam",
+                    reason="too_few_valid_beats",
+                    exam_id=exam_id,
+                    details={
+                        "valid_beats": int(kept_peaks.size),
+                        "min_valid_beats_per_lead": int(qc.min_valid_beats_per_lead),
+                        "candidate_beats": int(rpeak_res.peaks.size),
+                    },
+                ),
+            ],
         )
+
+    if int(kept_ends.max()) > 0xFFFFFFFF:
+        raise ValueError(
+            f"Exam {exam_id!r} end sample {int(kept_ends.max())} exceeds uint32 beat storage limit"
+        )
+
+    vw_cfg = config.node_reduction.vw_pip
+    quant_scale = int(config.graph.amplitude_quant_scale)
+    max_gap = (
+        max(1, round(vw_cfg.max_gap_ms * fs / 1000.0)) if vw_cfg.max_gap_ms is not None else -1
     )
-    return LeadResult(lead=lead_idx, valid=False, skips=skips)
+    l2_mode = vw_cfg.metric == "l2"
+
+    num_cfg_leads = len(config.graph_leads)
+    lead_mask = 0
+    lead_polarity = np.zeros(num_cfg_leads, dtype=np.int8)
+    lead_summaries = []
+    counts_parts: list[np.ndarray] = []
+    t_parts: list[np.ndarray] = []
+    y_parts: list[np.ndarray] = []
+    valid_leads = 0
+    min_amp = float(qc.beat_min_amplitude)
+
+    for pos, lead_idx in enumerate(config.graph_leads):
+        lead_i = int(lead_idx)
+        if lead_i < 0 or lead_i >= n_leads:
+            lead_summaries.append(
+                _skip_lead(
+                    lead_i, "lead_index_out_of_bounds", exam_id, {"signal_leads": int(n_leads)}
+                )
+            )
+            continue
+        if not bool(lead_finite[lead_i]):
+            lead_summaries.append(_skip_lead(lead_i, "lead_non_finite", exam_id))
+            continue
+
+        lead_sig = np.ascontiguousarray(signal[lead_i], dtype=np.float32)
+        non_flat_beats = sum(
+            1
+            for s_i, e_i in zip(kept_starts.tolist(), kept_ends.tolist(), strict=True)
+            if float(lead_sig[s_i : e_i + 1].max() - lead_sig[s_i : e_i + 1].min()) > min_amp
+        )
+        if non_flat_beats < int(qc.min_valid_beats_per_lead):
+            lead_summaries.append(
+                _skip_lead(
+                    lead_i,
+                    "lead_flat_amplitude",
+                    exam_id,
+                    {
+                        "non_flat_beats": int(non_flat_beats),
+                        "min_valid_beats_per_lead": int(qc.min_valid_beats_per_lead),
+                    },
+                )
+            )
+            continue
+
+        pol = dominant_lead_polarity(lead_sig, kept_peaks, fs)
+        counts_u16, t_u16, y_i16 = lead_vw_pip_select(
+            lead_sig,
+            kept_starts,
+            kept_ends,
+            kept_peaks,
+            fs,
+            int(vw_cfg.target_nodes),
+            int(vw_cfg.pip_steps),
+            l2_mode,
+            bool(vw_cfg.protect_p_t),
+            max_gap,
+            quant_scale,
+        )
+        lead_mask |= 1 << pos
+        lead_polarity[pos] = np.int8(pol)
+        valid_leads += 1
+        counts_parts.append(counts_u16)
+        t_parts.append(t_u16)
+        y_parts.append(y_i16)
+        lead_summaries.append(
+            LeadSummary(
+                lead=lead_i,
+                valid=True,
+                n_graphs=int(kept_peaks.size),
+                rpeak_info={
+                    "polarity": int(pol),
+                    "method": config.rpeak_detection.method,
+                    "num_peaks": int(kept_peaks.size),
+                    "median_hr_bpm": float(rpeak_res.median_hr_bpm),
+                    "used_kors_vcg": bool(rpeak_res.used_kors_vcg),
+                },
+            )
+        )
+
+    if valid_leads < int(qc.min_valid_leads_per_exam):
+        return ExamResult(
+            exam_id=exam_id,
+            success=False,
+            leads=lead_summaries,
+            skips=[
+                *exam_skips,
+                SkipEvent(
+                    level="exam",
+                    reason="exam_no_valid_leads",
+                    exam_id=exam_id,
+                    details={
+                        "valid_leads": valid_leads,
+                        "min_valid_leads_per_exam": int(qc.min_valid_leads_per_exam),
+                    },
+                ),
+            ],
+        )
+
+    graph_n_nodes = np.concatenate(counts_parts)
+    node_t_sample = np.concatenate(t_parts)
+    node_y_q = np.concatenate(y_parts)
+    node_ptr = np.empty(graph_n_nodes.size + 1, dtype=np.int64)
+    node_ptr[0] = 0
+    np.cumsum(graph_n_nodes, dtype=np.int64, out=node_ptr[1:])
+    total_edges = int(
+        np.sum(nvg_time_int_count_batch(node_t_sample, node_y_q, node_ptr), dtype=np.int64)
+    )
+    if total_edges > 0xFFFFFFFF:
+        raise ValueError(f"Exam {exam_id!r} edge count {total_edges} exceeds uint32")
+
+    metadata = ExamMetadata(
+        exam_id=exam_sample.exam_id,
+        patient_id=exam_sample.patient_id,
+        strat_fold=int(exam_sample.strat_fold),
+        labels=exam_sample.labels,
+        label_names=exam_sample.label_names,
+        label_taxonomy=exam_sample.label_taxonomy,
+        source_sampling_rate=source_sampling_rate,
+    )
+    compact = CompactExamBatch(
+        n_exams=1,
+        exam_scale=np.array([exam_scale], dtype=np.float32),
+        exam_lead_mask=np.array([lead_mask], dtype=np.uint16),
+        exam_lead_polarity=lead_polarity.reshape(1, num_cfg_leads),
+        exam_n_edges=np.array([total_edges], dtype=np.uint32),
+        beats_per_exam=np.array([kept_peaks.size], dtype=np.int64),
+        graphs_per_exam=np.array([graph_n_nodes.size], dtype=np.int64),
+        nodes_per_exam=np.array([node_t_sample.size], dtype=np.int64),
+        beat_start=kept_starts.astype(np.uint32),
+        beat_end=kept_ends.astype(np.uint32),
+        beat_rpeak=kept_peaks.astype(np.uint32),
+        graph_n_nodes=graph_n_nodes,
+        node_t_sample=node_t_sample,
+        node_y_q=node_y_q,
+    )
+    return ExamResult(
+        exam_id=exam_id,
+        success=True,
+        metadata=metadata,
+        leads=lead_summaries,
+        compact=compact,
+        skips=exam_skips,
+    )
 
 
 def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
-    """Process one exam through the full per-lead pipeline.
-
-    Expects a **raw native-rate** sample: the config-driven source transforms
-    (band-pass, resample, amplitude normalization) run here, as the first step.
-    Label metadata and values are validated before graph work; a
-    ``LabelContractError`` propagates instead of becoming an exam skip. A
-    degenerate per-exam amplitude scale is captured as a counted
-    ``amplitude_norm_zero_scale`` skip; any other transform failure is captured
-    as an ``exam_unexpected_error`` skip like any other per-exam failure.
-    """
+    """Process one raw native-rate exam into compact_nodes_v2 format."""
     label_names, label_taxonomy = validate_label_definition(
         exam_sample.label_names,
         exam_sample.label_taxonomy,
@@ -308,108 +466,13 @@ def process_exam(exam_sample: ExamSample, config: DatasetConfig) -> ExamResult:
 
     source_sampling_rate = int(exam_sample.sampling_rate)
     try:
-        exam_sample = prepare_exam_sample(
-            exam_sample,
-            signal_filter=config.signal_filter,
-            resample_to_hz=config.resample_to_hz,
-            amplitude_normalization=config.amplitude_normalization,
-            graph_leads=config.graph_leads,
-        )
-        reducer = build_reducer(config.node_reduction)
-        leads_results: list[LeadResult] = []
-        for lead_idx in config.graph_leads:
-            ld = _process_lead(
-                exam_sample=exam_sample, lead_idx=int(lead_idx), config=config, reducer=reducer
-            )
-            leads_results.append(ld)
-
-        lead_summaries = [
-            LeadSummary(
-                lead=ld.lead,
-                valid=ld.valid,
-                n_graphs=len(ld.graphs),
-                skips=ld.skips,
-                rpeak_info=ld.rpeak_info,
-            )
-            for ld in leads_results
-        ]
-
-        valid_leads = sum(1 for ld in leads_results if ld.valid)
-        if valid_leads < int(config.qc.min_valid_leads_per_exam):
-            return ExamResult(
-                exam_id=exam_sample.exam_id,
-                success=False,
-                metadata=None,
-                leads=lead_summaries,
-                skips=[
-                    SkipEvent(
-                        level="exam",
-                        reason="exam_no_valid_leads",
-                        exam_id=exam_sample.exam_id,
-                        details={
-                            "valid_leads": valid_leads,
-                            "min_valid_leads_per_exam": int(config.qc.min_valid_leads_per_exam),
-                        },
-                    )
-                ],
-            )
-
-        metadata = ExamMetadata(
-            exam_id=exam_sample.exam_id,
-            patient_id=exam_sample.patient_id,
-            strat_fold=int(exam_sample.strat_fold),
-            labels=exam_sample.labels,
-            label_names=exam_sample.label_names,
-            label_taxonomy=exam_sample.label_taxonomy,
-            source_sampling_rate=source_sampling_rate,
-        )
-        graphs = [g for ld in leads_results if ld.valid for g in ld.graphs]
-        return ExamResult(
-            exam_id=exam_sample.exam_id,
-            success=True,
-            metadata=metadata,
-            leads=lead_summaries,
-            packed=pack_graphs(graphs) if graphs else None,
-            skips=[],
-        )
+        return _build_compact_exam(exam_sample, config, source_sampling_rate)
     except DegenerateAmplitudeError as exc:
-        return ExamResult(
-            exam_id=exam_sample.exam_id,
-            success=False,
-            metadata=None,
-            leads=[],
-            skips=[
-                SkipEvent(
-                    level="exam",
-                    reason="amplitude_norm_zero_scale",
-                    exam_id=exam_sample.exam_id,
-                    details={"message": str(exc)},
-                )
-            ],
-        )
+        return _skip_exam(exam_sample.exam_id, "amplitude_norm_zero_scale", {"message": str(exc)})
+    except _SignalTooShortError as exc:
+        return _skip_exam(exam_sample.exam_id, "signal_too_short_for_filter", {"message": str(exc)})
     except Exception as exc:
-        return ExamResult(
-            exam_id=exam_sample.exam_id,
-            success=False,
-            metadata=None,
-            leads=[],
-            skips=[
-                SkipEvent(
-                    level="exam",
-                    reason="exam_unexpected_error",
-                    exam_id=exam_sample.exam_id,
-                    details={"exception": repr(exc)},
-                )
-            ],
-            error=repr(exc),
+        error = repr(exc)
+        return _skip_exam(
+            exam_sample.exam_id, "exam_unexpected_error", {"exception": error}, error=error
         )
-
-
-def summarize_exam_result(result: ExamResult) -> dict[str, Any]:
-    return {
-        "exam_id": result.exam_id,
-        "success": bool(result.success),
-        "n_graphs": sum(ld.n_graphs for ld in result.leads if ld.valid),
-        "n_skips": len(result.all_skips()),
-        "valid_leads": sum(1 for ld in result.leads if ld.valid),
-    }

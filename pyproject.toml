@@ -1,7 +1,7 @@
 [project]
 name = "lynx-ecg"
 version = "0.0.1"
-description = "LYNX-ECG: visibility graphs of ECG turning points and a hierarchical GNN for auditable 12-lead ECG classification."
+description = "LYNX-ECG: Dual-NVG beat graphs and BeatGraphGPS hierarchical transformer for auditable 12-lead ECG classification."
 requires-python = ">=3.12,<3.13"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -17,7 +17,6 @@ dependencies = [
     "scikit-learn>=1.7",
     "scipy>=1.15",
     "tqdm>=4.67",
-    "ts2vg>=1.2",
     "wfdb>=4.3",
     "torch==2.11.0+cu130; platform_system == 'Linux' and platform_machine == 'x86_64'",
     "torch==2.11.0; platform_system == 'Darwin'",
@@ -25,6 +24,13 @@ dependencies = [
     "pyg-lib==0.6.0+pt211cu130; platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
     "torch-scatter==2.1.2+pt211cu130; platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
     "torch-sparse==0.6.18+pt211cu130; platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
+    "numba>=0.68.1",
+]
+
+[project.optional-dependencies]
+optuna = [
+    "optuna==5.1.0",
+    "psycopg2-binary>=2.9",
 ]
 
 [build-system]
@@ -57,6 +63,7 @@ torch-sparse = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.15",
+    "ts2vg>=1.2",
     "ty>=0.0.58",
 ]
 
@@ -76,7 +83,6 @@ packages = [
 [project.scripts]
 dataset = "cli.build:main"
 dataset-qa = "cli.qa:main"
-delineation-qc = "cli.delineation_qc:main"
 evaluate = "cli.evaluate:main"
 train = "cli.train:main"
 
@@ -92,7 +98,7 @@ pythonpath = [
 markers = [
     "unit: fast tests with no process-backed test bodies (default)",
     "integration: process-backed and pipeline tests with synthetic ECG (default)",
-    "smoke: small real-data builds (skipped without ECG_DATASETS_ROOT)",
+    "smoke: small real-data builds (they fail without ECG_DATASETS_ROOT)",
     "gpu: needs CUDA; run with GPU_INDEX=0 uv run pytest -m gpu",
 ]
 testpaths = ["tests"]
@@ -100,16 +106,30 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+force-exclude = true
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF", "TID251"]
 ignore = ["E501"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"baselines".msg = "The root project never imports the baselines project, which has its own environment. Move the shared code into src/."
 
 [tool.ty.environment]
 python-version = "3.12"
+root = ["src", ".", "scripts/dataset", "scripts/evaluation", "scripts/explain"]
 
 [tool.ty.src]
-include = ["src"]
+include = ["src", "scripts", "tests"]
+
+[[tool.ty.overrides]]
+include = ["scripts", "tests"]
+
+[tool.ty.overrides.rules]
+all = "ignore"
+unresolved-import = "error"
+unknown-argument = "error"
+missing-argument = "error"
 
 [tool.ty.terminal]
 error-on-warning = false
@@ -125,3 +145,4 @@ replace-imports-with-any = [
     "matplotlib.**",
     "joblib.**",
 ]
+allowed-unresolved-imports = ["optuna.**", "sqlalchemy.**"]

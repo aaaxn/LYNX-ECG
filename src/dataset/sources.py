@@ -1,9 +1,4 @@
-"""Source-variant registry for raw ECG datasets.
-
-Resolves ``(dataset_source, source_variant)`` to a path under
-``$ECG_DATASETS_ROOT`` and validates ``sampling_rate`` consistency. The
-registry is closed: any combination not listed here is a config error.
-"""
+"""Source-variant registry for raw ECG datasets."""
 
 from __future__ import annotations
 
@@ -14,11 +9,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class SourceVariant:
-    """One row in the closed registry of accepted (source, variant) pairs.
-
-    ``sampling_rate`` is ``None`` for a mixed-rate source: each record carries
-    its own rate, and a build must resample all records to one graph rate.
-    """
+    """One row in the closed registry of accepted (source, variant) pairs."""
 
     dataset_source: str
     source_variant: str
@@ -79,10 +70,7 @@ _REGISTRY: tuple[SourceVariant, ...] = (
 
 
 def get_datasets_root() -> Path:
-    """Return ``$ECG_DATASETS_ROOT``.
-
-    The variable is required: there is no machine-local default.
-    """
+    """Return ``$ECG_DATASETS_ROOT``."""
     root = os.environ.get("ECG_DATASETS_ROOT")
     if not root:
         raise RuntimeError(
@@ -131,18 +119,3 @@ def resolve_source_path(dataset_source: str, source_variant: str) -> Path:
     """Return the absolute path of the variant's primary signal file/directory."""
     sv = get_source_variant(dataset_source, source_variant)
     return get_datasets_root() / sv.relative_path
-
-
-def resolve_metadata_dir(dataset_source: str, source_variant: str) -> Path:
-    """Return the directory holding metadata sidecar files for this variant.
-
-    For PTB-XL, that is the ``1.0.3/`` release directory containing
-    ``ptbxl_database.csv`` and ``scp_statements.csv``. For CODE-15 / CODE-test
-    the metadata is embedded in the HDF5, so we return the file's parent.
-    """
-    sv = get_source_variant(dataset_source, source_variant)
-    if sv.dataset_source == "ptbxl":
-        return get_datasets_root() / "ptbxl/physionet.org/files/ptb-xl/1.0.3"
-    if sv.dataset_source == "code100":
-        return get_datasets_root() / sv.relative_path
-    return (get_datasets_root() / sv.relative_path).parent

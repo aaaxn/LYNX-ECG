@@ -1,4 +1,4 @@
-"""Pydantic v2 model for the training-stack JSON config (``extra='forbid'``)."""
+"""Pydantic v2 models for the LYNX v3 training-stack JSON config (``extra='forbid'``)."""
 
 from __future__ import annotations
 
@@ -9,63 +9,23 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from config.vocabulary import BeatEncoder, FileSplitName, SplitName
+from config.vocabulary import FileSplitName, SplitName
 
 if TYPE_CHECKING:
-    from models.hier_model import HierGNNModel
-
-
-class MlpBeatEncoderConfig(BaseModel):
-    """Knobs read only by the MLP-based beat encoders (``gine``, ``gin``)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    mlp_hidden: int = Field(default=256, gt=0)
-
-
-class Gatv2BeatEncoderConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    heads: int = Field(default=4, gt=0)
+    from models.hier_model import LynxECGModel
 
 
 class BeatEncoderConfig(BaseModel):
-    """Beat-encoder selection plus exactly the knobs the selection reads.
-
-    Omitting the matching sub-config means "use the model's own defaults" of
-    :class:`models.hier_model.HierGNNModel`.
-    """
+    """Knobs for the ``BeatGraphGPS`` Phase 1 beat encoder."""
 
     model_config = ConfigDict(extra="forbid")
 
-    method: BeatEncoder = "gine"
     layers: int = Field(default=3, gt=0)
-    gine: MlpBeatEncoderConfig | None = None
-    gin: MlpBeatEncoderConfig | None = None
-    gatv2: Gatv2BeatEncoderConfig | None = None
-
-    @model_validator(mode="after")
-    def _validate_method_subconfig(self) -> BeatEncoderConfig:
-        for name in ("gine", "gin", "gatv2"):
-            if name != self.method and getattr(self, name) is not None:
-                raise ValueError(
-                    f"beat_encoder method={self.method!r} does not accept a {name!r} sub-config"
-                )
-        return self
-
-    @property
-    def mlp_hidden(self) -> int | None:
-        if self.method == "gine":
-            return self.gine.mlp_hidden if self.gine is not None else None
-        if self.method == "gin":
-            return self.gin.mlp_hidden if self.gin is not None else None
-        return None
-
-    @property
-    def heads(self) -> int | None:
-        if self.method == "gatv2" and self.gatv2 is not None:
-            return self.gatv2.heads
-        return None
+    mlp_hidden: int = Field(default=256, gt=0)
+    heads: int = Field(default=4, gt=0)
+    attn_dropout: float | None = Field(default=None, ge=0.0, lt=1.0)
+    layerscale_init: float = Field(default=0.1, gt=0.0, allow_inf_nan=False)
+    ffn_mult: float = Field(default=2.0, gt=0.0, allow_inf_nan=False)
 
 
 class ModelConfig(BaseModel):
@@ -75,48 +35,50 @@ class ModelConfig(BaseModel):
     in_channels: int = Field(default=2, gt=0)
     edge_dim: int = Field(default=2, gt=0)
     beat_encoder: BeatEncoderConfig = Field(default_factory=BeatEncoderConfig)
-    dropout: float = Field(default=0.10, ge=0.0, le=1.0)
-    gatv2_heads: int = Field(default=4, gt=0)
-    gatv2_layers: int = Field(default=2, gt=0)
-    gatv2_max_edge_step: int = Field(default=1, gt=0)
-    gatv2_edge_step_mode: Literal["signed", "unsigned"] = "signed"
+    dropout: float = Field(default=0.08, ge=0.0, le=1.0)
     head_hidden_multiplier: float = Field(default=0.5, gt=0.0)
-    head_dropout: float = Field(default=0.04, ge=0.0, le=1.0)
+    head_dropout: float = Field(default=0.12, ge=0.0, le=1.0)
+    axial_layers: int = Field(default=2, gt=0)
+    axial_lead_layers: int = Field(default=1, ge=0)
+    axial_heads: int = Field(default=4, gt=0)
+    axial_dropout: float | None = Field(default=None, ge=0.0, lt=1.0)
 
     @model_validator(mode="after")
     def _heads_divide_hidden(self) -> ModelConfig:
-        if self.hidden_channels % self.gatv2_heads != 0:
+        if self.hidden_channels % self.axial_heads != 0:
             raise ValueError(
                 f"hidden_channels ({self.hidden_channels}) must be divisible by "
-                f"gatv2_heads ({self.gatv2_heads})"
+                f"axial_heads ({self.axial_heads})"
             )
         beat_heads = self.beat_encoder.heads
-        if beat_heads is not None and self.hidden_channels % beat_heads != 0:
+        if self.hidden_channels % beat_heads != 0:
             raise ValueError(
                 f"hidden_channels ({self.hidden_channels}) must be divisible by "
-                f"beat_encoder.gatv2.heads ({beat_heads})"
+                f"beat_encoder.heads ({beat_heads})"
+            )
+        if (self.hidden_channels // beat_heads) % 2 != 0:
+            raise ValueError(
+                f"beat_encoder head_dim ({self.hidden_channels // beat_heads}) "
+                "must be even for Continuous-Time RoPE"
             )
         return self
 
-    def build(self, *, num_classes: int, num_leads: int) -> HierGNNModel:
-        """Instantiate the :class:`HierGNNModel` this config describes.
-
-        Device placement and DDP wrapping stay with the caller
-        (``.to(device)`` / :func:`training.ddp.wrap_model`).
-        """
-        from models.hier_model import HierGNNModel
+    def build(self, *, num_classes: int, num_leads: int) -> LynxECGModel:
+        """Instantiate the :class:`LynxECGModel` this config describes."""
+        from models.hier_model import LynxECGModel
 
         beat = self.beat_encoder
         beat_kwargs: dict[str, Any] = {
-            "beat_encoder": beat.method,
             "beat_encoder_layers": beat.layers,
+            "beat_encoder_mlp_hidden": beat.mlp_hidden,
+            "beat_encoder_heads": beat.heads,
+            "beat_encoder_layerscale_init": beat.layerscale_init,
+            "beat_encoder_ffn_mult": beat.ffn_mult,
         }
-        if beat.mlp_hidden is not None:
-            beat_kwargs["beat_encoder_mlp_hidden"] = beat.mlp_hidden
-        if beat.heads is not None:
-            beat_kwargs["beat_encoder_heads"] = beat.heads
+        if beat.attn_dropout is not None:
+            beat_kwargs["beat_encoder_attn_dropout"] = beat.attn_dropout
 
-        return HierGNNModel(
+        return LynxECGModel(
             num_classes=num_classes,
             num_leads=num_leads,
             **beat_kwargs,
@@ -127,73 +89,37 @@ class ModelConfig(BaseModel):
 class OptimConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    epochs: int = Field(default=50, gt=0)
-    batch_size: int = Field(default=8, gt=0)
-    eval_batch_size: int | None = Field(
-        default=None,
-        gt=0,
-        description=(
-            "Batch size for the val/test loaders. Evaluation runs without "
-            "backward, so it tolerates a much larger batch than training on "
-            "the same VRAM. None = same as batch_size."
-        ),
-    )
-    gradient_accumulation_steps: int = Field(
-        default=1,
-        gt=0,
-        description=(
-            "Number of memory-limited micro-batches whose gradients are "
-            "accumulated before a single optimizer step, so the effective "
-            "batch size is ``batch_size * gradient_accumulation_steps``. Lets a "
-            "GPU that only fits ``batch_size`` examples reproduce the effective "
-            "batch size of a larger reference run. Micro-batch gradients are "
-            "averaged by example count (not by micro-batch count), so a full "
-            "window is mathematically equivalent to one forward/backward over "
-            "the concatenated examples; the trailing partial window (when an "
-            "epoch's micro-batch count is not a multiple of this value) still "
-            "gets exactly one gradient-clip + optimizer step. Default 1 = no "
-            "accumulation (standard one optimizer step per micro-batch)."
-        ),
-    )
-    lr: float = Field(default=1.28e-4, gt=0.0)
-    weight_decay: float = Field(default=6e-5, ge=0.0)
-    early_stop_patience: int = Field(default=10, gt=0)
+    epochs: int = Field(default=14, gt=0)
+    batch_size: int = Field(default=64, gt=0)
+    eval_batch_size: int | None = Field(default=None, gt=0)
+    gradient_accumulation_steps: int = Field(default=1, gt=0)
+    lr: float = Field(default=1.9e-3, gt=0.0)
+    weight_decay: float = Field(default=0.01, ge=0.0)
+    early_stop_patience: int = Field(default=16, gt=0)
     scheduler_patience: int = Field(default=2, ge=0)
     scheduler_factor: float = Field(default=0.5, gt=0.0, lt=1.0)
     eval_val_every_epochs: int = Field(default=1, gt=0)
     grad_clip_norm: float | None = Field(default=1.0)
+    compile: bool = Field(default=False)
+    log_every_steps: int = Field(default=50, gt=0)
+    num_workers: int = Field(default=2, ge=0)
+    shuffle_block_exams: int | None = Field(default=65536, gt=0)
+    seed: int = 0
+    schedule: Literal["plateau", "cosine"] = Field(default="cosine")
+    warmup_epochs: float = Field(default=0.0, ge=0.0)
+    ema_decay: float | None = Field(default=None, gt=0.0, lt=1.0)
 
     @model_validator(mode="after")
-    def _validate_grad_clip(self) -> OptimConfig:
+    def _validate_optim(self) -> OptimConfig:
         if self.grad_clip_norm is not None and (
             not math.isfinite(self.grad_clip_norm) or self.grad_clip_norm <= 0
         ):
             raise ValueError(
                 f"grad_clip_norm must be > 0 and finite, or None (off), got {self.grad_clip_norm}"
             )
+        if self.warmup_epochs > 0 and self.schedule != "cosine":
+            raise ValueError("warmup_epochs needs schedule='cosine'")
         return self
-
-    compile: bool = Field(
-        default=False,
-        description=(
-            "torch.compile(dynamic=True) the model for training and eval. "
-            "dynamic=True because batch node/edge counts vary; the first few "
-            "steps pay one-off compilation latency."
-        ),
-    )
-    log_every_steps: int = Field(default=50, gt=0)
-    num_workers: int = Field(default=2, ge=0)
-    shuffle_block_exams: int | None = Field(
-        default=65536,
-        gt=0,
-        description=(
-            "Locality window (in exams) for the train shuffle: every epoch visits "
-            "every train exam once, with block order and within-block order "
-            "shuffled so HDF5 reads stay page-cache friendly. None = fully random "
-            "shuffle."
-        ),
-    )
-    seed: int = 42
 
 
 class DDPConfig(BaseModel):
@@ -204,41 +130,55 @@ class DDPConfig(BaseModel):
 
 
 class SubgraphRepresentationConfig(BaseModel):
-    """Load-time beat-graph topology and edge-feature policy.
-
-    The defaults name the canonical loader behavior explicitly: use the
-    stored visibility edges and derive ``delta_t``/``delta_y`` from
-    their endpoints.
-    """
+    """Load-time beat-graph topology and edge-feature policy."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    adjacency: Literal["stored_visibility", "temporal_chain"] = "stored_visibility"
+    adjacency: Literal["dual_visibility", "upper_visibility", "temporal_chain"] = "dual_visibility"
     edge_attributes: Literal["derived", "zero"] = "derived"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _map_legacy_adjacency(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("adjacency") == "stored_visibility":
+            return {**data, "adjacency": "upper_visibility"}
+        return data
+
+
+class AugmentConfig(BaseModel):
+    """Load-time augmentation of train exams. Validation and test exams are never augmented."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    lead_dropout_p: float = Field(default=0.0, ge=0.0, le=1.0)
+    lead_dropout_max: int = Field(default=2, gt=0)
+    amplitude_scale: tuple[float, float] | None = None
+    amplitude_noise_std: float = Field(default=0.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _scale_range(self) -> AugmentConfig:
+        if self.amplitude_scale is not None:
+            lo, hi = self.amplitude_scale
+            if not 0.0 < lo <= hi:
+                raise ValueError(f"amplitude_scale must satisfy 0 < lo <= hi, got {lo}, {hi}")
+        return self
 
 
 class SamplingConfig(BaseModel):
-    """How each training epoch draws exams from the train split.
-
-    * ``mode="natural"`` (default): every train exam once per epoch, at the
-      natural class prevalence.
-    * ``mode="dynamic_pos_neg"``: every positive train exam plus a fresh sample
-      of ``n_neg`` negatives (exams with no positive class), drawn without
-      replacement each epoch. This is the protocol of *An Empirical Comparison
-      of ECG Foundation Models Across Modalities* (§3.3).
-
-    Both modes tune per-class thresholds on the same validation split.
-    """
+    """How each training epoch draws exams from the train split."""
 
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["natural", "dynamic_pos_neg"] = "natural"
     n_neg: int | None = Field(default=None, gt=0)
+    cyclic_ipw: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _n_neg_matches_mode(self) -> SamplingConfig:
         if self.mode == "dynamic_pos_neg" and self.n_neg is None:
             raise ValueError("mode='dynamic_pos_neg' requires n_neg (negatives per epoch)")
+        if self.mode == "natural" and self.cyclic_ipw:
+            raise ValueError("cyclic_ipw requires mode='dynamic_pos_neg'")
         if self.mode == "natural" and self.n_neg is not None:
             raise ValueError("mode='natural' does not accept n_neg")
         return self
@@ -249,29 +189,10 @@ class TrainPreset(BaseModel):
 
     run_name: str
     dataset_path: str
-    test_dataset_path: str | None = Field(
-        description=(
-            "Test HDF5 scored once with best_f1_val.pt after training. null skips the "
-            "test pass, for runs that must not see a test set (hyperparameter search)."
-        )
-    )
-    split: SplitName = Field(
-        description=(
-            "How the run divides the training HDF5. split_paper and split_patient_free "
-            "read their CSV from split_paths. split_normal draws 80/10/10 train/val/test "
-            "by exam with optim.seed; see training.splits."
-        )
-    )
-    split_paths: dict[FileSplitName, str] = Field(
-        default_factory=dict,
-        description=(
-            "CSV, plain or gzip, of each file split, with the columns exam_id and split "
-            "(train, val, or test for held-out exams). LYNX-ECG and the baselines read "
-            "the same file."
-        ),
-    )
+    test_dataset_path: str | None
+    split: SplitName
+    split_paths: dict[FileSplitName, str] = Field(default_factory=dict)
     results_dir: str = "results"
-    symmetrize_edges: bool = False
     subgraph_representation: SubgraphRepresentationConfig = Field(
         default_factory=SubgraphRepresentationConfig
     )
@@ -280,6 +201,7 @@ class TrainPreset(BaseModel):
     optim: OptimConfig = Field(default_factory=OptimConfig)
     ddp: DDPConfig = Field(default_factory=DDPConfig)
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
+    augment: AugmentConfig | None = None
 
     @model_validator(mode="after")
     def _file_split_has_path(self) -> TrainPreset:
@@ -290,7 +212,5 @@ class TrainPreset(BaseModel):
 
 def load_train_preset(path: Path | str) -> TrainPreset:
     """Load and validate a JSON training preset."""
-    p = Path(path)
-    with p.open("r") as f:
-        data = json.load(f)
-    return TrainPreset.model_validate(data)
+    with Path(path).open("r") as f:
+        return TrainPreset.model_validate(json.load(f))

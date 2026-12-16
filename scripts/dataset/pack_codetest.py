@@ -1,19 +1,9 @@
-"""Pack the public CODE-Test release into the HDF5 the dataset loaders read.
-
-CODE-Test (Zenodo 10.5281/zenodo.3625006) ships ``ecg_tracings.hdf5``,
-``attributes.csv``, and ``annotations/gold_standard.csv``. The loaders read one
-file, ``$ECG_DATASETS_ROOT/code15/codetest_raw.hdf5``, with the tracings, the
-cardiologist gold-standard labels, and their names. CODE-Test has no exam ids,
-so the row index is the exam id.
-
-The release stores the leads as DI, DII, DIII, AVL, AVF, AVR, V1..V6 (its
-README). The pack writes them in the order DI, DII, DIII, AVR, AVL, AVF,
-V1..V6 that the loaders read, and checks the limb-lead identities on the result.
-"""
+"""Pack the public CODE-Test release into the HDF5 the dataset loaders read."""
 
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import h5py
@@ -21,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from dataset.limb_leads import require_limb_lead_identities
+from ecg_artifact_io import staged_artifact
 
 RELEASE_LEAD_NAMES = ["DI", "DII", "DIII", "AVL", "AVF", "AVR", "V1", "V2", "V3", "V4", "V5", "V6"]
 LEAD_NAMES = ["DI", "DII", "DIII", "AVR", "AVL", "AVF", "V1", "V2", "V3", "V4", "V5", "V6"]
@@ -41,7 +32,10 @@ def pack(release_dir: Path, output: Path) -> None:
             f"attributes {len(attributes)}"
         )
     labels = gold[LABEL_NAMES].to_numpy(dtype=np.uint8)
-    with h5py.File(output, "x") as h5:
+    umask = os.umask(0)
+    os.umask(umask)
+    with staged_artifact(output) as staged, h5py.File(staged, "w") as h5:
+        staged.chmod(0o666 & ~umask)
         h5.create_dataset("tracings", data=tracings)
         h5.create_dataset("exam_id", data=np.arange(len(tracings), dtype=np.int64))
         h5.create_dataset("labels", data=labels)

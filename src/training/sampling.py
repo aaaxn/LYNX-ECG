@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Iterator
 
 import numpy as np
@@ -40,25 +41,41 @@ def _pad_and_shard(epoch_indices: np.ndarray, num_replicas: int, rank: int) -> n
     return epoch_indices[rank::num_replicas]
 
 
-class BlockShuffleSampler(Sampler[int]):
-    """Locality-preserving shuffle over dataset positions ``[0, num_samples)``.
+class _EpochSampler(Sampler[int], ABC):
+    seed: int
 
-    Positions are split into consecutive blocks of ``block_size``; each epoch
-    shuffles the block order *and* the positions within each block. With
-    ``num_samples <= block_size`` this degenerates to a full shuffle.
+    def __init__(self, num_replicas: int, rank: int) -> None:
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        if self.num_replicas <= 0:
+            raise ValueError(f"num_replicas must be > 0, got {self.num_replicas}")
+        if not 0 <= self.rank < self.num_replicas:
+            raise ValueError(
+                f"rank must satisfy 0 <= rank < num_replicas, "
+                f"got rank={self.rank}, num_replicas={self.num_replicas}"
+            )
+        self._epoch = 0
+        self._epoch_indices: np.ndarray | None = None
 
-    Identical ``(seed, epoch)`` ⇒ identical permutation on every rank, then
-    each rank takes the ``[rank::num_replicas]`` slice.
+    @abstractmethod
+    def _draw(self, rng: np.random.Generator) -> np.ndarray:
+        """Choose the global epoch order before padding and sharding."""
 
-    Args:
-        num_samples: Dataset length; positions ``[0, num_samples)`` are yielded
-            exactly once per epoch (modulo DDP padding).
-        block_size: Locality window in dataset positions. Must be > 0.
-        seed: Base seed; combined with the epoch number to derive the per-epoch
-            RNG. Same ``(seed, epoch)`` ⇒ same permutation on every process.
-        num_replicas: World size for DDP sharding (default 1 ⇒ no sharding).
-        rank: Rank for DDP sharding (default 0).
-    """
+    def set_epoch(self, epoch: int) -> None:
+        """Recompute the epoch index list for ``epoch`` (called once per epoch)."""
+        self._epoch = int(epoch)
+        rng = np.random.default_rng(np.random.SeedSequence([self.seed, self._epoch]))
+        self._epoch_indices = _pad_and_shard(self._draw(rng), self.num_replicas, self.rank)
+
+    def __iter__(self) -> Iterator[int]:
+        if self._epoch_indices is None:
+            self.set_epoch(self._epoch)
+        assert self._epoch_indices is not None
+        return iter(int(i) for i in self._epoch_indices)
+
+
+class BlockShuffleSampler(_EpochSampler):
+    """Locality-preserving shuffle over dataset positions ``[0, num_samples)``."""
 
     def __init__(
         self,
@@ -78,22 +95,9 @@ class BlockShuffleSampler(Sampler[int]):
         self.seed = int(seed)
         if self.seed < 0:
             raise ValueError(f"seed must be non-negative for BlockShuffleSampler, got {self.seed}")
-        self.num_replicas = int(num_replicas)
-        self.rank = int(rank)
-        if self.num_replicas <= 0:
-            raise ValueError(f"num_replicas must be > 0, got {self.num_replicas}")
-        if not 0 <= self.rank < self.num_replicas:
-            raise ValueError(
-                f"rank must satisfy 0 <= rank < num_replicas, "
-                f"got rank={self.rank}, num_replicas={self.num_replicas}"
-            )
-        self._epoch = 0
-        self._epoch_indices: np.ndarray | None = None
+        super().__init__(num_replicas, rank)
 
-    def set_epoch(self, epoch: int) -> None:
-        """Recompute the epoch index list for ``epoch`` (called once per epoch)."""
-        self._epoch = int(epoch)
-        rng = np.random.default_rng(np.random.SeedSequence([self.seed, self._epoch]))
+    def _draw(self, rng: np.random.Generator) -> np.ndarray:
         block_starts = np.arange(0, self.num_samples, self.block_size, dtype=np.int64)
         epoch_indices = np.empty(self.num_samples, dtype=np.int64)
         write_pos = 0
@@ -103,41 +107,14 @@ class BlockShuffleSampler(Sampler[int]):
             epoch_indices[write_pos : write_pos + (hi - lo)] = lo + rng.permutation(hi - lo)
             write_pos += hi - lo
 
-        self._epoch_indices = _pad_and_shard(epoch_indices, self.num_replicas, self.rank)
-
-    def _ensure_built(self) -> np.ndarray:
-        if self._epoch_indices is None:
-            self.set_epoch(self._epoch)
-        assert self._epoch_indices is not None
-        return self._epoch_indices
-
-    def __iter__(self) -> Iterator[int]:
-        indices = self._ensure_built()
-        return iter(int(i) for i in indices)
+        return epoch_indices
 
     def __len__(self) -> int:
         return int(np.ceil(self.num_samples / self.num_replicas))
 
 
-class DynamicPosNegSampler(Sampler[int]):
-    """Yield all positive positions and a fresh negative sample each epoch.
-
-    Use :meth:``from_labels`` to split a dataset's exams into the two pools.
-
-    Args:
-        pos_positions: Dataset positions of exams with at least one positive
-            class. All of them are in every epoch.
-        neg_positions: Dataset positions of exams with no positive class.
-        n_neg: Negatives to draw per epoch, without replacement. Must not
-            exceed the number of negatives.
-        seed: Base seed. The same ``(seed, epoch)`` gives the same epoch index
-            list on every process.
-        num_replicas: World size for DDP sharding.
-        rank: Rank for DDP sharding.
-        block_size: When set, the epoch is ordered by a locality-preserving
-            shuffle over windows of ``block_size`` positions. The epoch
-            composition does not change. ``None`` gives a fully random order.
-    """
+class DynamicPosNegSampler(_EpochSampler):
+    """Yield all positive positions and a fresh negative sample each epoch."""
 
     def __init__(
         self,
@@ -149,6 +126,7 @@ class DynamicPosNegSampler(Sampler[int]):
         num_replicas: int = 1,
         rank: int = 0,
         block_size: int | None = None,
+        cyclic_ipw: bool = False,
     ) -> None:
         self.pos_positions = np.ascontiguousarray(pos_positions, dtype=np.int64)
         self.neg_positions = np.ascontiguousarray(neg_positions, dtype=np.int64)
@@ -163,20 +141,14 @@ class DynamicPosNegSampler(Sampler[int]):
         self.seed = int(seed)
         if self.seed < 0:
             raise ValueError(f"seed must be non-negative for DynamicPosNegSampler, got {self.seed}")
-        self.num_replicas = int(num_replicas)
-        self.rank = int(rank)
-        if self.num_replicas <= 0:
-            raise ValueError(f"num_replicas must be > 0, got {self.num_replicas}")
-        if not 0 <= self.rank < self.num_replicas:
-            raise ValueError(
-                f"rank must satisfy 0 <= rank < num_replicas, "
-                f"got rank={self.rank}, num_replicas={self.num_replicas}"
-            )
+        super().__init__(num_replicas, rank)
+        self.cyclic_ipw = cyclic_ipw
+        if cyclic_ipw:
+            pool_rng = np.random.default_rng([self.seed, 0, 1])
+            self.neg_positions = pool_rng.permutation(self.neg_positions)
         self.block_size = int(block_size) if block_size is not None else None
         if self.block_size is not None and self.block_size <= 0:
             raise ValueError(f"block_size must be > 0 or None, got {self.block_size}")
-        self._epoch = 0
-        self._epoch_indices: np.ndarray | None = None
 
     @classmethod
     def from_labels(
@@ -188,12 +160,9 @@ class DynamicPosNegSampler(Sampler[int]):
         num_replicas: int = 1,
         rank: int = 0,
         block_size: int | None = None,
+        cyclic_ipw: bool = False,
     ) -> DynamicPosNegSampler:
-        """Build the sampler from ``[N, C]`` multi-hot labels in dataset order.
-
-        An exam with at least one positive class is a positive; an exam with
-        none is a negative.
-        """
+        """Build the sampler from ``[N, C]`` multi-hot labels in dataset order."""
         labels = np.asarray(labels)
         if labels.ndim != 2:
             raise ValueError(f"labels must be [N, C], got shape {labels.shape}")
@@ -206,6 +175,7 @@ class DynamicPosNegSampler(Sampler[int]):
             num_replicas=num_replicas,
             rank=rank,
             block_size=block_size,
+            cyclic_ipw=cyclic_ipw,
         )
 
     @property
@@ -213,26 +183,20 @@ class DynamicPosNegSampler(Sampler[int]):
         """Exams per epoch over all ranks, before DDP padding."""
         return int(self.pos_positions.size + self.n_neg)
 
-    def set_epoch(self, epoch: int) -> None:
-        """Recompute the epoch index list for ``epoch`` (called once per epoch)."""
-        self._epoch = int(epoch)
-        rng = np.random.default_rng(np.random.SeedSequence([self.seed, self._epoch]))
-        chosen_neg = rng.choice(self.neg_positions, size=self.n_neg, replace=False)
+    def _draw(self, rng: np.random.Generator) -> np.ndarray:
+        if self.cyclic_ipw:
+            start = self._epoch * self.n_neg % self.neg_positions.size
+            chosen_neg = self.neg_positions.take(np.arange(start, start + self.n_neg), mode="wrap")
+        else:
+            chosen_neg = rng.choice(self.neg_positions, size=self.n_neg, replace=False)
         epoch_indices = np.concatenate([self.pos_positions, chosen_neg])
+        if self.cyclic_ipw and (padding := -self.epoch_size % self.num_replicas):
+            extra = rng.choice(epoch_indices, size=padding, replace=padding > self.epoch_size)
+            epoch_indices = np.concatenate([epoch_indices, extra])
         if self.block_size is None:
             rng.shuffle(epoch_indices)
-        else:
-            epoch_indices = _block_local_shuffle(epoch_indices, self.block_size, rng)
-        self._epoch_indices = _pad_and_shard(epoch_indices, self.num_replicas, self.rank)
-
-    def _ensure_built(self) -> np.ndarray:
-        if self._epoch_indices is None:
-            self.set_epoch(self._epoch)
-        assert self._epoch_indices is not None
-        return self._epoch_indices
-
-    def __iter__(self) -> Iterator[int]:
-        return iter(int(i) for i in self._ensure_built())
+            return epoch_indices
+        return _block_local_shuffle(epoch_indices, self.block_size, rng)
 
     def __len__(self) -> int:
         return int(np.ceil(self.epoch_size / self.num_replicas))

@@ -39,11 +39,6 @@ def synthetic_ecg_inverted(synthetic_ecg_clean: np.ndarray) -> np.ndarray:
 
 
 @pytest.fixture(scope="session")
-def synthetic_ecg_noisy() -> np.ndarray:
-    return _read_only(_simulate(duration=10.0, sampling_rate=400, heart_rate=70, noise=0.1))
-
-
-@pytest.fixture(scope="session")
 def synthetic_ecg_flat() -> np.ndarray:
     return _read_only(np.zeros(4000, dtype=np.float32))
 
@@ -51,8 +46,3 @@ def synthetic_ecg_flat() -> np.ndarray:
 @pytest.fixture(scope="session")
 def synthetic_ecg_500hz() -> np.ndarray:
     return _read_only(_simulate(duration=10.0, sampling_rate=500, heart_rate=70, noise=0.0))
-
-
-@pytest.fixture(scope="session")
-def synthetic_ecg_fast_hr() -> np.ndarray:
-    return _read_only(_simulate(duration=10.0, sampling_rate=400, heart_rate=150, noise=0.0))
