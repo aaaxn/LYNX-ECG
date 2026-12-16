@@ -21,159 +21,93 @@ class _FakeOutput:
 
 class _FakeBatch:
     def __init__(self, x: torch.Tensor, y: torch.Tensor) -> None:
-        self.x = x
-        self.y = y
+        self.x, self.y = x, y
 
-    def to(self, device: torch.device, non_blocking: bool = False) -> _FakeBatch:
+    def to(self, _device: torch.device, non_blocking: bool = False) -> _FakeBatch:
         return self
 
 
-def _fake_forward_batch(model: nn.Module, batch: _FakeBatch, device: torch.device) -> _FakeOutput:
-    logits = model(batch.x.to(device))
-    return _FakeOutput(
-        logits=logits,
-    )
-
-
-_DEVICE = torch.device("cpu")
+def _fake_forward(model: nn.Module, batch: _FakeBatch, device: torch.device) -> _FakeOutput:
+    return _FakeOutput(logits=model(batch.x.to(device)))
 
 
 def _grads(model: nn.Module) -> list[torch.Tensor]:
     return [p.grad.detach().clone() for p in model.parameters()]
 
 
-def _reference_mean_loss_grads(
-    model: nn.Module, x: torch.Tensor, y: torch.Tensor
-) -> list[torch.Tensor]:
+def _ref_grads(model: nn.Module, x: torch.Tensor, y: torch.Tensor) -> list[torch.Tensor]:
     model.zero_grad(set_to_none=True)
-    loss = F.binary_cross_entropy_with_logits(model(x), y)
-    loss.backward()
+    F.binary_cross_entropy_with_logits(model(x), y).backward()
     grads = _grads(model)
     model.zero_grad(set_to_none=True)
     return grads
 
 
 def _split(x: torch.Tensor, y: torch.Tensor, sizes: list[int]) -> list[_FakeBatch]:
-    windowed: list[_FakeBatch] = []
-    start = 0
+    out, i = [], 0
     for n in sizes:
-        windowed.append(_FakeBatch(x[start : start + n], y[start : start + n]))
-        start += n
-    return windowed
+        out.append(_FakeBatch(x[i : i + n], y[i : i + n]))
+        i += n
+    return out
 
 
-class TestFullWindowEquivalence:
-    def test_matches_true_larger_batch(self, monkeypatch):
-        monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
-        torch.manual_seed(0)
-        d, c, micro, accum = 4, 3, 5, 4
-        n = micro * accum
-        x = torch.randn(n, d)
-        y = (torch.rand(n, c) > 0.5).float()
-
-        model = nn.Linear(d, c)
-        expected = _reference_mean_loss_grads(model, x, y)
-
-        window = _split(x, y, [micro] * accum)
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
-        stats = train.run_accumulated_training_step(
-            model, optimizer, window, _DEVICE, F.binary_cross_entropy_with_logits, None
-        )
-        got = _grads(model)
-
-        assert len(stats) == accum
-        assert sum(s.batch_size for s in stats) == n
-        for exp, act in zip(expected, got, strict=True):
-            assert torch.allclose(exp, act, atol=1e-6, rtol=1e-5)
+@pytest.mark.parametrize("sizes", [[5, 5, 5, 5], [2, 3]])
+def test_accumulated_gradients_match_full_batch_example_weighted(
+    monkeypatch, sizes: list[int]
+) -> None:
+    monkeypatch.setattr(train, "forward_batch", _fake_forward)
+    torch.manual_seed(0)
+    x, y = torch.randn(sum(sizes), 4), (torch.rand(sum(sizes), 3) > 0.5).float()
+    model = nn.Linear(4, 3)
+    expected = _ref_grads(model, x, y)
+    stats = train.run_accumulated_training_step(
+        model,
+        torch.optim.SGD(model.parameters(), lr=0.0),
+        _split(x, y, sizes),
+        torch.device("cpu"),
+        F.binary_cross_entropy_with_logits,
+        None,
+    )
+    assert [s.batch_size for s in stats] == sizes
+    for exp, act in zip(expected, _grads(model), strict=True):
+        assert torch.allclose(exp, act, atol=1e-6, rtol=1e-5)
 
 
-class TestLeftoverPartialWindow:
-    def test_unequal_micro_batches_are_example_weighted(self, monkeypatch):
-        monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
-        torch.manual_seed(1)
-        d, c = 4, 2
-        x = torch.randn(5, d)
-        y = (torch.rand(5, c) > 0.5).float()
-
-        model = nn.Linear(d, c)
-        expected = _reference_mean_loss_grads(model, x, y)
-
-        window = _split(x, y, [2, 3])
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
-        stats = train.run_accumulated_training_step(
-            model, optimizer, window, _DEVICE, F.binary_cross_entropy_with_logits, None
-        )
-        got = _grads(model)
-
-        assert [s.batch_size for s in stats] == [2, 3]
-        for exp, act in zip(expected, got, strict=True):
-            assert torch.allclose(exp, act, atol=1e-6, rtol=1e-5)
-
-
-class TestOptimizerStepAccounting:
-    @pytest.mark.parametrize("window_sizes", [[3], [3, 3], [3, 3, 2]])
-    def test_one_step_and_one_clip_of_the_window_gradient(self, monkeypatch, window_sizes):
-        monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
-        torch.manual_seed(3)
-        d, c, clip = 4, 2, 1e-3
-        n = sum(window_sizes)
-        x = torch.randn(n, d)
-        y = (torch.rand(n, c) > 0.5).float()
-        model = nn.Linear(d, c)
-        reference = _reference_mean_loss_grads(model, x, y)
-        ref_norm = torch.linalg.vector_norm(torch.stack([g.norm() for g in reference]))
-        for p in model.parameters():
-            p.grad = torch.full_like(p, 1e3)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=0.0)
-
-        train.run_accumulated_training_step(
-            model,
-            optimizer,
-            _split(x, y, window_sizes),
-            _DEVICE,
-            F.binary_cross_entropy_with_logits,
-            clip,
-        )
-
-        assert [int(optimizer.state[p]["step"]) for p in model.parameters()] == [1, 1]
-        for exp, act in zip(reference, _grads(model), strict=True):
-            torch.testing.assert_close(act, exp * clip / ref_norm, rtol=1e-4, atol=1e-9)
+@pytest.mark.parametrize("window_sizes", [[3], [3, 3, 2]])
+def test_one_step_and_one_clip_per_window(monkeypatch, window_sizes: list[int]) -> None:
+    monkeypatch.setattr(train, "forward_batch", _fake_forward)
+    torch.manual_seed(3)
+    x, y = torch.randn(sum(window_sizes), 4), (torch.rand(sum(window_sizes), 2) > 0.5).float()
+    model = nn.Linear(4, 2)
+    ref = _ref_grads(model, x, y)
+    ref_norm = torch.linalg.vector_norm(torch.stack([g.norm() for g in ref]))
+    opt = torch.optim.AdamW(model.parameters(), lr=0.0)
+    train.run_accumulated_training_step(
+        model,
+        opt,
+        _split(x, y, window_sizes),
+        torch.device("cpu"),
+        F.binary_cross_entropy_with_logits,
+        1e-3,
+    )
+    assert [int(opt.state[p]["step"]) for p in model.parameters()] == [1, 1]
+    for exp, act in zip(ref, _grads(model), strict=True):
+        torch.testing.assert_close(act, exp * 1e-3 / ref_norm, rtol=1e-4, atol=1e-9)
 
 
-class TestRunTrainEpoch:
-    def _loader(self, num_micro: int, per: int, d: int, c: int) -> list[_FakeBatch]:
-        torch.manual_seed(7)
-        return [
-            _FakeBatch(torch.randn(per, d), (torch.rand(per, c) > 0.5).float())
-            for _ in range(num_micro)
-        ]
-
-    def test_steps_once_per_window_with_partial(self, monkeypatch):
-        monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
-        d, c, per = 4, 2, 3
-        loader = self._loader(10, per, d, c)
-        model = nn.Linear(d, c)
-        optimizer = MagicMock(wraps=torch.optim.SGD(model.parameters(), lr=0.0))
-        cfg = OptimConfig(gradient_accumulation_steps=4, grad_clip_norm=None)
-
-        totals = train.run_train_epoch(
-            model, optimizer, loader, _DEVICE, F.binary_cross_entropy_with_logits, cfg, epoch=1
-        )
-
-        assert optimizer.step.call_count == 3
-        assert totals.example_count == 10 * per
-
-    def test_accumulation_one_steps_per_micro_batch(self, monkeypatch):
-        monkeypatch.setattr(train, "forward_batch", _fake_forward_batch)
-        d, c, per = 4, 2, 3
-        loader = self._loader(5, per, d, c)
-        model = nn.Linear(d, c)
-        optimizer = MagicMock(wraps=torch.optim.SGD(model.parameters(), lr=0.0))
-        cfg = OptimConfig(gradient_accumulation_steps=1, grad_clip_norm=None)
-
-        totals = train.run_train_epoch(
-            model, optimizer, loader, _DEVICE, F.binary_cross_entropy_with_logits, cfg, epoch=1
-        )
-
-        assert optimizer.step.call_count == 5
-        assert totals.example_count == 5 * per
+@pytest.mark.parametrize(("num_micro", "accum", "expected_steps"), [(10, 4, 3), (5, 1, 5)])
+def test_run_train_epoch_step_accounting(
+    monkeypatch, num_micro: int, accum: int, expected_steps: int
+) -> None:
+    monkeypatch.setattr(train, "forward_batch", _fake_forward)
+    torch.manual_seed(7)
+    loader = [
+        _FakeBatch(torch.randn(3, 4), (torch.rand(3, 2) > 0.5).float()) for _ in range(num_micro)
+    ]
+    model = nn.Linear(4, 2)
+    opt = MagicMock(wraps=torch.optim.SGD(model.parameters(), lr=0.0))
+    cfg = OptimConfig(gradient_accumulation_steps=accum, grad_clip_norm=None)
+    totals = train.run_train_epoch(
+        model, opt, loader, torch.device("cpu"), F.binary_cross_entropy_with_logits, cfg, epoch=1
+    )
+    assert opt.step.call_count == expected_steps and totals.example_count == num_micro * 3

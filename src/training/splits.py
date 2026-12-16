@@ -1,19 +1,4 @@
-"""Named splits of the training HDF5 and the exams a checkpoint may score.
-
-A run selects one split by name (``TrainPreset.split``):
-
-- ``split_paper`` and ``split_patient_free`` are file splits. A split file is
-  a CSV, plain or gzip, with the columns ``exam_id`` and ``split``. Each row
-  puts one exam in ``train``, ``val`` or ``test``. ``test`` rows are optional:
-  they are the exams that the split holds out. An exam that the file does not
-  list is not used. Other columns are not read.
-- ``split_normal`` draws the exams of the training HDF5 at random, by exam, into
-  80/10/10 train/val/test parts with the seed of the run. It does not consider
-  patients.
-
-The "test part" is the set of exams of the training HDF5 that a split holds out.
-The "test set" is always a separate HDF5 file.
-"""
+"""Named splits of the training HDF5 and the exams a checkpoint may score."""
 
 from __future__ import annotations
 
@@ -39,10 +24,7 @@ SPLIT_NAMES = ("train", "val", "test")
 
 @dataclass(frozen=True)
 class SplitFile:
-    """Exam IDs of the train, validation and test rows, as text.
-
-    ``test_ids`` is empty for a file without ``test`` rows.
-    """
+    """Exam IDs of the train, validation and test rows, as text."""
 
     train_ids: np.ndarray
     val_ids: np.ndarray
@@ -50,12 +32,7 @@ class SplitFile:
 
 
 def read_split_file(path: Path | str) -> SplitFile:
-    """Read and validate a split CSV. A ``.gz`` file is read as gzip.
-
-    Raises ``ValueError`` when the columns ``exam_id`` and ``split`` are not
-    both present, an exam ID is empty or repeated, a split name is not
-    ``train``, ``val`` or ``test``, or ``train`` or ``val`` is empty.
-    """
+    """Read and validate a split CSV. A ``.gz`` file is read as gzip."""
     path = Path(path)
     frame = pd.read_csv(path, dtype=str, keep_default_na=False)
     if not set(SPLIT_COLUMNS) <= set(frame.columns):
@@ -94,13 +71,14 @@ def write_split_file(path: Path | str, *, train_ids: Sequence[str], val_ids: Seq
     read_split_file(path)
 
 
-def draw_normal_split(total_exams: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Draw the train, val and test parts of ``split_normal`` by exam.
+def exam_id_order(exam_ids: np.ndarray) -> np.ndarray:
+    """Return the positions of ``exam_ids`` in exam ID order."""
+    ids = np.asarray(exam_ids, dtype=str)
+    return np.lexsort((ids, np.char.str_len(ids)))
 
-    Val and test each get ``total_exams // 10`` exams, and train gets the rest.
-    Returns sorted int64 positions. The same ``total_exams`` and ``seed`` give
-    the same parts.
-    """
+
+def draw_normal_split(total_exams: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Draw the train, val and test parts of ``split_normal`` by exam."""
     held_out = total_exams // 10
     if held_out == 0:
         raise ValueError(f"split_normal needs at least 10 exams, got {total_exams}")
@@ -114,20 +92,16 @@ PART_UNUSED, PART_TRAIN, PART_VAL, PART_TEST = 0, 1, 2, 3
 
 
 def exam_ids_sha256(exam_ids: np.ndarray) -> str:
-    """Return the sha256 of the newline-joined exam IDs. It identifies an HDF5 file."""
+    """Return the sha256 of the newline-joined exam IDs."""
     return hashlib.sha256("\n".join(map(str, exam_ids)).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
 class SplitRecord:
-    """The split of a run, as its checkpoints keep it.
-
-    ``part`` is uint8 with one ``PART_*`` code per exam of the training HDF5, in
-    file order. ``exam_ids_sha256`` identifies the training HDF5.
-    """
+    """The split of a run, as its checkpoints keep it."""
 
     name: SplitName
-    exam_ids_sha256: str
+    sorted_exam_ids_sha256: str
     part: np.ndarray
 
 
@@ -139,27 +113,23 @@ def build_split_record(
     val_idx: np.ndarray,
     test_part_idx: np.ndarray,
 ) -> SplitRecord:
-    """Return the record of a split. Raises ``ValueError`` when the parts overlap."""
+    """Return the record of a split given by file positions."""
     part = np.full(meta.total_exams, PART_UNUSED, dtype=np.uint8)
     for code, idx in ((PART_TRAIN, train_idx), (PART_VAL, val_idx), (PART_TEST, test_part_idx)):
         if (part[idx] != PART_UNUSED).any():
             raise ValueError(f"the parts of {name} overlap")
         part[idx] = code
-    return SplitRecord(name=name, exam_ids_sha256=exam_ids_sha256(meta.exam_ids), part=part)
+    order = exam_id_order(meta.exam_ids)
+    return SplitRecord(
+        name=name,
+        sorted_exam_ids_sha256=exam_ids_sha256(meta.exam_ids[order]),
+        part=part[order],
+    )
 
 
 @dataclass(frozen=True)
 class ResolvedSplits:
-    """Per-run split resolution result.
-
-    ``test_part_idx`` spans the training HDF5: the exams that the split holds
-    out. It is empty for a split file without ``test`` rows. ``test_idx`` spans
-    the separate test HDF5 described by ``test_meta``. A preset without a test
-    HDF5 has ``test_meta=None`` and an empty ``test_idx``. ``ids_absent`` counts,
-    for each of ``train``, ``val`` and ``test``, the exams of the split file that
-    the training HDF5 does not contain (exams that graph QC rejected). It is
-    all zeros for ``split_normal``.
-    """
+    """Per-run split resolution result."""
 
     name: SplitName
     train_idx: np.ndarray
@@ -172,40 +142,42 @@ class ResolvedSplits:
 
 
 def resolve_splits(preset: TrainPreset, meta: HDF5Meta) -> ResolvedSplits:
-    """Map the split that the preset selects onto the training HDF5.
-
-    For a file split, exams that the HDF5 does not contain are skipped and
-    counted for each part. A part of the file with no exam in the HDF5 raises
-    ``ValueError``. A patient with exams in two parts is leakage and raises
-    ``ValueError``. ``split_normal`` does not consider patients. For every split, a class with no validation positive has no
-    F1-optimal threshold and raises ``ValueError``. A test HDF5 that is the
-    training HDF5 raises ``ValueError``, because it holds train and val exams.
-    """
+    """Map the split that the preset selects onto the training HDF5."""
     index = pd.Index(meta.exam_ids)
     if not index.is_unique:
         raise ValueError(f"{preset.dataset_path}: exam_id values are not unique")
 
+    order = exam_id_order(meta.exam_ids)
     if preset.split == "split_normal":
         source = preset.split
-        train_idx, val_idx, test_part_idx = draw_normal_split(meta.total_exams, preset.optim.seed)
+        parts = {
+            part: order[ranks]
+            for part, ranks in zip(
+                SPLIT_NAMES, draw_normal_split(meta.total_exams, preset.optim.seed), strict=True
+            )
+        }
         ids_absent = dict.fromkeys(SPLIT_NAMES, 0)
     else:
         source = preset.split_paths[preset.split]
         split = read_split_file(source)
-        parts: dict[str, np.ndarray] = {}
+        parts = {}
         ids_absent = {}
         for part, ids in zip(
             SPLIT_NAMES, (split.train_ids, split.val_ids, split.test_ids), strict=True
         ):
             positions = index.get_indexer(ids)
-            parts[part] = np.sort(positions[positions >= 0]).astype(np.int64)
+            parts[part] = positions[positions >= 0]
             ids_absent[part] = int((positions < 0).sum())
             if ids.size and parts[part].size == 0:
                 raise ValueError(f"no {part} exam of {source} is in {preset.dataset_path}")
-        train_idx, val_idx, test_part_idx = parts["train"], parts["val"], parts["test"]
 
         if meta.patient_ids is not None:
             for first, second in (("train", "val"), ("train", "test"), ("val", "test")):
+                small, large = sorted((parts[first], parts[second]), key=len)
+                if not small.size:
+                    continue
+                if set(meta.patient_ids[small].flat).isdisjoint(meta.patient_ids[large].flat):
+                    continue
                 shared = np.intersect1d(
                     meta.patient_ids[parts[first]], meta.patient_ids[parts[second]]
                 )
@@ -214,6 +186,17 @@ def resolve_splits(preset: TrainPreset, meta: HDF5Meta) -> ResolvedSplits:
                         f"{shared.size} patients have exams in both {first} and {second} "
                         f"of {source}, e.g. {shared[:5].tolist()}"
                     )
+
+    record = build_split_record(
+        preset.split,
+        meta,
+        train_idx=parts["train"],
+        val_idx=parts["val"],
+        test_part_idx=parts["test"],
+    )
+    train_idx, val_idx, test_part_idx = (
+        order[record.part == code].astype(np.int64) for code in (PART_TRAIN, PART_VAL, PART_TEST)
+    )
 
     val_positives = meta.exam_labels[val_idx].sum(axis=0)
     empty = [
@@ -225,9 +208,6 @@ def resolve_splits(preset: TrainPreset, meta: HDF5Meta) -> ResolvedSplits:
             "per-class thresholds cannot be tuned"
         )
 
-    record = build_split_record(
-        preset.split, meta, train_idx=train_idx, val_idx=val_idx, test_part_idx=test_part_idx
-    )
     if preset.test_dataset_path is None:
         test_meta = None
         test_idx = np.empty(0, dtype=np.int64)
@@ -261,24 +241,11 @@ def scorable_exams(
     exam_ids: Sequence[str] | None,
     test_part: bool,
 ) -> np.ndarray:
-    """Return the sorted positions of the exams of ``meta`` that a checkpoint may score.
+    """Return sorted exam positions of ``meta`` that a checkpoint may score.
 
-    ``record`` is the split record of the checkpoint. ``exam_ids`` selects
-    listed exams, and ``test_part`` selects the test part of the split of the
-    checkpoint. Without either, the selection is every exam of the file.
-
-    On the training HDF5 of the checkpoint, a selection that holds a train or
-    val exam of the split raises ``ValueError``. On another file, the selection
-    is scored as it is.
-
-    The guard identifies the training HDF5 by the sha256 of its exam IDs in file
-    order. It does not recognize a copy with another exam order or with a subset
-    of the exams, and it scores such a file with no check.
-
-    ``record`` is ``None`` for a checkpoint written before split records. Such
-    a checkpoint scores every exam of any file with no check, its training
-    HDF5 included. It refuses ``exam_ids`` and ``test_part``, because nothing
-    can check that the selected exams are held out.
+    Matches the training HDF5 by the SHA-256 of its sorted exam IDs (row-order
+    invariant); a subset copy of the training HDF5 has a different digest and is
+    treated as external without checking overlap.
     """
     if exam_ids is not None and test_part:
         raise ValueError("select exams with an exam ID list or with the test part, not both")
@@ -305,16 +272,19 @@ def scorable_exams(
             raise ValueError("the exam ID list repeats an exam")
         selected = np.sort(positions).astype(np.int64)
 
-    if record.exam_ids_sha256 != exam_ids_sha256(meta.exam_ids):
+    order = exam_id_order(meta.exam_ids)
+    if record.sorted_exam_ids_sha256 != exam_ids_sha256(meta.exam_ids[order]):
         if test_part:
             raise ValueError(
                 f"{dataset_path} is not the training file of the checkpoint, so it has "
                 f"no test part of {record.name}"
             )
         return selected
+    part = np.empty_like(record.part)
+    part[order] = record.part
 
     if test_part:
-        test_positions = np.flatnonzero(record.part == PART_TEST).astype(np.int64)
+        test_positions = np.flatnonzero(part == PART_TEST).astype(np.int64)
         if test_positions.size == 0:
             raise ValueError(
                 f"the split file of {record.name} has no test rows, so it has no test "
@@ -322,7 +292,7 @@ def scorable_exams(
             )
         return test_positions
 
-    seen = selected[np.isin(record.part[selected], (PART_TRAIN, PART_VAL))]
+    seen = selected[np.isin(part[selected], (PART_TRAIN, PART_VAL))]
     if seen.size:
         raise ValueError(
             f"{seen.size} selected exams of {dataset_path} are train or val exams of "

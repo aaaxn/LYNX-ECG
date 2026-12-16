@@ -1,17 +1,9 @@
-"""``train`` CLI: build dataset, model, run train + evaluate.
-
-Each run writes to ``<results_dir>/<run_name>_<split>_s<seed>/``.
-
-When ``--launcher ddp`` is set and the process is NOT already under
-``torchrun`` (no ``RANK`` / ``WORLD_SIZE`` in env), the CLI re-exec's itself
-under ``torchrun --nproc_per_node=<gpus>``. Once re-entered, RANK is set and
-the normal DDP path runs. ``--ddp-devices "0,1"`` sets ``CUDA_VISIBLE_DEVICES``
-on the relaunched process tree.
-"""
+"""``train`` CLI: build dataset, model, run train + evaluate."""
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from collections.abc import Sequence
@@ -24,8 +16,13 @@ import torch
 from config.train_models import TrainPreset, load_train_preset
 from config.vocabulary import SplitName
 from training import ddp
+from training.checkpoint import load_checkpoint, load_model_state, validate_resume_checkpoint
 from training.evaluate import evaluate_test, require_final_metrics
-from training.hdf5_meta import assert_model_meta_compatible, read_hdf5_meta
+from training.hdf5_meta import (
+    assert_model_meta_compatible,
+    read_hdf5_meta,
+    require_compatible_dataset,
+)
 from training.inference import resolve_device
 from training.loaders import build_loaders
 from training.run_summary import (
@@ -36,88 +33,51 @@ from training.run_summary import (
     write_run_summary,
 )
 from training.splits import resolve_splits
-from training.train import train, write_history_json
+from training.train import train, validate_resume_optim_and_scheduler, write_history_json
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train the hierarchical ECG graph classifier.")
-    src = parser.add_mutually_exclusive_group(required=True)
+    p = argparse.ArgumentParser(description="Train the LYNX v3 hierarchical ECG graph classifier.")
+    src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--config", type=Path, help="Path to a JSON training preset.")
-    src.add_argument("--preset", type=str, help="Name of a preset under configs/train/<name>.json.")
-    parser.add_argument(
-        "--dataset-path",
-        type=Path,
-        default=None,
-        help="Override the dataset HDF5 path (else read from preset).",
-    )
-    parser.add_argument(
-        "--test-dataset-path",
-        type=Path,
-        default=None,
-        help="Override the test dataset HDF5 path (else read from preset).",
-    )
-    parser.add_argument(
-        "--results-dir",
-        type=Path,
-        default=None,
-        help="Override the root output directory (else read from preset).",
-    )
-    parser.add_argument(
-        "--launcher",
-        choices=("single", "ddp"),
-        default=None,
-        help="Override preset.ddp.launcher.",
-    )
-    parser.add_argument(
-        "--gpus",
-        type=int,
-        default=None,
-        help="Override preset.ddp.gpus (sanity check vs torchrun).",
-    )
-    parser.add_argument(
-        "--ddp-devices",
-        type=str,
-        default=None,
-        help="Comma-separated CUDA device ids, one per rank. The torchrun relaunch "
-        "exports them as CUDA_VISIBLE_DEVICES. Ignored when the process already runs "
-        "under torchrun.",
-    )
-    parser.add_argument("--seed", type=int, default=None, help="Override preset.optim.seed.")
-    parser.add_argument(
-        "--split",
-        choices=get_args(SplitName),
-        default=None,
-        help="Override preset.split. A file split reads its CSV from preset.split_paths.",
-    )
-    parser.add_argument(
-        "--device",
-        choices=("auto", "cuda", "cpu"),
-        default="auto",
-        help="Device selection (default 'auto' picks CUDA if available).",
-    )
-    return parser.parse_args(argv)
+    src.add_argument("--preset", type=str, help="Preset name under configs/train/<name>.json.")
+    p.add_argument("--dataset-path", type=Path, default=None)
+    p.add_argument("--test-dataset-path", type=Path, default=None)
+    p.add_argument("--results-dir", type=Path, default=None)
+    p.add_argument("--launcher", choices=("single", "ddp"), default=None)
+    p.add_argument("--gpus", type=int, default=None)
+    p.add_argument("--ddp-devices", type=str, default=None)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--resume", type=Path, default=None)
+    p.add_argument("--resume-from-ema", action="store_true")
+    p.add_argument("--split", choices=get_args(SplitName), default=None)
+    p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    return p.parse_args(argv)
 
 
 def _resolve_preset_path(args: argparse.Namespace) -> Path:
-    if args.config is not None:
-        return Path(args.config)
-    return Path("configs/train") / f"{args.preset}.json"
+    return (
+        Path(args.config)
+        if args.config is not None
+        else Path("configs/train") / f"{args.preset}.json"
+    )
 
 
 def _apply_overrides(preset: TrainPreset, args: argparse.Namespace) -> TrainPreset:
     payload = preset.model_dump()
-    if args.dataset_path is not None:
-        payload["dataset_path"] = str(args.dataset_path)
-    if args.test_dataset_path is not None:
-        payload["test_dataset_path"] = str(args.test_dataset_path)
-    if args.results_dir is not None:
-        payload["results_dir"] = str(args.results_dir)
+    for field in ("dataset_path", "test_dataset_path", "results_dir"):
+        val = getattr(args, field)
+        if val is not None:
+            payload[field] = str(val)
     if args.launcher is not None:
         payload["ddp"]["launcher"] = args.launcher
     if args.gpus is not None:
         payload["ddp"]["gpus"] = int(args.gpus)
     if args.seed is not None:
         payload["optim"]["seed"] = int(args.seed)
+    if args.epochs is not None:
+        payload["optim"]["epochs"] = int(args.epochs)
     if args.split is not None:
         payload["split"] = args.split
     return TrainPreset.model_validate(payload)
@@ -127,34 +87,18 @@ def _relaunch_under_torchrun(
     args: argparse.Namespace, preset: TrainPreset, argv: Sequence[str] | None
 ) -> None:
     forwarded = list(argv) if argv is not None else sys.argv[1:]
-    cmd = [
-        "torchrun",
-        f"--nproc_per_node={int(preset.ddp.gpus)}",
-        "-m",
-        "cli.train",
-        *forwarded,
-    ]
+    cmd = ["torchrun", f"--nproc_per_node={int(preset.ddp.gpus)}", "-m", "cli.train", *forwarded]
     env = os.environ.copy()
     if args.ddp_devices is not None:
-        devices = [device.strip() for device in args.ddp_devices.split(",")]
-        if any(not device for device in devices):
-            raise ValueError(
-                f"--ddp-devices contains an empty device id: {args.ddp_devices!r}. "
-                "Pass a comma-separated list with no empty entries."
-            )
+        devices = [d.strip() for d in args.ddp_devices.split(",")]
+        if any(not d for d in devices):
+            raise ValueError(f"--ddp-devices contains an empty device id: {args.ddp_devices!r}")
         if len(set(devices)) != len(devices):
-            raise ValueError(
-                f"--ddp-devices contains duplicate device ids: {args.ddp_devices!r}. "
-                "Each torchrun rank requires a distinct visible GPU."
-            )
+            raise ValueError(f"--ddp-devices contains duplicate device ids: {args.ddp_devices!r}")
         if len(devices) != int(preset.ddp.gpus):
             raise ValueError(
-                f"--ddp-devices lists {len(devices)} device id(s) "
-                f"({args.ddp_devices!r}) but preset.ddp.gpus={int(preset.ddp.gpus)}. "
-                f"torchrun would spawn {int(preset.ddp.gpus)} ranks over "
-                f"{len(devices)} visible GPU(s), causing rank/device collisions or "
-                f"idle GPUs. Pass exactly {int(preset.ddp.gpus)} comma-separated "
-                f"device ids, or align --gpus / ddp.gpus with the device list."
+                f"--ddp-devices lists {len(devices)} device(s) ({args.ddp_devices!r}) "
+                f"but preset.ddp.gpus={int(preset.ddp.gpus)}"
             )
         env["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
     print(f"[train] re-launching under torchrun: {' '.join(cmd)}", file=sys.stderr)
@@ -162,18 +106,10 @@ def _relaunch_under_torchrun(
 
 
 def _assert_world_size_matches(preset: TrainPreset) -> None:
-    actual = int(os.environ["WORLD_SIZE"])
-    expected = int(preset.ddp.gpus)
+    actual, expected = int(os.environ["WORLD_SIZE"]), int(preset.ddp.gpus)
     if actual != expected:
         raise ValueError(
-            f"DDP world-size mismatch: torchrun set WORLD_SIZE={actual} but "
-            f"preset.ddp.gpus={expected}. On a single node these MUST be equal. "
-            f"Relaunch with `torchrun --nproc_per_node={expected} -m cli.train ...` "
-            f"(or drop the manual torchrun and let `--launcher ddp` self-relaunch), "
-            f"or set ddp.gpus={actual} in the preset (equivalently pass --gpus {actual}). "
-            f"Refusing to start: loaders would shard across {actual} ranks while the "
-            f"run config and summary claim {expected}. Multi-node / elastic runs "
-            f"(WORLD_SIZE != per-node gpus) are not supported."
+            f"DDP world-size mismatch: WORLD_SIZE={actual} != preset.ddp.gpus={expected}"
         )
 
 
@@ -205,6 +141,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     test_meta = splits.test_meta
     test_dataset_path = None if preset.test_dataset_path is None else Path(preset.test_dataset_path)
 
+    if args.resume_from_ema and args.resume is None:
+        raise ValueError("--resume-from-ema requires --resume")
+
     train_loader, val_loader, test_loader = build_loaders(
         dataset_path=Path(preset.dataset_path),
         num_leads=num_leads,
@@ -219,19 +158,67 @@ def main(argv: Sequence[str] | None = None) -> int:
         test_dataset_path=test_dataset_path,
         shuffle_block_exams=preset.optim.shuffle_block_exams,
         eval_batch_size=preset.optim.eval_batch_size,
-        symmetrize_edges=preset.symmetrize_edges,
         subgraph_representation=preset.subgraph_representation,
         sampling=preset.sampling,
+        augment=preset.augment,
     )
 
     torch.manual_seed(preset.optim.seed)
     base_model = preset.model.build(num_classes=num_classes, num_leads=num_leads).to(device)
+    run_dir = Path(preset.results_dir) / f"{preset.run_name}_{preset.split}_s{preset.optim.seed}"
+
+    resume_state: dict[str, Any] | None = None
+    resume_epoch: int | None = None
+    if args.resume is not None:
+        resume_state = load_checkpoint(args.resume)
+        require_compatible_dataset(
+            resume_state,
+            Path(preset.dataset_path),
+            ckpt_label="resume checkpoint",
+        )
+        expected_hparams = getattr(base_model, "hparams", None)
+        resume_epoch = validate_resume_checkpoint(
+            resume_state,
+            target_epochs=preset.optim.epochs,
+            subgraph_representation=preset.subgraph_representation,
+            split_record=splits.record,
+            expected_hparams=expected_hparams,
+            ema_enabled=preset.optim.ema_decay is not None,
+            allow_ema_warm_resume=bool(args.resume_from_ema),
+        )
+        steps_per_epoch = math.ceil(len(train_loader) / preset.optim.gradient_accumulation_steps)
+        validate_resume_optim_and_scheduler(
+            resume_state,
+            optim=preset.optim,
+            steps_per_epoch=steps_per_epoch,
+        )
+        for fname in ("best_f1_val.pt", "best_pr_auc_val.pt"):
+            existing = run_dir / fname
+            if existing.exists():
+                existing_state = load_checkpoint(existing)
+                require_compatible_dataset(
+                    existing_state,
+                    Path(preset.dataset_path),
+                    ckpt_label=f"existing {fname}",
+                )
+                validate_resume_checkpoint(
+                    existing_state,
+                    target_epochs=resume_epoch,
+                    subgraph_representation=preset.subgraph_representation,
+                    split_record=splits.record,
+                    expected_hparams=expected_hparams,
+                    ema_enabled=False,
+                    allow_equal_epoch=True,
+                    label=f"existing {fname}",
+                )
+        state_key = "live_model_state" if "live_model_state" in resume_state else "model_state"
+        load_model_state(base_model, resume_state, key=state_key)
+
     model = ddp.wrap_and_compile_model(
         base_model,
         use_compile=preset.optim.compile,
     )
 
-    run_dir = Path(preset.results_dir) / f"{preset.run_name}_{preset.split}_s{preset.optim.seed}"
     if ddp.is_main_process():
         run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -303,6 +290,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "count": count,
                     "pct": float(count) / test_total * 100.0 if test_total > 0 else 0.0,
                 }
+        if args.resume is not None and resume_epoch is not None:
+            summary["resumed_from"] = str(args.resume)
+            summary["resumed_epoch"] = resume_epoch
+            if args.resume_from_ema:
+                summary["resumed_from_ema_warm"] = True
         write_run_summary(summary, run_dir / "run_summary.json")
         write_preset_snapshot(preset, run_dir / "preset.json")
         print(format_run_summary(summary), flush=True)
@@ -316,9 +308,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset_fingerprint=meta.fingerprint,
         device=device,
         ckpt_dir=run_dir,
-        symmetrize_edges=preset.symmetrize_edges,
         subgraph_representation=preset.subgraph_representation,
         split_record=splits.record,
+        resume_state=resume_state,
+        resume_path=args.resume,
+        allow_ema_warm_resume=bool(args.resume_from_ema),
     )
 
     if ddp.is_main_process():

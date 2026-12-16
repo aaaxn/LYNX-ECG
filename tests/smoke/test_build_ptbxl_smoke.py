@@ -17,7 +17,7 @@ def test_smoke_build_ptbxl_200(tmp_path, ecg_datasets_root):
         pytest.skip(f"PTB-XL metadata not found under {ptbxl_dir}")
 
     repo_root = Path(__file__).resolve().parents[2]
-    config = repo_root / "configs" / "dataset" / "smoke" / "ptbxl_tp_smoke_200.json"
+    config = repo_root / "configs" / "dataset" / "smoke" / "ptbxl_vw_pip_smoke_200.json"
     assert config.exists(), f"missing preset: {config}"
 
     repo_under_test = tmp_path / "repo"

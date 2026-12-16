@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
+import multiprocessing
+import os
+import shutil
+import signal
 import sys
+import tempfile
 import time
-from collections.abc import Callable, Sequence, Sized
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence, Sized
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
 from itertools import batched, chain
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import joblib
-from joblib import Parallel, delayed
+import numpy as np
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -25,131 +31,73 @@ from rich.progress import (
 
 from config.models import DatasetConfig, load_config
 from dataset import __version__
-from dataset.builder import process_exam
 from dataset.filename import (
     derive_dataset_filename,
     derive_output_path,
     derive_reports_dir,
 )
-from dataset.hdf5_writer import DatasetWriter
-from dataset.labels import (
-    LabelContractError,
-    validate_label_definition,
-    validate_label_vector,
+from dataset.hdf5_writer import (
+    BULK_DATASETS,
+    DatasetWriter,
+    next_carry,
 )
-from dataset.limb_leads import LeadOrderError, require_limb_lead_identities
+from dataset.labels import LabelContractError
+from dataset.limb_leads import LeadOrderError, check_limb_lead_residuals
 from dataset.loaders import get_loader
+from dataset.pipeline import (
+    BlockOutput,
+    SampleBlock,
+    encode_block,
+    load_block_array,
+    process_block,
+    validate_label_chunk,
+)
 from dataset.prefetch import prefetch_iter
-from dataset.qa import validate_dataset
+from dataset.qa import GraphQAError, validate_dataset
 from dataset.report import BuildReport
 from ecg_artifact_io import staged_artifact
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="dataset",
-        description="Build a LYNX-ECG HDF5 satisfying the current dataset contract.",
+    p = argparse.ArgumentParser(
+        prog="dataset", description="Build a LYNX-ECG HDF5 satisfying the current dataset contract."
     )
-    parser.add_argument("--config", required=True, type=Path, help="Path to a DatasetConfig JSON.")
-    parser.add_argument(
-        "--jobs",
-        type=int,
-        default=None,
-        help="Parallel workers (-1 = all cores). Default: config.build.jobs (16).",
-    )
-    parser.add_argument(
-        "--chunk-size",
-        type=int,
-        default=None,
-        help="Exams per load/process/write chunk. Default: config.build.chunk_size (4096).",
-    )
-    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing HDF5 output.")
-    parser.add_argument(
-        "--output", type=Path, default=None, help="Override the derived output filename."
-    )
-    parser.add_argument(
-        "--limit-exams",
-        type=int,
-        default=None,
-        help="Override config.limit_exams; appears in filename token.",
-    )
-    parser.add_argument(
-        "--no-sort-output",
-        action="store_true",
-        help="Do not sort exams by exam_id within each processing chunk.",
-    )
-    parser.add_argument(
-        "--repo-root",
-        type=Path,
-        default=None,
-        help="Repo root for derived output / reports paths (default: current working directory).",
-    )
-    return parser.parse_args(argv)
+    p.add_argument("--config", required=True, type=Path, help="Path to a DatasetConfig JSON.")
+    p.add_argument("--jobs", type=int, default=None, help="Parallel workers (-1 = all cores).")
+    p.add_argument("--chunk-size", type=int, default=None, help="Exams per processing chunk.")
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing HDF5 output.")
+    p.add_argument("--output", type=Path, default=None, help="Override derived output filename.")
+    p.add_argument("--limit-exams", type=int, default=None, help="Override config.limit_exams.")
+    p.add_argument("--no-sort-output", action="store_true", help="Disable within-chunk sorting.")
+    p.add_argument("--packed-source", type=Path, default=None, help="CODE-100 packed source dir.")
+    p.add_argument("--repo-root", type=Path, default=None, help="Repo root for derived paths.")
+    return p.parse_args(argv)
 
 
 def _apply_overrides(config: DatasetConfig, args: argparse.Namespace) -> DatasetConfig:
-    updates: dict = {}
-    if args.limit_exams is not None:
-        updates["limit_exams"] = int(args.limit_exams)
-    if args.output is not None:
-        updates["output_path"] = str(args.output)
+    updates: dict[str, Any] = {
+        k: v
+        for k, v in (
+            ("limit_exams", None if args.limit_exams is None else int(args.limit_exams)),
+            ("output_path", None if args.output is None else str(args.output)),
+        )
+        if v is not None
+    }
+    build_updates = {
+        k: v
+        for k, v in (
+            ("jobs", None if args.jobs is None else int(args.jobs)),
+            ("chunk_size", None if args.chunk_size is None else int(args.chunk_size)),
+            ("overwrite", True if args.overwrite else None),
+            ("sort_output", False if args.no_sort_output else None),
+        )
+        if v is not None
+    }
+    if build_updates:
+        updates["build"] = config.build.model_copy(update=build_updates)
     if updates:
         config = config.model_copy(update=updates)
-
-    build_updates: dict = {}
-    if args.jobs is not None:
-        build_updates["jobs"] = int(args.jobs)
-    if args.chunk_size is not None:
-        build_updates["chunk_size"] = int(args.chunk_size)
-    if args.overwrite:
-        build_updates["overwrite"] = True
-    if args.no_sort_output:
-        build_updates["sort_output"] = False
-    if build_updates:
-        new_build = config.build.model_copy(update=build_updates)
-        config = config.model_copy(update={"build": new_build})
-
     return DatasetConfig.model_validate(config.model_dump())
-
-
-@contextlib.contextmanager
-def _joblib_progress(advance: Callable[[int], None] | None):
-    class _Callback(joblib.parallel.BatchCompletionCallBack):
-        def __call__(self, *args, **kwargs):
-            if advance is not None:
-                advance(self.batch_size)
-            return super().__call__(*args, **kwargs)
-
-    old = joblib.parallel.BatchCompletionCallBack
-    joblib.parallel.BatchCompletionCallBack = _Callback
-    try:
-        yield
-    finally:
-        joblib.parallel.BatchCompletionCallBack = old
-
-
-def _process_with_jobs(
-    samples,
-    config: DatasetConfig,
-    *,
-    advance: Callable[[int], None] | None = None,
-):
-    jobs = int(config.build.jobs)
-    if jobs == 1:
-        for sample in samples:
-            yield process_exam(sample, config)
-            if advance is not None:
-                advance(1)
-        return
-
-    pre_dispatch = "2*n_jobs" if jobs == -1 else max(1, 2 * jobs)
-    with _joblib_progress(advance):
-        yield from Parallel(
-            n_jobs=jobs,
-            backend="loky",
-            return_as="generator",
-            pre_dispatch=pre_dispatch,
-        )(delayed(process_exam)(s, config) for s in samples)
 
 
 def _iter_loader_batches(loader, batch_size: int):
@@ -161,50 +109,190 @@ def _iter_loader_batches(loader, batch_size: int):
     yield from (list(b) for b in batched(loader, batch_size))
 
 
-def _validate_label_chunk(
-    samples: Sequence,
-    *,
-    expected_names: tuple[str, ...] | None = None,
-    expected_taxonomy: str | None = None,
-    chunk_context: str,
-) -> tuple[tuple[str, ...], str]:
-    if not samples:
-        raise LabelContractError(f"{chunk_context}: loader yielded an empty exam chunk")
-
-    if expected_names is None:
-        contract_names, contract_taxonomy = validate_label_definition(
-            samples[0].label_names,
-            samples[0].label_taxonomy,
-            context=f"{chunk_context} exam {samples[0].exam_id}",
-        )
-    else:
-        if expected_taxonomy is None:
-            raise LabelContractError(f"{chunk_context}: expected taxonomy is missing")
-        contract_names = expected_names
-        contract_taxonomy = expected_taxonomy
-
-    for sample in samples:
-        context = f"{chunk_context} exam {sample.exam_id}"
-        names, _taxonomy = validate_label_definition(
-            sample.label_names,
-            sample.label_taxonomy,
-            context=context,
-            expected_names=contract_names,
-            expected_taxonomy=contract_taxonomy,
-        )
-        validate_label_vector(
-            sample.labels,
-            num_classes=len(names),
-            context=f"{context} labels",
-        )
-    return contract_names, contract_taxonomy
-
-
 def _exam_sort_key(exam_id: str) -> tuple[int, object]:
-    """Uses ``str.isdecimal`` (not ``isdigit``): ``isdigit`` is also true for chars
-    like superscripts that ``int()`` cannot parse, which would raise here.
-    """
+    """Sort decimal exam IDs numerically before non-decimal strings."""
     return (0, int(exam_id)) if exam_id.isdecimal() else (1, exam_id)
+
+
+BLOCK_EXAMS = 256
+
+
+class _InlinePool:
+    def submit(self, fn: Callable, *args) -> Future:
+        future: Future = Future()
+        future.set_result(fn(*args))
+        return future
+
+    def map(self, fn: Callable, *iterables):
+        return map(fn, *iterables)
+
+
+def _exam_chunks(loader, config: DatasetConfig, map_fn: Callable) -> Iterator[list]:
+    chunk_size = int(config.build.chunk_size)
+    sort_output = config.build.sort_output
+    if hasattr(loader, "scan"):
+        whole = loader.scan(map_fn)
+        n = len(whole)
+        for lo in range(0, n, chunk_size):
+            order = list(range(lo, min(lo + chunk_size, n)))
+            if sort_output:
+                order.sort(key=lambda i: _exam_sort_key(str(whole.exam_ids[i])))
+            yield [whole.take(part) for part in batched(order, BLOCK_EXAMS)]
+        return
+    for chunk in prefetch_iter(_iter_loader_batches(loader, batch_size=chunk_size), depth=1):
+        if sort_output:
+            chunk.sort(key=lambda s: _exam_sort_key(s.exam_id))
+        yield [SampleBlock(tuple(part)) for part in batched(chunk, BLOCK_EXAMS)]
+
+
+def _dataset_writer(
+    path: Path,
+    config: DatasetConfig,
+    label_taxonomy: str,
+    label_names: tuple[str, ...],
+) -> DatasetWriter:
+    return DatasetWriter(
+        path,
+        config=config,
+        label_taxonomy=label_taxonomy,
+        label_names=label_names,
+        created_by_version=__version__,
+        overwrite=True,
+    )
+
+
+class _BlockWriter:
+    def __init__(self, writer: DatasetWriter, rep: BuildReport) -> None:
+        self.writer = writer
+        self.rep = rep
+        self.carries = {name: col.carry for name, col in writer.columns.items()}
+        self.cleaner = ThreadPoolExecutor(1)
+        self.removals: list[Future] = []
+        self.exams_kept = 0
+        self.exams_skipped = 0
+        self.residuals: list[np.ndarray] = []
+
+    def tables(self, out: BlockOutput, chunk_index: int, last_in_chunk: bool) -> dict:
+        self.rep.append_skips(out.skips)
+        self.rep.add_counts(out.counts)
+        self.exams_kept += out.exams_kept
+        self.exams_skipped += out.exams_skipped
+        self.residuals.append(out.limb_residuals)
+        if last_in_chunk:
+            check_limb_lead_residuals(
+                np.concatenate(self.residuals), context=f"source chunk {chunk_index}"
+            )
+            self.residuals = []
+        if out.exam_ids:
+            self.writer.append_compact_exams(
+                exam_ids=out.exam_ids,
+                patient_ids=out.patient_ids,
+                strat_folds=out.strat_folds,
+                labels=out.labels,
+                source_rates=out.source_rates,
+                exam_scale=out.exam_scale,
+                exam_lead_mask=out.exam_lead_mask,
+                exam_lead_polarity=out.exam_lead_polarity,
+                exam_n_edges=out.exam_n_edges,
+                beats_per_exam=out.beats_per_exam,
+                graphs_per_exam=out.graphs_per_exam,
+                nodes_per_exam=out.nodes_per_exam,
+                beat_start=np.array(load_block_array(out.directory, "beat_start"), copy=True),
+                beat_end=np.array(load_block_array(out.directory, "beat_end"), copy=True),
+                beat_rpeak=np.array(load_block_array(out.directory, "beat_rpeak"), copy=True),
+            )
+        for name, n_rows in out.rows.items():
+            self.writer.columns[name].n_rows += n_rows
+        carries = self.carries
+        self.carries = {
+            name: next_carry(carries[name], load_block_array(out.directory, name), axis)
+            if out.rows[name]
+            else carries[name]
+            for name, axis in BULK_DATASETS.items()
+        }
+        return carries
+
+    def chunks(self, out: BlockOutput, encoded: dict) -> None:
+        for name, (sizes, masks) in encoded.items():
+            if sizes.size:
+                payloads = np.memmap(out.directory / f"{name}.chunks", dtype=np.uint8, mode="r")
+                self.writer.columns[name].write(memoryview(payloads), sizes, masks)
+                del payloads
+        self.removals.append(self.cleaner.submit(shutil.rmtree, out.directory))
+
+    def close(self) -> tuple[int, int, int]:
+        for name, carry in self.carries.items():
+            self.writer.columns[name].carry = carry
+        self.writer.finalize()
+        self.cleaner.shutdown()
+        for removal in self.removals:
+            removal.result()
+        return self.writer.n_graphs, self.writer.n_nodes, self.writer.n_edges
+
+    def __enter__(self) -> _BlockWriter:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.cleaner.shutdown()
+        self.writer.__exit__(exc_type, exc, tb)
+
+
+def _run_blocks(
+    chunks: Iterator[list],
+    pool,
+    block_writer: _BlockWriter,
+    config: DatasetConfig,
+    label_names: tuple[str, ...],
+    label_taxonomy: str,
+    scratch: Path,
+    max_inflight: int,
+    advance: Callable[[int], None] | None,
+) -> None:
+    processing: deque[tuple[int, bool, int, Future]] = deque()
+    encoding: deque[tuple[BlockOutput, Future]] = deque()
+    compression = config.build.compression
+
+    def finish_processing() -> None:
+        chunk_index, last, n_exams, future = processing.popleft()
+        out = future.result()
+        carries = block_writer.tables(out, chunk_index, last)
+        encoding.append((out, pool.submit(encode_block, out.directory, carries, compression)))
+        if advance is not None:
+            advance(n_exams)
+
+    def finish_encoding() -> None:
+        out, future = encoding.popleft()
+        block_writer.chunks(out, future.result())
+
+    def make_room(limit: int) -> None:
+        while len(processing) + len(encoding) >= limit:
+            if encoding and (encoding[0][1].done() or not processing):
+                finish_encoding()
+            else:
+                finish_processing()
+
+    n_blocks = 0
+    for chunk_index, blocks in enumerate(chunks):
+        for block_index, block in enumerate(blocks):
+            make_room(max_inflight)
+            future = pool.submit(
+                process_block,
+                block,
+                config,
+                label_names,
+                label_taxonomy,
+                scratch / f"block{n_blocks:07d}",
+                f"source chunk {chunk_index}",
+            )
+            processing.append((chunk_index, block_index == len(blocks) - 1, len(block), future))
+            n_blocks += 1
+    make_room(1)
+
+
+def _scratch_root() -> Path:
+    shm = Path("/dev/shm")
+    root = shm if shm.is_dir() and os.access(shm, os.W_OK) else None
+    return Path(tempfile.mkdtemp(prefix="ecg-build-", dir=root))
 
 
 class _BuildNotPublishError(Exception):
@@ -251,34 +339,46 @@ def main(argv: Sequence[str] | None = None) -> int:
             config.source_variant,
             limit_exams=config.limit_exams,
             ptbxl_label_mapping=config.ptbxl_label_mapping,
+            packed_dir=args.packed_source,
         )
     except FileNotFoundError as exc:
         console.print(f"[red]Loader error:[/red] {exc}")
         return 2
 
-    chunk_size = int(config.build.chunk_size)
+    jobs = int(config.build.jobs)
+    n_workers = joblib.cpu_count() if jobs == -1 else jobs
+    previous_sigterm = signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
+    context = None
+    if n_workers == 1:
+        pool = _InlinePool()
+    else:
+        context = multiprocessing.get_context("forkserver")
+        context.set_forkserver_preload(["dataset.pipeline"])
+        pool = ProcessPoolExecutor(max_workers=n_workers, mp_context=context)
+    scratch = _scratch_root()
 
     console.print("Processing exams ...")
+    started = time.monotonic()
     try:
-        batch_iter = prefetch_iter(_iter_loader_batches(loader, batch_size=chunk_size), depth=1)
         try:
-            first_chunk = next(batch_iter)
-        except StopIteration:
-            console.print("[red]No exams found in source.[/red]")
+            chunks = _exam_chunks(loader, config, pool.map)
+            try:
+                first_chunk = next(chunks)
+            except StopIteration:
+                console.print("[red]No exams found in source.[/red]")
+                return 2
+            label_names, label_taxonomy = validate_label_chunk(
+                first_chunk[0].load(),
+                chunk_context="initial source chunk",
+            )
+            total = len(cast("Sized", loader)) if hasattr(loader, "__len__") else None
+        except LabelContractError as exc:
+            console.print(f"[red]Label contract error:[/red] {exc}")
             return 2
-        label_names, label_taxonomy = _validate_label_chunk(
-            first_chunk,
-            chunk_context="initial source chunk",
-        )
-        total = len(cast("Sized", loader)) if hasattr(loader, "__len__") else None
-    except LabelContractError as exc:
-        console.print(f"[red]Label contract error:[/red] {exc}")
-        return 2
-    except FileNotFoundError as exc:
-        console.print(f"[red]Loader error:[/red] {exc}")
-        return 2
+        except FileNotFoundError as exc:
+            console.print(f"[red]Loader error:[/red] {exc}")
+            return 2
 
-    try:
         with staged_artifact(output_path, overwrite=config.build.overwrite) as staged_path:
             with (
                 BuildReport(
@@ -287,16 +387,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     dataset_filename=filename,
                     hdf5_path=output_path,
                 ) as rep,
-                DatasetWriter(
-                    staged_path,
-                    config=config,
-                    label_taxonomy=label_taxonomy,
-                    label_names=label_names,
-                    created_by_version=__version__,
-                    overwrite=True,
-                ) as writer,
+                _BlockWriter(
+                    _dataset_writer(staged_path, config, label_taxonomy, label_names), rep
+                ) as block_writer,
             ):
-                is_tty = sys.stdout.isatty()
                 progress_cm = (
                     Progress(
                         TextColumn("[bold blue]{task.description}"),
@@ -310,88 +404,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                         TimeRemainingColumn(),
                         console=console,
                     )
-                    if is_tty
+                    if sys.stdout.isatty()
                     else nullcontext()
                 )
                 with progress_cm as progress:
-                    load_task = (
-                        progress.add_task("Loading", total=total) if progress is not None else None
+                    advance = None
+                    if progress is not None:
+                        task = progress.add_task("Processing", total=total)
+                        advance = lambda n: progress.advance(task, advance=n)  # noqa: E731
+                    _run_blocks(
+                        chain([first_chunk], chunks),
+                        pool,
+                        block_writer,
+                        config,
+                        label_names,
+                        label_taxonomy,
+                        scratch,
+                        max_inflight=1 if n_workers == 1 else 2 * n_workers + 2,
+                        advance=advance,
                     )
-                    process_task = (
-                        progress.add_task("Processing", total=total)
-                        if progress is not None
-                        else None
-                    )
-                    advance_load = (
-                        (lambda n: progress.advance(load_task, advance=n))
-                        if progress is not None and load_task is not None
-                        else None
-                    )
-                    advance = (
-                        (lambda n: progress.advance(process_task, advance=n))
-                        if progress is not None and process_task is not None
-                        else None
-                    )
-                    started = time.monotonic()
-                    exams_kept = 0
-                    exams_skipped = 0
-
-                    def _handle_result(result):
-                        nonlocal exams_kept, exams_skipped
-                        rep.append_skips(result.all_skips())
-                        rep.increment_exam(kept=bool(result.success), leads_seen=len(result.leads))
-                        if result.success:
-                            exams_kept += 1
-                        else:
-                            exams_skipped += 1
-                        for ld in result.leads:
-                            rep.record_lead(
-                                valid=ld.valid,
-                                candidate_beats=ld.n_graphs
-                                + sum(1 for sk in ld.skips if sk.level == "beat"),
-                                kept_beats=ld.n_graphs,
-                            )
-                        if (
-                            result.success
-                            and result.metadata is not None
-                            and result.packed is not None
-                        ):
-                            return result.metadata, result.packed
-                        return None
-
-                    def _process_chunk(chunk_samples: list) -> None:
-                        if config.build.sort_output:
-                            chunk_samples.sort(key=lambda s: _exam_sort_key(s.exam_id))
-                        exam_batches = []
-                        for result in _process_with_jobs(chunk_samples, config, advance=advance):
-                            exam_batch = _handle_result(result)
-                            if exam_batch is not None:
-                                exam_batches.append(exam_batch)
-                        if exam_batches:
-                            writer.add_packed_exam_batch(exam_batches)
-
-                    for chunk_index, chunk in enumerate(chain([first_chunk], batch_iter)):
-                        _validate_label_chunk(
-                            chunk,
-                            expected_names=label_names,
-                            expected_taxonomy=label_taxonomy,
-                            chunk_context=f"source chunk {chunk_index}",
-                        )
-                        require_limb_lead_identities(
-                            (sample.signal for sample in chunk),
-                            context=f"source chunk {chunk_index}",
-                        )
-                        if advance_load is not None:
-                            advance_load(len(chunk))
-                        _process_chunk(chunk)
-
+                n_graphs_written, n_nodes, n_edges = block_writer.close()
+                exams_kept = block_writer.exams_kept
+                exams_skipped = block_writer.exams_skipped
                 rep.record_writer_totals(
-                    n_graphs=writer.n_graphs,
-                    n_nodes=writer.n_nodes,
-                    n_edges=writer.n_edges,
+                    n_graphs=n_graphs_written, n_nodes=n_nodes, n_edges=n_edges
                 )
-
-            n_graphs_written = writer.n_graphs
 
             if n_graphs_written == 0:
                 console.print(
@@ -400,14 +437,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 raise _BuildNotPublishError(1)
 
-            jobs = config.build.jobs
             try:
-                validate_dataset(staged_path, workers=jobs if jobs > 0 else joblib.cpu_count())
+                validate_dataset(staged_path, workers=n_workers, per_graph=False)
             except ValueError as exc:
                 console.print(f"[red]Build aborted:[/red] QA failed on staged output: {exc}")
                 raise _BuildNotPublishError(1) from exc
     except _BuildNotPublishError as exc:
         return exc.return_code
+    except GraphQAError as exc:
+        console.print(f"[red]Build aborted:[/red] QA failed: {exc}")
+        return 1
     except LabelContractError as exc:
         console.print(f"[red]Label contract error:[/red] {exc}")
         return 2
@@ -419,6 +458,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"[red]Output already exists:[/red] {output_path}\n  Pass --overwrite to replace it."
         )
         return 2
+    finally:
+        if isinstance(pool, ProcessPoolExecutor):
+            pool.shutdown(cancel_futures=True)
+        shutil.rmtree(scratch, ignore_errors=True)
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
     elapsed = time.monotonic() - started
     summary = {
@@ -434,24 +478,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     console.print(f"  report.json: {reports_dir / 'report.json'}")
     if (reports_dir / "skipped.jsonl").exists():
         console.print(f"  skipped:     {reports_dir / 'skipped.jsonl'}")
-
-    if config.visualization.smoke_during_build and n_graphs_written > 0:
-        smoke_path = reports_dir / "figures" / f"smoke.{config.visualization.format}"
-        try:
-            import h5py
-
-            from dataset.visualize import render_smoke_figure
-
-            with h5py.File(output_path, "r") as f:
-                fig = render_smoke_figure(f)
-            smoke_path.parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(smoke_path, dpi=config.visualization.dpi, bbox_inches="tight")
-            import matplotlib.pyplot as plt
-
-            plt.close(fig)
-            console.print(f"  smoke:       {smoke_path}")
-        except Exception as exc:
-            console.print(f"[yellow]![/yellow] smoke figure not generated: {exc}")
 
     return 0
 

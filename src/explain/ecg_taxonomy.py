@@ -1,9 +1,4 @@
-"""Dependency-light names and orders shared by ECG explanation workflows.
-
-This module defines the small domain taxonomy used across regional analyses and
-visualizations.  It intentionally depends only on the standard library so core
-region types and display names do not pull in Torch, Pydantic, or plotting code.
-"""
+"""Dependency-light ECG region names, expected diagnostic windows, and 12-lead labels."""
 
 from __future__ import annotations
 
@@ -27,7 +22,6 @@ EXPECTED_REGION: dict[str, ECGRegion] = {
 }
 
 MORPHOLOGY_CLASSES: tuple[str, ...] = tuple(EXPECTED_REGION)
-
 REGION_ORDER: tuple[str, ...] = tuple(region.value for region in ECGRegion)
 REGION_PAIRS: tuple[tuple[str, str], ...] = tuple(combinations(REGION_ORDER, 2))
 SINGLE_PAIR_STATE_ORDER: tuple[str, ...] = (
@@ -38,7 +32,6 @@ SINGLE_PAIR_STATE_ORDER: tuple[str, ...] = (
 REGION_PAIR_STATE_ORDER: tuple[str, ...] = tuple(
     state for state in SINGLE_PAIR_STATE_ORDER if "+" in state
 )
-
 TWELVE_LEAD_DISPLAY_NAMES: tuple[str, ...] = (
     "I",
     "II",
@@ -53,7 +46,4 @@ TWELVE_LEAD_DISPLAY_NAMES: tuple[str, ...] = (
     "V5",
     "V6",
 )
-
 OutputScale = Literal["probability", "logit"]
-DurationName = Literal[ECGRegion.PR, ECGRegion.QRS, ECGRegion.T]
-Polarity = Literal[-1, 1]

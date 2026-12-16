@@ -49,14 +49,7 @@ def paper_metric_values(
     probabilities: np.ndarray,
     thresholds: np.ndarray,
 ) -> dict[str, float]:
-    """Compute the three paper macro metrics directly from probabilities.
-
-    This is the probability-input equivalent of :func:`training.metrics.compute_metrics`
-    restricted to the reported AUROC, AUPRC, and F1 keys. F1 uses ``thresholds``,
-    the ``[classes]`` cutoffs that the model tuned on its validation split. Classes without
-    positive support are excluded from each macro, matching that module's
-    contract.
-    """
+    """Compute the three paper macro metrics directly from probabilities."""
 
     labels, probabilities = _validate_labels_and_probabilities(labels, probabilities)
     thresholds = np.asarray(thresholds, dtype=np.float64)

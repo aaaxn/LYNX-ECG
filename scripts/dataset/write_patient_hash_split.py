@@ -1,10 +1,4 @@
-"""Write the patient-hash train/val split of a graph HDF5 as a split file.
-
-A patient goes to val when
-``sha256(f"{patient_id}:{seed}") % 10000 < val_fraction * 10000``. The paper's
-CODE100 runs used ``--val-fraction 0.02 --seed 42``. The output is the CSV of
-``split_paper``: put it in ``split_paths.split_paper`` of a train config.
-"""
+"""Write the patient-hash train/val split of a graph HDF5 as a split file."""
 
 from __future__ import annotations
 

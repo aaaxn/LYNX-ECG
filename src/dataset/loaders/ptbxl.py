@@ -1,18 +1,4 @@
-"""PTB-XL loader.
-
-Streams one exam at a time. Reads ``ptbxl_database.csv`` and
-``scp_statements.csv`` for metadata and labels. Two label spaces are supported
-(``label_mapping``):
-
-- ``superclass5`` (default): PTB-XL's native 5-class diagnostic superclass
-  (``NORM, MI, STTC, CD, HYP``), taxonomy ``ptbxl_superclass_v1.0.3``.
-- ``code6_strict``: PTB-XL SCP codes mapped onto the
-  code15 6-class taxonomy (``1dAVb, RBBB, LBBB, SB, AF, ST``), so a CODE-trained
-  checkpoint can be scored on PTB-XL as an external evaluation set.
-
-Signal data comes from WFDB records under ``records100/`` or ``records500/``
-according to the chosen ``sampling_rate``.
-"""
+"""PTB-XL loader."""
 
 from __future__ import annotations
 
@@ -48,12 +34,7 @@ def code6_scp_mapping() -> dict[str, tuple[str, ...]]:
 
 
 def code6_labels_from_scp(scp_codes: dict, mapping: dict[str, tuple[str, ...]]) -> np.ndarray:
-    """Multi-hot CODE-6 label vector for one exam, by SCP-code presence.
-
-    ``scp_codes`` is PTB-XL's per-exam ``{code: likelihood}`` dict; only the keys
-    (presence) are read, never the likelihood values. The output is ordered by
-    :data:`CODE_6CLASS_LABEL_NAMES`.
-    """
+    """Multi-hot CODE-6 label vector for one exam, by SCP-code presence."""
     present = set(scp_codes)
     labels = np.zeros(len(CODE_6CLASS_LABEL_NAMES), dtype=np.uint8)
     for i, label in enumerate(CODE_6CLASS_LABEL_NAMES):

@@ -16,12 +16,7 @@ __all__ = [
 
 @dataclass
 class MetricCI:
-    """Point estimate and a percentile confidence interval for one metric.
-
-    ``n_effective`` is the number of bootstrap resamples that yielded a finite
-    value for this key. From :func:`bootstrap_scalar_ci`, it is the number of
-    finite sample values.
-    """
+    """Point estimate and a percentile confidence interval for one metric."""
 
     point: float
     lo: float
@@ -41,29 +36,7 @@ def paired_bootstrap_model_differences(
     alpha: float = 0.05,
     seed: int = 0,
 ) -> dict[str, dict[str, MetricCI]]:
-    """Paired percentile CIs for one reference model minus each comparator.
-
-    ``model_scores`` maps model names to arrays shaped
-    ``[trained_seeds, exams, classes]``. The number of trained seeds may differ
-    between models, but every array must describe the same exams, in the same
-    order, with the same class columns as ``labels``. ``model_thresholds``
-    maps the same names to ``[trained_seeds, classes]`` decision thresholds
-    that each trained seed tuned on its validation split. For both the
-    full-sample point and every bootstrap resample, ``metric_fn(labels, scores,
-    thresholds)`` is evaluated separately on each trained seed and then
-    averaged within model. The reported estimand
-    is therefore
-
-    ``mean_seed(metric(reference)) - mean_seed(metric(comparator))``.
-
-    Every model and seed receives the identical resampled exam indices. Seeds
-    themselves are not resampled, so the interval is conditional on the
-    supplied trained runs.
-
-    Returns:
-        ``{comparator: {metric_key: MetricCI}}``. Positive values favor the
-        reference model for metrics where larger is better.
-    """
+    """Paired percentile CIs for one reference model minus each comparator."""
     labels = np.asarray(labels)
     if labels.ndim != 2:
         raise ValueError(f"labels must have shape [exams, classes], got {labels.shape}")
@@ -192,29 +165,8 @@ def bootstrap_scalar_ci(
     n_boot: int = 2000,
     alpha: float = 0.05,
     seed: int = 0,
-    statistic_axis: bool = False,
 ) -> MetricCI:
-    """Percentile bootstrap CI for a ``statistic`` of a 1-D sample.
-
-    Resamples the elements of ``values`` with replacement ``n_boot`` times and
-    takes the ``[alpha/2, 1-alpha/2]`` percentiles of the resampled statistic.
-
-    Non-finite values are dropped before resampling. The point estimate is the
-    statistic on the full (finite) sample.
-
-    ``statistic_axis=True`` declares that ``statistic`` accepts an ``axis=``
-    keyword (e.g. ``np.mean``, ``np.median``) and switches to a one-shot
-    vectorized resample: all ``n_boot`` index draws are generated in a single
-    ``(n_boot, n)`` array and reduced with ``statistic(resampled, axis=1)``,
-    instead of looping over ``n_boot`` Python-level calls. ``numpy.random.
-    Generator.integers`` consumes its underlying bitstream in the same
-    row-major order whether it is asked for one ``(n_boot, n)`` draw or
-    ``n_boot`` sequential ``(n,)`` draws, so for a fixed ``seed`` this path
-    draws the *same* resample indices as the loop path and, given an
-    axis-aware ``statistic``, reproduces its output exactly. If
-    ``statistic`` does not actually accept ``axis=``, the resulting
-    ``TypeError`` propagates uncaught.
-    """
+    """Percentile bootstrap CI for a ``statistic`` of a 1-D sample."""
     arr = np.asarray(values, dtype=np.float64).ravel()
     arr = arr[np.isfinite(arr)]
     if arr.size == 0:
@@ -226,13 +178,8 @@ def bootstrap_scalar_ci(
 
     rng = np.random.default_rng(seed)
     n = arr.size
-    if statistic_axis:
-        idx = rng.integers(0, n, size=(n_boot, n))
-        stats = np.asarray(statistic(arr[idx], axis=1), dtype=np.float64)
-    else:
-        stats = np.empty(n_boot, dtype=np.float64)
-        for i in range(n_boot):
-            stats[i] = statistic(arr[rng.integers(0, n, size=n)])
+    idx = rng.integers(0, n, size=(n_boot, n))
+    stats = np.asarray(statistic(arr[idx], axis=1), dtype=np.float64)
 
     lo_pct, hi_pct = 100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)
     lo, hi = np.percentile(stats, [lo_pct, hi_pct])
@@ -246,14 +193,7 @@ def median_iqr_ci(
     alpha: float = 0.05,
     seed: int = 0,
 ) -> dict[str, float]:
-    """Median, IQR, and a percentile bootstrap CI on the median, as a flat dict.
-
-    Returns ``{median, q25, q75, ci_lo, ci_hi, n}`` ready for JSON. The IQR
-    (``q25``/``q75``) describes the spread of the per-item sample; ``ci_lo`` /
-    ``ci_hi`` is the bootstrap uncertainty on the median *estimate* itself.
-    Non-finite values are dropped; an empty or all-NaN sample yields all-NaN
-    fields with ``n=0``.
-    """
+    """Median, IQR, and a percentile bootstrap CI on the median, as a flat dict."""
     a = np.asarray(values, dtype=np.float64).ravel()
     a = a[np.isfinite(a)]
     if a.size == 0:
@@ -265,9 +205,7 @@ def median_iqr_ci(
             "ci_hi": float("nan"),
             "n": 0,
         }
-    ci = bootstrap_scalar_ci(
-        a, statistic=np.median, n_boot=n_boot, alpha=alpha, seed=seed, statistic_axis=True
-    )
+    ci = bootstrap_scalar_ci(a, statistic=np.median, n_boot=n_boot, alpha=alpha, seed=seed)
     return {
         "median": float(np.median(a)),
         "q25": float(np.percentile(a, 25)),

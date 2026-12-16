@@ -1,26 +1,4 @@
-"""CODE-15 / CODE-test loader.
-
-Both share the upstream packed HDF5 schema:
-
-- ``tracings``   ``[N, T, L]`` float32 (sample-major; transposed to ``[L, T]``),
-  leads in the order DI, DII, DIII, AVR, AVL, AVF, V1..V6. The CODE-Test
-  release stores AVL, AVF, AVR; ``scripts/dataset/pack_codetest.py`` reorders
-  them. The build checks the order with :mod:`dataset.limb_leads`.
-- ``exam_id``    ``[N]`` int, converted to string by the loader.
-- ``patient_id`` ``[N]`` int (CODE-15 only; ``codetest`` lacks this key).
-- ``labels``     ``[N, 6]`` uint8 multi-hot.
-- ``label_names`` attr. The **physical** column order of ``labels``. The raw
-  CODE files pack the classes as ``[1dAVb, RBBB, LBBB, SB, ST, AF]`` (ST before
-  AF), so the loader remaps columns to the canonical
-  :data:`~dataset.loaders.CODE_6CLASS_LABEL_NAMES` order *by name*. Column
-  position is never trusted: it would swap
-  AF and ST. The attr is required; a file without it is rejected.
-
-Label taxonomies:
-
-- CODE-15: ``code15_6class``
-- CODE-test: ``codetest_6class`` (same six classes, cardiologist-annotated)
-"""
+"""CODE-15 / CODE-test loader."""
 
 from __future__ import annotations
 

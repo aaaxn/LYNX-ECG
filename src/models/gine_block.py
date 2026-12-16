@@ -1,26 +1,8 @@
 """One GINE block of the beat encoder in Triton kernels for CUDA.
 
-A block of :class:`models.subgraph_encoder.SubgraphEncoder` is
-
-    z[i]  = (1 + eps) * h[i] + sum over edges j -> i of relu(h[j] + W a[j -> i] + b)
-    y     = W2 relu(W1 z + b1) + b2
-    h'[i] = LayerNorm(h[i] + dropout(y[i]))
-
-All kernel arithmetic is float32, whatever the storage type of a tensor. Under
-CUDA autocast the kernels store ``z``, ``relu(.)``, ``y`` and ``h'`` as
-bfloat16, so the input of the next block has a bfloat16 rounding that
-``LayerNorm`` under autocast, which returns float32, does not have.
-:class:`models.subgraph_encoder.SubgraphEncoder` casts the ``h'`` of its last
-block to float32: a bfloat16 ``scatter_add_`` on CUDA stops counting at 256 and
-rounds its sum in the order of its atomic adds, so a mean pool of bfloat16 nodes
-is too large on a beat of more than 256 nodes and changes from run to run on
-any beat.
-
-Dropout takes its seed from the CPU generator of torch, one draw for each block
-call. ``torch.manual_seed`` thus makes a run repeatable, but the masks are not
-the masks of the PyG path for the same seed.
-
-The kernels give no gradient for the edge attributes.
+Kernel arithmetic is float32; under bf16 autocast outputs round to bf16 (so
+downstream pooling must stay float32 to avoid bf16 ``scatter_add_`` saturation
+above 256). The kernels compute no gradient for ``edge_attr``.
 """
 
 from __future__ import annotations
@@ -41,14 +23,13 @@ LINEAR_BACKWARD_ROWS, LINEAR_BACKWARD_WARPS = 64, 8
 # bfloat16 shapes above use this many bytes. Other types get half, which leaves room for
 # the different layout of a product without tensor cores.
 SHARED_BYTES = 98304
+# The backward product needs more shared memory than its two operands: with 256 channels
+# and 512 hidden, 98304 bytes of operands needed 106496 bytes. Its operands get less room.
+LINEAR_BACKWARD_SHARED_BYTES = 81920
 
 
 class MessageGraph(NamedTuple):
-    """Edge list of one batch in the two orders the kernels read.
-
-    ``in_*`` lists, for each destination node, its source nodes (forward pass).
-    ``out_*`` lists, for each source node, its destination nodes (backward pass).
-    """
+    """Edge list of one batch in the two orders the kernels read."""
 
     in_ptr: Tensor
     in_src: Tensor
@@ -59,11 +40,7 @@ class MessageGraph(NamedTuple):
 
 
 def build_message_graph(edge_index: Tensor, edge_attr: Tensor, num_nodes: int) -> MessageGraph:
-    """Sort the edges of ``edge_index`` for the kernels.
-
-    The kernels read node memory at the indices without a check. An index outside
-    ``[0, num_nodes)`` thus stops the process with a CUDA device-side assertion.
-    """
+    """Sort the edges of ``edge_index`` for the kernels."""
     torch._assert_async(
         ((edge_index >= 0) & (edge_index < num_nodes)).all(),
         "edge_index has a node index outside [0, num_nodes)",
@@ -316,10 +293,10 @@ def _programs(num_nodes: int, rows: int) -> int:
 
 
 def _product_blocks(
-    rows: int, width_in: int, width_out: int, dtype: torch.dtype
+    rows: int, width_in: int, width_out: int, dtype: torch.dtype, shared: int = SHARED_BYTES
 ) -> tuple[int, int]:
     cols = width_out
-    budget = SHARED_BYTES if dtype == torch.bfloat16 else SHARED_BYTES // 2
+    budget = shared if dtype == torch.bfloat16 else shared // 2
     while (rows + cols) * width_in * dtype.itemsize > budget and max(rows, cols) > 16:
         if cols >= rows:
             cols //= 2
@@ -422,7 +399,9 @@ def _gine_block_backward(
         grad_weight2 = torch.mm(gy.t(), a)
         ga = torch.empty_like(a)
         hidden = a.shape[1]
-        rows, cols = _product_blocks(LINEAR_BACKWARD_ROWS, channels, hidden, work)
+        rows, cols = _product_blocks(
+            LINEAR_BACKWARD_ROWS, channels, hidden, work, LINEAR_BACKWARD_SHARED_BYTES
+        )
         programs = _programs(num_nodes, rows)
         relu_sums = torch.empty((programs, hidden), dtype=torch.float32, device=h.device)
         _linear_backward_relu_kernel[(programs, hidden // cols)](

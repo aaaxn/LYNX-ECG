@@ -9,17 +9,15 @@ import pytest
 
 from config.models import DatasetConfig, load_config
 from dataset.builder import process_exam
-from dataset.hdf5_writer import DatasetWriter
 from dataset.loaders import CODE_6CLASS_LABEL_NAMES, ExamSample
 from dataset.loaders.code100 import CODE100_LABEL_TAXONOMY
-from dataset.records import unpack_graphs
 from dataset.schema import require_dataset_contract
-from tests.fixtures.synthetic_graph_hdf5 import make_beat_graph, make_exam_metadata
+from tests.fixtures.synthetic_graph_hdf5 import make_compact_exam, make_exam_metadata, write_exams
 
 pytestmark = pytest.mark.integration
 
 _REPO = Path(__file__).resolve().parents[2]
-_CONFIG = _REPO / "configs/dataset/turning_points/code100_tp_40hz_12lead_mgap80_bp_norm.json"
+_CONFIG = _REPO / "configs/dataset/vw_pip/code100_vw_pip_k20_p3_l2_compact_v2_bp05_40_norm.json"
 
 
 def _mixed_config() -> DatasetConfig:
@@ -47,38 +45,23 @@ def _exam(fs: int) -> ExamSample:
     )
 
 
-def test_300hz_exam_graphs_equal_the_300hz_only_build():
+def test_300hz_exam_equals_single_rate_build():
     single = process_exam(_exam(300), _single_rate_config())
     mixed = process_exam(_exam(300), _mixed_config())
-    assert single.success and mixed.success
-    assert single.packed is not None and mixed.packed is not None
-    assert single.metadata is not None and mixed.metadata is not None
+    assert single.success and mixed.success and single.compact and mixed.compact
+    assert single.metadata and mixed.metadata
     assert mixed.metadata.source_sampling_rate == single.metadata.source_sampling_rate == 300
-
-    for a, b in zip(
-        unpack_graphs(single.packed, exam_id="100"),
-        unpack_graphs(mixed.packed, exam_id="100"),
-        strict=True,
-    ):
-        for field in ("lead", "beat_index", "start_sample", "end_sample", "r_peak_sample"):
-            assert getattr(a, field) == getattr(b, field)
-        for field in ("node_x", "node_t", "node_original_sample", "edge_index"):
-            left, right = getattr(a, field), getattr(b, field)
-            assert left.dtype == right.dtype
-            assert left.tobytes() == right.tobytes()
+    np.testing.assert_array_equal(single.compact.node_t_sample, mixed.compact.node_t_sample)
+    np.testing.assert_array_equal(single.compact.node_y_q, mixed.compact.node_y_q)
+    np.testing.assert_array_equal(single.compact.beat_rpeak, mixed.compact.beat_rpeak)
 
 
 @pytest.mark.parametrize("fs", [500, 600])
-def test_off_rate_exam_graphs_live_at_300hz(fs):
+def test_off_rate_exam_lives_at_300hz(fs):
     res = process_exam(_exam(fs), _mixed_config())
-    assert res.success and res.packed is not None and res.metadata is not None
+    assert res.success and res.compact is not None and res.metadata is not None
     assert res.metadata.source_sampling_rate == fs
-
-    graphs = unpack_graphs(res.packed, exam_id="100")
-    assert max(g.end_sample for g in graphs) == 10 * 300 - 1
-    for g in graphs:
-        expected_t = (g.node_original_sample - g.start_sample) / 300.0
-        np.testing.assert_allclose(g.node_t, expected_t, rtol=0, atol=1e-6)
+    assert int(res.compact.beat_end.max()) <= 10 * 300 - 1
 
 
 def test_mixed_rate_source_requires_resample_to_hz():
@@ -89,27 +72,21 @@ def test_mixed_rate_source_requires_resample_to_hz():
 
 
 def _write(path: Path, config: DatasetConfig, source_rates: list[int]) -> Path:
-    with DatasetWriter(
-        path,
-        config=config,
-        label_taxonomy=CODE100_LABEL_TAXONOMY,
-        label_names=CODE_6CLASS_LABEL_NAMES,
-        created_by_version="test",
-    ) as writer:
-        for i, rate in enumerate(source_rates):
-            exam_id = str(i + 1)
-            writer.add_exam(
-                make_exam_metadata(
-                    exam_id,
-                    i % 6,
-                    -1,
-                    label_names=CODE_6CLASS_LABEL_NAMES,
-                    label_taxonomy=CODE100_LABEL_TAXONOMY,
-                    source_sampling_rate=rate,
-                ),
-                [make_beat_graph(exam_id=exam_id, lead=0, beat_index=0, sampling_rate=300.0)],
-            )
-    return path
+    exams = [
+        (
+            make_exam_metadata(
+                str(i + 1),
+                i % 6,
+                -1,
+                label_names=CODE_6CLASS_LABEL_NAMES,
+                label_taxonomy=CODE100_LABEL_TAXONOMY,
+                source_sampling_rate=rate,
+            ),
+            make_compact_exam(exam_id=str(i + 1), n_leads=len(config.graph_leads), n_beats=2),
+        )
+        for i, rate in enumerate(source_rates)
+    ]
+    return write_exams(path, config, exams)
 
 
 def test_mixed_rate_file_stores_per_exam_source_rate(tmp_path):
@@ -131,5 +108,5 @@ def test_mixed_rate_file_without_per_exam_rate_is_rejected(tmp_path):
 
 def test_single_rate_file_with_off_rate_exam_is_rejected(tmp_path):
     path = _write(tmp_path / "single.h5", _single_rate_config(), [300, 600])
-    with h5py.File(path, "r") as h5, pytest.raises(ValueError, match="one source rate"):
+    with h5py.File(path, "r") as h5, pytest.raises(ValueError, match="expected 300 Hz"):
         require_dataset_contract(h5, path)

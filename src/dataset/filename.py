@@ -1,96 +1,49 @@
-"""Deterministic dataset filename derivation.
-
-Format:
-
-    <source>__<method>__k<K|all>__<variant>__<graph>__leads-X-Y-Z[__limit-N].h5
-
-Tokens are joined by ``__`` (double underscore) so they can be parsed back
-unambiguously from filenames. Lead lists are flattened to a single token
-``leads-<i>-<j>-<k>`` with sorted unique leads. ``limit_exams`` appears only
-when the config sets a non-null limit, marking smoke / debug builds as
-distinct from full builds.
-"""
+"""Deterministic compact_nodes_v2 dataset filename derivation."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from config.models import DatasetConfig
-from dataset.reduction import build_reducer
-
-
-def _reducer_token(config: DatasetConfig) -> str:
-    return build_reducer(config.node_reduction).filename_token
 
 
 def _hz(value: float) -> str:
     return f"{value:g}".replace(".", "p")
 
 
-def _signal_filter_token(config: DatasetConfig) -> str | None:
-    sf = config.signal_filter
-    if sf is None:
-        return None
-    return f"bp{_hz(sf.highpass_hz)}-{_hz(sf.lowpass_hz)}hz-o{sf.order}"
-
-
-def _normalization_token(config: DatasetConfig) -> str | None:
-    norm = config.amplitude_normalization
-    if norm is None:
-        return None
-    method_tokens = {"p95_lead_median": "p95med"}
-    return f"norm-{method_tokens[norm.method]}"
-
-
-def _label_mapping_token(config: DatasetConfig) -> str | None:
-    tokens = {"code6_strict": "code6strict"}
-    return tokens.get(config.ptbxl_label_mapping)
-
-
-def _graph_token(config: DatasetConfig) -> str:
-    if config.graph.x_axis == "time":
-        return f"{config.graph.type}-xtime"
-    return config.graph.type
-
-
-def _leads_token(config: DatasetConfig) -> str:
-    leads = sorted({int(lead) for lead in config.graph_leads})
-    body = "-".join(str(lead) for lead in leads)
-    return f"leads-{body}"
-
-
-def _limit_token(config: DatasetConfig) -> str | None:
-    if config.limit_exams is None:
-        return None
-    return f"limit-{int(config.limit_exams)}"
+def _vw_pip_token(config: DatasetConfig) -> str:
+    cfg = config.node_reduction.vw_pip
+    token = f"k{cfg.target_nodes}-p{cfg.pip_steps}-{cfg.metric}"
+    if not cfg.protect_p_t:
+        token += "-nopt"
+    if cfg.max_gap_ms is not None:
+        token += f"-mgap{cfg.max_gap_ms:g}ms"
+    return token
 
 
 def derive_dataset_filename(config: DatasetConfig) -> str:
-    """Return ``"<base>.h5"``. Same config → same filename, every time."""
+    """Return ``"<base>.h5"`` deterministically from ``config``."""
     tokens: list[str] = [
         config.dataset_source,
         config.node_reduction.method,
-        _reducer_token(config),
+        _vw_pip_token(config),
         config.source_variant,
     ]
-    label_map_token = _label_mapping_token(config)
-    if label_map_token is not None:
-        tokens.append(label_map_token)
-    sf_token = _signal_filter_token(config)
-    if sf_token is not None:
-        tokens.append(sf_token)
+    if config.ptbxl_label_mapping == "code6_strict":
+        tokens.append("code6strict")
+    if config.signal_filter is not None:
+        sf = config.signal_filter
+        tokens.append(f"bp{_hz(sf.highpass_hz)}-{_hz(sf.lowpass_hz)}hz-o{sf.order}")
     if config.resample_to_hz is not None:
         tokens.append(f"resample-{config.resample_to_hz:g}hz")
-    norm_token = _normalization_token(config)
-    if norm_token is not None:
-        tokens.append(norm_token)
-    tokens += [
-        _graph_token(config),
-        _leads_token(config),
-    ]
-    limit = _limit_token(config)
-    if limit is not None:
-        tokens.append(limit)
+    if config.amplitude_normalization is not None:
+        tokens.append("norm-p95med")
+    tokens.append(config.graph.type)
+    pr = f"{float(config.rpeak_detection.post_r_fraction):.12g}".replace(".", "p")
+    tokens.append(f"compactv2-q{config.graph.amplitude_quant_scale}-pr{pr}")
+    tokens.append("leads-" + "-".join(str(int(lead)) for lead in config.graph_leads))
+    if config.limit_exams is not None:
+        tokens.append(f"limit-{int(config.limit_exams)}")
     return "__".join(tokens) + ".h5"
 
 

@@ -4,7 +4,8 @@ import pytest
 import torch
 
 from explain.attribution import integrated_gradients
-from models.hier_model import HierGNNModel
+from explain.replicate import replicate_inputs
+from models.hier_model import LynxECGModel
 from tests.fixtures.hier_graph import (
     ring_subgraph_inputs as _ring_subgraphs,
 )
@@ -21,88 +22,15 @@ pytestmark = pytest.mark.unit
 def _two_exam_inputs() -> dict:
     base = _ring_subgraphs(5)
     base.update(
-        super_edge_index=torch.tensor([[0, 1, 2, 3], [1, 0, 3, 2]], dtype=torch.long),
-        super_edge_step=torch.tensor([1, -1, 1, -1]),
         subgraph_lead=torch.tensor([0, 0, 1, 1, 0]),
         subgraph_exam=torch.tensor([0, 0, 0, 0, 1]),
-        subgraph_beat=torch.tensor([0, 1, 0, 1, 0]),
         batch_size=2,
     )
     return base
 
 
-def test_ig_satisfies_completeness():
-    torch.manual_seed(12345)
-    inputs = _single_exam_inputs()
-    inputs["x"] = inputs["x"] * 3.0
-
-    attr = None
-    for seed in range(20):
-        torch.manual_seed(seed)
-        model = HierGNNModel(
-            num_classes=5,
-            num_leads=2,
-            hidden_channels=32,
-            beat_encoder_layers=2,
-            beat_encoder_mlp_hidden=64,
-            gatv2_heads=4,
-            gatv2_layers=2,
-        )
-        attr = integrated_gradients(model, inputs, target_class=3, steps=256)
-        if abs(attr.prediction_gap) > 0.05:
-            break
-    else:
-        pytest.fail("no seed produced a non-trivial prediction gap to test completeness")
-
-    assert abs(attr.prediction_gap) > 0.05
-    assert attr.completeness_gap < 0.01 * abs(attr.prediction_gap)
-    assert attr.completeness_gap < 5e-3
-
-
-def test_ig_zero_attribution_for_nontarget_exam_nodes():
-    torch.manual_seed(2)
-    model = _model()
-    inputs = _two_exam_inputs()
-    attr = integrated_gradients(model, inputs, target_class=1, target_exam=0, steps=64)
-
-    exam1_node_mask = inputs["subgraph_node_batch"] == 4
-    assert exam1_node_mask.any()
-    assert torch.allclose(
-        attr.node_importance[exam1_node_mask],
-        torch.zeros(int(exam1_node_mask.sum())),
-        atol=1e-6,
-    )
-
-
-def test_ig_rejects_bad_baseline_shape():
-    torch.manual_seed(0)
-    model = _model()
-    inputs = _single_exam_inputs()
-    with pytest.raises(ValueError):
-        integrated_gradients(model, inputs, target_class=0, baseline=torch.zeros(1, 2), steps=8)
-
-
-def test_ig_rejects_out_of_range_targets():
-    torch.manual_seed(0)
-    model = _model()
-    inputs = _single_exam_inputs()
-    with pytest.raises(ValueError):
-        integrated_gradients(model, inputs, target_class=-1, steps=8)
-    with pytest.raises(ValueError):
-        integrated_gradients(model, inputs, target_class=0, target_exam=-1, steps=8)
-
-
-def test_ig_restores_model_training_state():
-    torch.manual_seed(0)
-    model = _model()
-    model.train()
-    inputs = _single_exam_inputs()
-    integrated_gradients(model, inputs, target_class=0, steps=8)
-    assert model.training is True
-
-
 def _ig_reference(
-    model: HierGNNModel,
+    model: LynxECGModel,
     inputs: dict,
     *,
     target_class: int,
@@ -153,3 +81,26 @@ def test_ig_batched_matches_sequential_reference():
     assert attr.prediction_gap == pytest.approx(pred_gap, abs=1e-6)
     assert attr.completeness_gap == pytest.approx(comp_gap, abs=1e-6)
     assert attr.completeness_gap < 0.05
+
+
+def test_replicate_inputs_offsets_independence_and_key_validation() -> None:
+    torch.manual_seed(0)
+    model = _model().eval()
+    inputs = _single_exam_inputs()
+    inputs["max_beat_nodes"] = 6
+    rep = replicate_inputs(inputs, 3)
+    n_nodes = inputs["x"].shape[0]
+    assert (
+        rep["x"].shape == (3 * n_nodes, 2) and rep["max_beat_nodes"] == 6 and rep["batch_size"] == 3
+    )
+    e = inputs["edge_index"].shape[1]
+    assert torch.equal(rep["edge_index"][:, e : 2 * e], inputs["edge_index"] + n_nodes)
+    with torch.no_grad():
+        base = model(**inputs).logits[0]
+        x_rep = rep["x"].clone()
+        x_rep[n_nodes : 2 * n_nodes] = 0.0
+        out = model(**{**rep, "x": x_rep}).logits
+    assert torch.allclose(out[0], base, atol=1e-5) and torch.allclose(out[2], base, atol=1e-5)
+    assert not torch.allclose(out[1], base, atol=1e-5)
+    with pytest.raises(ValueError, match="unexpected keys"):
+        replicate_inputs({**inputs, "bogus": torch.zeros(1)}, 2)

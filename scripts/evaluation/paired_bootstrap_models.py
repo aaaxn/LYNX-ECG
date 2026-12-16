@@ -7,7 +7,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from ecg_artifact_io import sha256_file, staged_artifact
+from ecg_artifact_io import staged_artifact
 from ecg_paired_predictions import (
     combine_paired_prediction_cohorts,
     load_paired_prediction_cohort,
@@ -31,26 +31,15 @@ def _alpha(value: str) -> float:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Combine exact prediction cohorts and bootstrap the difference "
-            "between one reference model and every comparator."
-        )
-    )
-    parser.add_argument(
-        "--cohort",
-        action="append",
-        required=True,
-        type=Path,
-        help="Paired-prediction NPZ; repeat to combine disjoint model families.",
-    )
-    parser.add_argument("--reference", required=True, help="Reference model name.")
-    parser.add_argument("--n-bootstrap", type=_positive_int, default=2000)
-    parser.add_argument("--alpha", type=_alpha, default=0.05)
-    parser.add_argument("--seed", type=int, default=0, help="Bootstrap RNG seed.")
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--overwrite", action="store_true")
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description="Bootstrap paired model differences across cohorts.")
+    p.add_argument("--cohort", action="append", required=True, type=Path)
+    p.add_argument("--reference", required=True)
+    p.add_argument("--n-bootstrap", type=_positive_int, default=2000)
+    p.add_argument("--alpha", type=_alpha, default=0.05)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--overwrite", action="store_true")
+    return p.parse_args()
 
 
 def main() -> None:
@@ -91,15 +80,6 @@ def main() -> None:
             comparator: {key: asdict(interval) for key, interval in comparator_intervals.items()}
             for comparator, comparator_intervals in intervals.items()
         },
-        "source_cohorts": [
-            {
-                "path": str(path.resolve()),
-                "sha256": sha256_file(path),
-                "models": list(source.models),
-                "sources": list(source.sources),
-            }
-            for path, source in zip(args.cohort, loaded, strict=True)
-        ],
     }
     serialized = (
         json.dumps(

@@ -1,7 +1,4 @@
-"""``dataset-qa`` CLI: check a built HDF5 against the dataset contract.
-
-Exit 0 when the file passes. Exit 1 and print the first violation when it fails.
-"""
+"""``dataset-qa`` CLI: check a built HDF5 against the dataset contract."""
 
 from __future__ import annotations
 
