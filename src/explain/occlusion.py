@@ -8,14 +8,19 @@ from typing import Any, Literal
 
 import numpy as np
 import torch
+from torch import Tensor
 from torch_geometric.utils import subgraph
 
 from config.train_models import SubgraphRepresentationConfig
 from dataset.nvg_int import build_dual_nvg_time_int_batch, build_nvg_time_int_batch
 from explain._inputs import validate_input_keys
 from explain.timeline import rebuild_dual_nvg_batch
+from models.axial import REGION_WINDOWS_S
 from models.hier_model import LynxECGModel
+from training.beat_timing import BEAT_FEATURE_NAMES
 from training.dataset import _temporal_chain_edges
+
+_BEAT_COL = {name: i for i, name in enumerate(BEAT_FEATURE_NAMES)}
 
 
 class EmptySubgraphError(ValueError):
@@ -79,7 +84,7 @@ def _keep_nodes(
     new_x = inputs["x"][keep]
     new_rpeak_t = inputs["node_rpeak_t"][keep]
     new_batch = inputs["subgraph_node_batch"][keep]
-    if rebuild_visibility and "dt_consecutive" in node_feature_names:
+    if "dt_consecutive" in node_feature_names:
         col = list(node_feature_names).index("dt_consecutive")
         new_x = new_x.clone()
         dt_fwd = torch.zeros_like(new_rpeak_t)
@@ -158,8 +163,14 @@ def delete_nodes(
     exact_coords: tuple[np.ndarray, np.ndarray] | None = None,
     edge_attr_names: Sequence[str] = ("delta_t", "delta_y"),
     node_feature_names: Sequence[str] = (),
+    rebuild_visibility: bool = True,
 ) -> dict[str, Any]:
-    """Remove ``remove_mask`` nodes and rebuild beat edges (pass ``exact_coords`` for integer parity)."""
+    """Remove ``remove_mask`` nodes and rebuild beat edges (pass ``exact_coords`` for integer parity).
+
+    ``rebuild_visibility=False`` keeps the induced subgraph of the stored edges
+    instead (the no-rebuild sensitivity arm); ``dt_consecutive`` is refreshed
+    either way when listed in ``node_feature_names``.
+    """
     keep = ~_validated_remove_mask(inputs, remove_mask, "nodes")
     n_sub = inputs["subgraph_lead"].shape[0]
     emptied = _empty_groups(inputs["subgraph_node_batch"], keep, n_sub)
@@ -171,7 +182,7 @@ def delete_nodes(
     return _keep_nodes(
         inputs,
         keep,
-        rebuild_visibility=True,
+        rebuild_visibility=rebuild_visibility,
         representation=representation,
         exact_coords=exact_coords,
         edge_attr_names=edge_attr_names,
@@ -179,8 +190,86 @@ def delete_nodes(
     )
 
 
+def _neighbor_index(group_change: torch.Tensor, index: torch.Tensor) -> tuple[Tensor, Tensor]:
+    """Return ``(prev, next)`` positions inside each contiguous group, ``-1`` at its edges."""
+    n = index.numel()
+    prev = torch.full((n,), -1, dtype=torch.long, device=index.device)
+    nxt = torch.full((n,), -1, dtype=torch.long, device=index.device)
+    if n > 1:
+        same = ~group_change[1:]
+        prev[1:] = torch.where(same, index[:-1], -1)
+        nxt[:-1] = torch.where(same, index[1:], -1)
+    return prev, nxt
+
+
+def _group_change(lead: Tensor, exam: Tensor) -> Tensor:
+    change = torch.ones(lead.numel(), dtype=torch.bool, device=lead.device)
+    if lead.numel() > 1:
+        change[1:] = (lead[1:] != lead[:-1]) | (exam[1:] != exam[:-1])
+    return change
+
+
+def refresh_neighbor_beat_features(inputs: dict[str, Any], keep_sub: Tensor) -> Tensor:
+    """Return surviving ``beat_feat`` with neighbour-dependent columns recomputed.
+
+    ``rr_prev``, ``rr_next``, ``log_rr_ratio``, ``hr_local`` and the
+    ``first``/``last``/``only`` flags are recomputed, with the formulas of
+    :func:`training.beat_timing.beat_timing`, for every surviving beat whose
+    previous or next same-(exam, lead) neighbour changed, as if the survivors
+    were the only beats of the recording. Beats whose neighbours all survive
+    keep their stored row bit-for-bit (so whole-lead deletion is exact).
+    Unit-intrinsic columns (span, ``t_center``, polarity, original nodes) never change.
+    """
+    lead, exam = inputs["subgraph_lead"], inputs["subgraph_exam"]
+    stored = inputs["beat_feat"]
+    device = stored.device
+    index = torch.arange(lead.numel(), device=device)
+    old_prev, old_next = _neighbor_index(_group_change(lead, exam), index)
+    kept = index[keep_sub]
+    new_prev, new_next = _neighbor_index(_group_change(lead[kept], exam[kept]), kept)
+    changed = (new_prev != old_prev[kept]) | (new_next != old_next[kept])
+    out = stored[keep_sub].clone()
+    if not bool(changed.any()):
+        return out
+
+    r = inputs["beat_rpeak_t"].to(device=device, dtype=torch.float64)
+    r_kept = r[kept]
+    zero = torch.zeros_like(r_kept)
+    rr_prev = torch.where(new_prev >= 0, r_kept - r[new_prev.clamp(min=0)], zero)
+    rr_next = torch.where(new_next >= 0, r[new_next.clamp(min=0)] - r_kept, zero)
+    has_prev, has_next = rr_prev > 0, rr_next > 0
+    both = has_prev & has_next
+    log_ratio = torch.where(
+        both, torch.log(rr_next.clamp(min=1e-12) / rr_prev.clamp(min=1e-12)), zero
+    )
+    count = has_prev.double() + has_next.double()
+    mean_rr = (rr_prev + rr_next) / count.clamp(min=1.0)
+    hr_local = torch.where(count > 0, 60.0 / mean_rr.clamp(min=1e-3) / 100.0, zero)
+    first = (new_prev < 0) & (new_next >= 0)
+    last = (new_prev >= 0) & (new_next < 0)
+    only = (new_prev < 0) & (new_next < 0)
+    fresh = {
+        "rr_prev": rr_prev,
+        "rr_next": rr_next,
+        "log_rr_ratio": log_ratio,
+        "hr_local": hr_local,
+        "first": first.double(),
+        "last": last.double(),
+        "only": only.double(),
+    }
+    for name, values in fresh.items():
+        col = _BEAT_COL[name]
+        out[changed, col] = values[changed].to(out.dtype)
+    return out
+
+
 def delete_subgraphs(inputs: dict[str, Any], remove_mask: torch.Tensor) -> dict[str, Any]:
-    """Structurally remove ``remove_mask`` beat subgraphs and relabel surviving subgraphs."""
+    """Structurally remove ``remove_mask`` beat subgraphs and relabel surviving subgraphs.
+
+    Surviving beats get fresh neighbour timing features
+    (:func:`refresh_neighbor_beat_features`), so no beat keeps an RR interval
+    to a deleted neighbour.
+    """
     keep_sub = ~_validated_remove_mask(inputs, remove_mask, "subgraphs")
     batch_size = int(inputs["batch_size"])
     emptied = _empty_groups(inputs["subgraph_exam"], keep_sub, batch_size)
@@ -192,7 +281,8 @@ def delete_subgraphs(inputs: dict[str, Any], remove_mask: torch.Tensor) -> dict[
     node_keep = keep_sub[inputs["subgraph_node_batch"]]
     out = _keep_nodes(inputs, node_keep, rebuild_visibility=False)
     out["subgraph_node_batch"] = new_id[out["subgraph_node_batch"]]
-    for key in ("beat_feat", "beat_rpeak_t", "subgraph_lead", "subgraph_exam"):
+    out["beat_feat"] = refresh_neighbor_beat_features(inputs, keep_sub)
+    for key in ("beat_rpeak_t", "subgraph_lead", "subgraph_exam"):
         out[key] = inputs[key][keep_sub]
     out.pop("max_lead_beats", None)
     out.pop("max_beat_nodes", None)
@@ -207,6 +297,7 @@ def delete_nodes_with_cascade(
     exact_coords: tuple[np.ndarray, np.ndarray] | None = None,
     edge_attr_names: Sequence[str] = ("delta_t", "delta_y"),
     node_feature_names: Sequence[str] = (),
+    rebuild_visibility: bool = True,
 ) -> CascadingNodeDeletionResult:
     """Delete nodes, cascading emptied beat subgraphs, and rebuild beat edges."""
     remove = _validated_remove_mask(inputs, remove_mask, "nodes")
@@ -230,7 +321,7 @@ def delete_nodes_with_cascade(
     deleted_inputs = _keep_nodes(
         current_inputs,
         keep,
-        rebuild_visibility=True,
+        rebuild_visibility=rebuild_visibility,
         representation=representation,
         exact_coords=current_coords,
         edge_attr_names=edge_attr_names,
@@ -272,3 +363,59 @@ def target_scores(
         }
     finally:
         model.train(was_training)
+
+
+def _window_key(lo: float, hi: float) -> str:
+    return f"[{lo:g},{hi:g})"
+
+
+READOUT_WINDOW_KEYS: tuple[str, ...] = tuple(_window_key(lo, hi) for lo, hi in REGION_WINDOWS_S)
+
+
+def empty_readout_window_fraction(
+    node_rpeak_t: Tensor, subgraph_node_batch: Tensor, num_subgraphs: int
+) -> dict[str, float]:
+    """Fraction of subgraphs with no node inside each regional readout window.
+
+    Keys are :data:`READOUT_WINDOW_KEYS` (``"[lo,hi)"`` in seconds from R, from
+    :data:`models.axial.REGION_WINDOWS_S`). An empty window pools to zero in
+    :class:`models.axial.RegionalReadout`, so a deletion that empties windows
+    also changes the readout's input distribution.
+    """
+    if node_rpeak_t.shape != subgraph_node_batch.shape or node_rpeak_t.ndim != 1:
+        raise ValueError("node_rpeak_t and subgraph_node_batch must be matching 1-D tensors")
+    if num_subgraphs <= 0:
+        raise ValueError(f"num_subgraphs must be positive, got {num_subgraphs}")
+    out: dict[str, float] = {}
+    for key, (lo, hi) in zip(READOUT_WINDOW_KEYS, REGION_WINDOWS_S, strict=True):
+        inside = (node_rpeak_t >= lo) & (node_rpeak_t < hi)
+        counts = torch.bincount(subgraph_node_batch[inside], minlength=num_subgraphs)
+        out[key] = float((counts[:num_subgraphs] == 0).double().mean())
+    return out
+
+
+def random_matched_node_mask(
+    reference_mask: Tensor, subgraph_node_batch: Tensor, rng: np.random.Generator
+) -> Tensor:
+    """Random control mask deleting as many nodes per beat as ``reference_mask``.
+
+    Nodes are drawn uniformly without replacement from all nodes of each beat
+    (overlap with ``reference_mask`` is allowed, so any per-beat count is feasible).
+    """
+    if reference_mask.dtype != torch.bool or reference_mask.ndim != 1:
+        raise ValueError("reference_mask must be a 1-D bool tensor")
+    if reference_mask.shape != subgraph_node_batch.shape:
+        raise ValueError("reference_mask and subgraph_node_batch must have the same shape")
+    batch = subgraph_node_batch.detach().cpu().numpy().astype(np.int64)
+    ref = reference_mask.detach().cpu().numpy()
+    if batch.size == 0:
+        return reference_mask.clone()
+    n_groups = int(batch.max()) + 1
+    quota = np.bincount(batch[ref], minlength=n_groups)
+    order = np.lexsort((rng.random(batch.size), batch))
+    sorted_batch = batch[order]
+    group_start = np.searchsorted(sorted_batch, np.arange(n_groups), side="left")
+    rank = np.arange(batch.size) - group_start[sorted_batch]
+    out = np.zeros(batch.size, dtype=bool)
+    out[order] = rank < quota[sorted_batch]
+    return torch.from_numpy(out).to(reference_mask.device)

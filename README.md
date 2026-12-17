@@ -4,11 +4,11 @@ Code for *Accurate and Auditable ECG Classification via Visibility Graph Neural 
 
 ![LYNX-ECG end-to-end overview: 12-lead ECG to Dual-NVG beat graphs, three-phase Beat-Lead-Exam hierarchy, six arrhythmia logits, and auditable clinical outputs.](assets/lynx_overview.svg)
 
-LYNX-ECG classifies 12-lead ECGs into six arrhythmias (1dAVb, RBBB, LBBB, SB, AF, ST) with native node, region, lead, and timing explainability. This `main` branch contains **LYNX v3** (`LynxECGModel`, 1,211,243 parameters, 15.6 GB node-only CODE100 HDF5). No ECG data or trained weights are included.
+LYNX-ECG classifies 12-lead ECGs into six arrhythmias (1dAVb, RBBB, LBBB, SB, AF, ST). This `main` branch contains **LYNX v3** (`LynxECGModel`, 1,211,243 parameters, 15.6 GB node-only CODE100 HDF5). No ECG data or trained weights are included.
 
 Earlier versions remain untouched on archive branches:
 - `archive/lynx-v1`: LYNX v1 (GINE beat encoder, GATv2 beat-sequence encoder, 327k parameters) and its turning-points, uniform, and all-points configs.
-- `archive/lynx-v2`: LYNX v2 (GINE beat encoder, Beat/Lead Transformer, ClassQueryPool, 778k parameters, turning-points HDF5, and delineation explainability).
+- `archive/lynx-v2`: LYNX v2 (GINE beat encoder, Beat/Lead Transformer, ClassQueryPool, 778k parameters, and turning-points HDF5).
 
 ## Pipeline
 
@@ -28,8 +28,6 @@ The model processes each exam in three stages:
 1. Beat stage: three `BeatGraphGPS` layers combine a local GINE branch over Dual-NVG edges with intra-beat self-attention using continuous-time RoPE and Dual-NVG pairwise biases. `RegionalReadout` pools four R-relative windows (Early PR, Normal PR, QRS, ST-T) plus attention and max pools into one beat vector.
 2. Lead stage: beat vectors receive lead IDs and 11 timing features (RR intervals, local HR, beat span, polarity, boundary flags), pass through a two-layer Beat Transformer with time-gap bias, and pool into 12 lead tokens. Lead IDs and 8 exam-level global rhythm statistics are added before the final stage.
 3. Exam stage: a one-layer Lead Transformer mixes the 12 leads, and `ClassQueryPool` uses six learned class queries over the present leads to feed a shared MLP and per-class linear heads.
-
-Because every node keeps its timestamp relative to the R peak, `scripts/explain/explain_v3.py` computes attention weights, node Integrated Gradients with PR/QRS/T lift, joint time-vs-amplitude IG, exact 8-state PR-QRS-T deletion Shapley, rhythm and interval counterfactuals, and exact 12-lead Shapley directly on the v3 model.
 
 ### 3. Training and results
 
@@ -98,7 +96,7 @@ uv run pytest -m smoke
 
 CUDA kernel tests run with `GPU_INDEX=0 uv run pytest -m gpu`.
 
-## Full training, evaluation, and explainability
+## Full training and evaluation
 
 Build the compact-v2 datasets:
 
@@ -108,7 +106,7 @@ uv run dataset --config configs/dataset/vw_pip/codetest_vw_pip_k20_p3_l2_compact
 uv run dataset --config configs/dataset/vw_pip/ptbxl_vw_pip_k20_p3_l2_compact_v2_bp05_40_norm_code6strict.json
 ```
 
-Train, evaluate, and run v3 explainability:
+Train and evaluate:
 
 ```bash
 CODE100=graph_datasets/code100/code100__vw_pip__k20-p3-l2__wfdb__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5
@@ -119,7 +117,6 @@ uv run train --config configs/train/code100_lynx_v3_cyclic_ipw.json
 uv run evaluate --ckpt "$RUN/best_f1_val.pt" --dataset "$CODE100" --test-part --output "$RUN/test_part.json"
 uv run evaluate --ckpt "$RUN/best_f1_val.pt" --dataset "$CODETEST" --output "$RUN/codetest.json"
 bash scripts/evaluation/eval_ptbxl_code6.sh "$RUN/best_f1_val.pt"
-uv run python scripts/explain/explain_v3.py --ckpt "$RUN/best_f1_val.pt" --dataset "$CODETEST" --positives-only --limit 20 --output "$RUN/explain_v3.json"
 ```
 
 ## Repository layout
@@ -129,11 +126,10 @@ uv run python scripts/explain/explain_v3.py --ckpt "$RUN/best_f1_val.pt" --datas
 | `src/dataset/` | Filtering, 3D VCG R-peaks, VW-PIP reduction, exact-integer Dual-NVG, compact-v2 writer, and QA |
 | `src/models/` | `LynxECGModel`, `BeatGraphGPS` (Triton kernels), `RegionalReadout`, `BeatLeadTransformer`, and `ClassQueryPool` |
 | `src/training/` | Compact-v2 loader, packed batches, splits, cyclic IPW sampling, training loop, evaluation, and metrics |
-| `src/explain/` | Integrated Gradients, time-vs-amplitude IG, Dual-NVG occlusion, exact regional and 12-lead Shapley, counterfactuals, and attention |
 | `src/config/`, `src/cli/` | Pydantic config schemas and console commands (`dataset`, `dataset-qa`, `train`, `evaluate`) |
 | `src/ecg_artifact_io/`, `src/ecg_checkpoint_io/`, `src/ecg_paired_predictions/` | Artifact, checkpoint, and paired-prediction I/O |
 | `configs/dataset/`, `configs/train/` | Dataset configs, training presets, and smoke configs |
-| `scripts/` | Dataset packing, comparison, evaluation, explainability, and benchmarks ([scripts/README.md](scripts/README.md)) |
+| `scripts/` | Dataset packing, comparison, evaluation, and benchmarks ([scripts/README.md](scripts/README.md)) |
 | `tests/` | Unit, integration, `smoke`, and `gpu` suites |
 | `assets/` | Architecture and pipeline diagrams |
 

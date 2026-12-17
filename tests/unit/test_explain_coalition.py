@@ -151,3 +151,111 @@ def test_eight_state_evaluation_cascade_empty_exam_and_multiclass() -> None:
     assert ev_e.states[-1].failure == "empty_exam"
     with pytest.raises(ValueError, match="empty_exam"):
         ev_e.score_values("logit")
+
+
+class _EdgeCountModel(nn.Module):
+    num_classes = 1
+
+    def forward(self, **inputs) -> ModelOutput:
+        return ModelOutput(logits=torch.tensor([[float(inputs["edge_index"].shape[1])]]))
+
+
+class _SecondColumnModel(nn.Module):
+    num_classes = 1
+
+    def forward(self, **inputs) -> ModelOutput:
+        return ModelOutput(logits=inputs["x"][:, 1].sum().reshape(1, 1))
+
+
+def _chain_inputs() -> dict:
+    """One beat of six nodes on a visibility-rich zig-zag, chain edges stored."""
+    t = torch.tensor([-0.3, -0.2, -0.05, 0.0, 0.2, 0.3])
+    y = torch.tensor([0.0, 1.0, 0.2, 2.0, 0.1, 0.5])
+    edge_index = torch.tensor([[0, 1, 2, 3, 4], [1, 2, 3, 4, 5]])
+    src, dst = edge_index
+    dt = torch.zeros(6)
+    dt[:-1] = t[1:] - t[:-1]
+    inputs = with_beat_timing(
+        {
+            "x": torch.stack([y, dt], dim=1),
+            "edge_index": edge_index,
+            "edge_attr": torch.stack([t[dst] - t[src], y[dst] - y[src]], dim=1),
+            "subgraph_node_batch": torch.zeros(6, dtype=torch.long),
+            "subgraph_lead": torch.zeros(1, dtype=torch.long),
+            "subgraph_exam": torch.zeros(1, dtype=torch.long),
+            "batch_size": 1,
+        }
+    )
+    inputs["node_rpeak_t"] = t
+    return inputs
+
+
+def _chain_masks() -> RegionNodeMasks:
+    return RegionNodeMasks(
+        pr=torch.tensor([False, True, False, False, False, False]),
+        qrs=torch.tensor([False, False, True, False, False, False]),
+        t=torch.tensor([False, False, False, False, True, False]),
+    )
+
+
+def test_wrapper_forwards_rebuild_visibility() -> None:
+    inputs, masks = _chain_inputs(), _chain_masks()
+    rebuilt = evaluate_eight_state_coalitions(_EdgeCountModel(), inputs, masks, target_class=0)
+    induced = evaluate_eight_state_coalitions(
+        _EdgeCountModel(), inputs, masks, target_class=0, rebuild_visibility=False
+    )
+    rebuilt_n = rebuilt.score_values("logit")
+    induced_n = induced.score_values("logit")
+    assert induced_n["intact"] == 5.0
+    assert induced_n["pr"] == 3.0 and induced_n["pr+qrs"] == 2.0 and induced_n["pr+qrs+t"] == 0.0
+    assert all(rebuilt_n[s] >= induced_n[s] for s in EIGHT_STATE_ORDER)
+    assert rebuilt_n["pr+qrs+t"] >= 2.0
+
+
+def test_wrapper_forwards_node_feature_names_for_dt_refresh() -> None:
+    inputs, masks = _chain_inputs(), _chain_masks()
+    plain = evaluate_eight_state_coalitions(_SecondColumnModel(), inputs, masks, target_class=0)
+    refreshed = evaluate_eight_state_coalitions(
+        _SecondColumnModel(),
+        inputs,
+        masks,
+        target_class=0,
+        node_feature_names=("amplitude", "dt_consecutive"),
+    )
+    total_dt = float(inputs["x"][:, 1].sum())
+    for state in ("pr", "qrs", "t", "pr+qrs"):
+        assert refreshed.score_values("logit")[state] == pytest.approx(total_dt)
+        assert plain.score_values("logit")[state] < total_dt
+
+
+def test_coalition_states_record_empty_readout_window_fractions() -> None:
+    inputs, masks = _chain_inputs(), _chain_masks()
+    ev = evaluate_eight_state_coalitions(_SumNodeModel(), inputs, masks, target_class=0)
+    by_state = {s.state: s for s in ev.states}
+    intact = by_state["intact"].empty_window_fractions
+    assert intact is not None and set(intact) == {
+        "[-0.55,-0.22)",
+        "[-0.22,-0.06)",
+        "[-0.06,0.12)",
+        "[0.12,0.45)",
+    }
+    assert intact["[-0.22,-0.06)"] == 0.0
+    after_pr = by_state["pr+qrs"].empty_window_fractions
+    assert after_pr is not None and after_pr["[-0.22,-0.06)"] == 1.0
+
+    inp_e = _analytic_inputs()
+    inp_e["x"], inp_e["edge_index"], inp_e["edge_attr"] = (
+        inp_e["x"][:3],
+        inp_e["edge_index"][:, :2],
+        inp_e["edge_attr"][:2],
+    )
+    inp_e["subgraph_node_batch"] = torch.zeros(3, dtype=torch.long)
+    inp_e = with_beat_timing(inp_e)
+    m_empty = RegionNodeMasks(
+        pr=torch.tensor([True, False, False]),
+        qrs=torch.tensor([False, True, False]),
+        t=torch.tensor([False, False, True]),
+    )
+    ev_e = evaluate_eight_state_coalitions(_SumNodeModel(), inp_e, m_empty, target_class=0)
+    assert ev_e.states[-1].empty_window_fractions is None
+    assert ev_e.states[0].empty_window_fractions is not None

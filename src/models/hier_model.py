@@ -31,6 +31,8 @@ class AttentionMaps:
     subgraph_lead: torch.Tensor
     inter_lead_per_class: torch.Tensor
     intra_beat: list[torch.Tensor]
+    lead_self_attn: list[torch.Tensor] | None = None
+    regional_gate: torch.Tensor | None = None
 
 
 @dataclass
@@ -133,31 +135,34 @@ class LynxECGModel(nn.Module):
             return_attention=return_attention,
             max_beat_nodes=max_beat_nodes,
         )
-        subgraph_emb = self.regional_readout(
-            nodes, node_rpeak_t, subgraph_node_batch, num_subgraphs
+        axial_args = (beat_feat, beat_rpeak_t, subgraph_lead, subgraph_exam, batch_size)
+        if not return_attention:
+            subgraph_emb = self.regional_readout(
+                nodes, node_rpeak_t, subgraph_node_batch, num_subgraphs
+            )
+            lead_emb, lead_present, _ = self.axial(
+                subgraph_emb, *axial_args, max_len=max_lead_beats
+            )
+            logits, _ = self.class_query_pool(lead_emb, lead_present)
+            return ModelOutput(logits=logits)
+
+        subgraph_emb, regional_gate = self.regional_readout(
+            nodes, node_rpeak_t, subgraph_node_batch, num_subgraphs, return_gate=True
         )
-        lead_emb, lead_present, intra_gate = self.axial(
-            subgraph_emb,
-            beat_feat,
-            beat_rpeak_t,
-            subgraph_lead,
-            subgraph_exam,
-            batch_size,
-            max_len=max_lead_beats,
+        lead_emb, lead_present, intra_gate, lead_self_attn = self.axial(
+            subgraph_emb, *axial_args, max_len=max_lead_beats, return_lead_attention=True
         )
         logits, per_class = self.class_query_pool(lead_emb, lead_present)
-
-        attention: AttentionMaps | None = None
-        if return_attention:
-            assert intra_beat_attn is not None
-            attention = AttentionMaps(
-                inter_lead=per_class.mean(dim=1),
-                lead_present=lead_present,
-                intra_lead_gate=intra_gate,
-                subgraph_exam=subgraph_exam,
-                subgraph_lead=subgraph_lead,
-                inter_lead_per_class=per_class,
-                intra_beat=intra_beat_attn,
-            )
-
+        assert intra_beat_attn is not None
+        attention = AttentionMaps(
+            inter_lead=per_class.mean(dim=1),
+            lead_present=lead_present,
+            intra_lead_gate=intra_gate,
+            subgraph_exam=subgraph_exam,
+            subgraph_lead=subgraph_lead,
+            inter_lead_per_class=per_class,
+            intra_beat=intra_beat_attn,
+            lead_self_attn=lead_self_attn,
+            regional_gate=regional_gate,
+        )
         return ModelOutput(logits=logits, attention=attention)

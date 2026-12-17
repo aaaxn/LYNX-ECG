@@ -17,7 +17,7 @@ uv run python scripts/<area>/<name>.py --help
 | `evaluation/efficiency_eval.py` | Count parameters and measure graph reduction, latency, memory, and FLOPs. |
 | `evaluation/export_graph_prediction_cohort.py` | Export aligned LYNX-ECG predictions and stored val-tuned thresholds. |
 | `evaluation/paired_bootstrap_models.py` | Compare models on the same exams with a paired exam bootstrap. |
-| `explain/explain_v3.py` | Run native LYNX v3 explainability (attention, IG, time-vs-amp IG, region Shapley, rhythm counterfactuals, 12-lead Shapley). |
+| `explain/explain_v3.py` | Run native LYNX v3 explainability (attention, IG, time-vs-amp IG, delineated/fixed region Shapley, rhythm and fixed-HR segment sweeps, 12-lead Shapley and territory interactions, attention faithfulness, and mechanistic pathway ablations across seeds). |
 | `training/benchmark_training.py` | Measure loader, step, end-to-end, and evaluation throughput. |
 
 Generated reports stay out of git.

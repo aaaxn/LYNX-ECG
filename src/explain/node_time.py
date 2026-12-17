@@ -12,6 +12,8 @@ import torch
 from torch import Tensor
 from torch_geometric.data import Batch
 
+from explain.ecg_taxonomy import REGION_ORDER
+from explain.region_intervention import RegionNodeMasks
 from explain.replicate import replicate_inputs
 from explain.timeline import ExamTimeline, to_data
 from models.hier_model import LynxECGModel
@@ -140,11 +142,30 @@ class TimeAmplitudeAttribution:
     gradients: int
 
 
-def beat_median_times(v: NodeVariables) -> Tensor:
+def _beat_medians(v: NodeVariables) -> np.ndarray:
     t = v.node_t.detach().cpu().numpy()
     beat = v.beat_of_node.detach().cpu().numpy()
     medians = np.array([np.median(t[beat == s]) for s in range(int(beat.max()) + 1)])
-    return torch.from_numpy(medians.astype(np.float32)[beat]).to(v.node_t.device)
+    return medians[beat]
+
+
+def beat_median_times(v: NodeVariables) -> Tensor:
+    """Collapse every node of a beat onto the beat's median node time."""
+    return torch.from_numpy(_beat_medians(v).astype(np.float32)).to(v.node_t.device)
+
+
+def contracted_beat_times(v: NodeVariables, *, scale: float = 0.1) -> Tensor:
+    """Contract each beat's node times towards its median: ``t_med + scale * (t - t_med)``.
+
+    Unlike :func:`beat_median_times`, consecutive node gaps shrink by ``scale``
+    instead of vanishing, preserving strict within-beat time ordering.
+    """
+    if not 0.0 < scale <= 1.0:
+        raise ValueError(f"scale must be in (0, 1], got {scale}")
+    t = v.node_t.detach().cpu().numpy().astype(np.float64)
+    med = _beat_medians(v)
+    out = med + scale * (t - med)
+    return torch.from_numpy(out.astype(np.float32)).to(v.node_t.device)
 
 
 def integrated_gradients(
@@ -158,7 +179,18 @@ def integrated_gradients(
     rtol: float = 1e-2,
     max_gradients: int = 256,
 ) -> TimeAmplitudeAttribution:
-    """Adaptive midpoint IG from ``(t_base, a_base)`` to stored ``(v.node_t, v.amp)``."""
+    """Adaptive midpoint IG from ``(t_base, a_base)`` to stored ``(v.node_t, v.amp)``.
+
+    ``max_gradients`` bounds every gradient evaluation, including the final
+    ``g1`` at the input used for ``*_grad_x_delta``; ``gradients`` reports the
+    total actually spent (always ``<= max_gradients``).
+    """
+    if steps < 1:
+        raise ValueError(f"steps must be >= 1, got {steps}")
+    if max_gradients < steps + 1:
+        raise ValueError(
+            f"max_gradients={max_gradients} cannot cover {steps} midpoints plus the final gradient"
+        )
     device = v.node_t.device
     t_base = t_base.to(device)
     a_base = a_base.to(device)
@@ -207,12 +239,10 @@ def integrated_gradients(
             while True:
                 seg = (hi - lo) * ((gt * dt).sum(1) + (ga * da).sum(1)).double()
                 miss = (seg - (f_hi - f_lo)).abs()
-                if (
-                    abs(float((seg - (f_hi - f_lo)).sum())) <= rtol * abs(gap)
-                    or used >= max_gradients
-                ):
+                budget = (max_gradients - 1 - used) // 2
+                if abs(float((seg - (f_hi - f_lo)).sum())) <= rtol * abs(gap) or budget < 1:
                     break
-                pick = miss.topk(min(micro_batch, miss.numel())).indices
+                pick = miss.topk(min(micro_batch, miss.numel(), budget)).indices
                 keep = torch.ones_like(miss, dtype=torch.bool)
                 keep[pick] = False
                 mid = (lo[pick] + hi[pick]) / 2
@@ -227,6 +257,7 @@ def integrated_gradients(
                 gt, ga = torch.cat([gt[keep], new_gt]), torch.cat([ga[keep], new_ga])
             width = (hi - lo).float().view(-1, 1)
             g1_t, g1_a = grads(torch.ones(1, dtype=torch.float64, device=device))
+            used += 1
     finally:
         model.train(was_training)
 
@@ -240,3 +271,41 @@ def integrated_gradients(
         quadrature_miss=float(miss.sum()),
         gradients=used,
     )
+
+
+def regional_time_amp_summary(
+    attr: TimeAmplitudeAttribution, masks: RegionNodeMasks
+) -> dict[str, dict[str, float]]:
+    """Aggregate time and amplitude attributions inside the PR, QRS, and T node masks.
+
+    Per region: signed sums (``time_sum``, ``amp_sum``), absolute mass
+    (``time_abs``, ``amp_abs``), the share of the exam's absolute mass
+    (``*_share``, ``nan`` when the exam's mass is zero), and the lift of that
+    share over the region's node share (``*_lift``, ``nan`` for an empty region
+    or zero mass), matching :func:`explain.clinical_alignment.region_alignment`.
+    """
+    time, amp = attr.time.detach(), attr.amp.detach()
+    if masks.pr.shape != time.shape or amp.shape != time.shape:
+        raise ValueError(
+            f"masks {tuple(masks.pr.shape)} must match attributions {tuple(time.shape)}"
+        )
+    n_nodes = time.numel()
+    totals = {"time": float(time.abs().sum()), "amp": float(amp.abs().sum())}
+    out: dict[str, dict[str, float]] = {}
+    for region in REGION_ORDER:
+        mask = getattr(masks, region).to(time.device)
+        n_region = int(mask.sum())
+        node_share = n_region / n_nodes if n_nodes else float("nan")
+        row: dict[str, float] = {}
+        for name, values in (("time", time), ("amp", amp)):
+            inside = values[mask]
+            abs_mass = float(inside.abs().sum())
+            share = abs_mass / totals[name] if totals[name] > 0 else float("nan")
+            row[f"{name}_sum"] = float(inside.sum())
+            row[f"{name}_abs"] = abs_mass
+            row[f"{name}_share"] = share
+            row[f"{name}_lift"] = (
+                share / node_share if n_region and totals[name] > 0 else float("nan")
+            )
+        out[region] = row
+    return out
