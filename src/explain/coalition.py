@@ -19,6 +19,7 @@ from explain.occlusion import (
     EmptyExamError,
     TargetScore,
     delete_nodes_with_cascade,
+    empty_readout_window_fraction,
     target_scores,
 )
 from explain.region_intervention import RegionNodeMasks
@@ -59,6 +60,7 @@ class CoalitionStateScore:
     removed_nodes: int
     removed_subgraphs: int | None
     failure: Literal["empty_exam", "non_finite_score"] | None
+    empty_window_fractions: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -76,21 +78,30 @@ class CoalitionEvaluation:
         return values
 
 
-def evaluate_eight_state_coalitions_multiclass(
-    model: LynxECGModel,
+@dataclass(frozen=True)
+class PreparedCoalitionState:
+    """Model-independent deletion inputs and window diagnostics for one coalition state."""
+
+    state: str
+    regions: tuple[ECGRegion, ...]
+    deletion: CascadingNodeDeletionResult | None
+    removed_nodes: int
+    empty_window_fractions: dict[str, float] | None
+    failure: Literal["empty_exam"] | None = None
+
+
+def prepare_eight_state_deletions(
     inputs: dict[str, Any],
     masks: RegionNodeMasks,
     *,
-    target_classes: tuple[int, ...],
-    target_exam: int = 0,
     representation: SubgraphRepresentationConfig | None = None,
     exact_coords: tuple[np.ndarray, np.ndarray] | None = None,
     edge_attr_names: Sequence[str] = ("delta_t", "delta_y"),
     node_feature_names: Sequence[str] = (),
-) -> dict[int, CoalitionEvaluation]:
-    if not target_classes or len(set(target_classes)) != len(target_classes):
-        raise ValueError("target_classes must be non-empty and unique")
-    states_by_class: dict[int, list[CoalitionStateScore]] = {c: [] for c in target_classes}
+    rebuild_visibility: bool = True,
+) -> tuple[PreparedCoalitionState, ...]:
+    """Build the eight PR/QRS/T deletion states once so multiple seeds can score them."""
+    prepared: list[PreparedCoalitionState] = []
     for state in EIGHT_STATE_ORDER:
         regions = EIGHT_STATE_REGIONS[state]
         if regions:
@@ -103,33 +114,109 @@ def evaluate_eight_state_coalitions_multiclass(
                     exact_coords=exact_coords,
                     edge_attr_names=edge_attr_names,
                     node_feature_names=node_feature_names,
+                    rebuild_visibility=rebuild_visibility,
                 )
             except EmptyExamError:
                 removed = int(remove_mask.sum().item())
-                for states in states_by_class.values():
-                    states.append(
-                        CoalitionStateScore(state, regions, None, removed, None, "empty_exam")
-                    )
+                prepared.append(
+                    PreparedCoalitionState(state, regions, None, removed, None, "empty_exam")
+                )
                 continue
         else:
             deletion = CascadingNodeDeletionResult(inputs, 0, 0)
+        empty_windows = empty_readout_window_fraction(
+            deletion.inputs["node_rpeak_t"],
+            deletion.inputs["subgraph_node_batch"],
+            int(deletion.inputs["subgraph_lead"].shape[0]),
+        )
+        prepared.append(
+            PreparedCoalitionState(
+                state=state,
+                regions=regions,
+                deletion=deletion,
+                removed_nodes=deletion.removed_nodes,
+                empty_window_fractions=dict(empty_windows),
+            )
+        )
+    return tuple(prepared)
 
+
+def score_eight_state_deletions(
+    model: LynxECGModel,
+    prepared: Sequence[PreparedCoalitionState],
+    *,
+    target_classes: tuple[int, ...],
+    target_exam: int = 0,
+) -> dict[int, CoalitionEvaluation]:
+    """Score pre-built eight-state deletions with ``model``."""
+    if not target_classes or len(set(target_classes)) != len(target_classes):
+        raise ValueError("target_classes must be non-empty and unique")
+    states_by_class: dict[int, list[CoalitionStateScore]] = {c: [] for c in target_classes}
+    for item in prepared:
+        if item.deletion is None:
+            for states in states_by_class.values():
+                states.append(
+                    CoalitionStateScore(
+                        item.state, item.regions, None, item.removed_nodes, None, item.failure
+                    )
+                )
+            continue
         scores = target_scores(
-            model, deletion.inputs, target_classes=target_classes, target_exam=target_exam
+            model, item.deletion.inputs, target_classes=target_classes, target_exam=target_exam
         )
         for target_class, score in scores.items():
             finite = math.isfinite(score.logit) and math.isfinite(score.probability)
             states_by_class[target_class].append(
                 CoalitionStateScore(
-                    state=state,
-                    regions=regions,
+                    state=item.state,
+                    regions=item.regions,
                     score=score if finite else None,
-                    removed_nodes=deletion.removed_nodes,
-                    removed_subgraphs=deletion.removed_subgraphs,
+                    removed_nodes=item.removed_nodes,
+                    removed_subgraphs=item.deletion.removed_subgraphs,
                     failure=None if finite else "non_finite_score",
+                    empty_window_fractions=(
+                        None
+                        if item.empty_window_fractions is None
+                        else dict(item.empty_window_fractions)
+                    ),
                 )
             )
     return {c: CoalitionEvaluation(states=tuple(s)) for c, s in states_by_class.items()}
+
+
+def evaluate_eight_state_coalitions_multiclass(
+    model: LynxECGModel,
+    inputs: dict[str, Any],
+    masks: RegionNodeMasks,
+    *,
+    target_classes: tuple[int, ...],
+    target_exam: int = 0,
+    representation: SubgraphRepresentationConfig | None = None,
+    exact_coords: tuple[np.ndarray, np.ndarray] | None = None,
+    edge_attr_names: Sequence[str] = ("delta_t", "delta_y"),
+    node_feature_names: Sequence[str] = (),
+    rebuild_visibility: bool = True,
+) -> dict[int, CoalitionEvaluation]:
+    """Score all eight PR/QRS/T deletion states for every class in ``target_classes``.
+
+    Each defined state records the fraction of surviving beats whose regional
+    readout windows are empty (:func:`explain.occlusion.empty_readout_window_fraction`).
+    ``rebuild_visibility=False`` keeps induced stored edges (no Dual-NVG rebuild).
+    """
+    if not target_classes or len(set(target_classes)) != len(target_classes):
+        raise ValueError("target_classes must be non-empty and unique")
+    prepared = prepare_eight_state_deletions(
+        inputs,
+        masks,
+        representation=representation,
+        exact_coords=exact_coords,
+        edge_attr_names=edge_attr_names,
+        node_feature_names=node_feature_names,
+        rebuild_visibility=rebuild_visibility,
+    )
+    return score_eight_state_deletions(
+        model, prepared, target_classes=target_classes, target_exam=target_exam
+    )
 
 
 def evaluate_eight_state_coalitions(
@@ -142,6 +229,8 @@ def evaluate_eight_state_coalitions(
     representation: SubgraphRepresentationConfig | None = None,
     exact_coords: tuple[np.ndarray, np.ndarray] | None = None,
     edge_attr_names: Sequence[str] = ("delta_t", "delta_y"),
+    node_feature_names: Sequence[str] = (),
+    rebuild_visibility: bool = True,
 ) -> CoalitionEvaluation:
     return evaluate_eight_state_coalitions_multiclass(
         model,
@@ -152,6 +241,8 @@ def evaluate_eight_state_coalitions(
         representation=representation,
         exact_coords=exact_coords,
         edge_attr_names=edge_attr_names,
+        node_feature_names=node_feature_names,
+        rebuild_visibility=rebuild_visibility,
     )[target_class]
 
 

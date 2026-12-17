@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from itertools import pairwise
+
 import h5py
 import numpy as np
 import pytest
@@ -17,8 +19,10 @@ from explain.lead_game import (
 from explain.timeline import (
     TimelineSource,
     equalize_rr,
+    measured_heart_rate_bpm,
     scale_rate,
     scale_segment,
+    scale_segment_fixed_hr,
     to_data,
 )
 from models.hier_model import LynxECGModel
@@ -71,6 +75,32 @@ def test_equalize_rr_and_scale_segment_preserve_validity(tiny) -> None:
     warped = to_data(scale_segment(timeline, -0.35, -0.07, 1.5))
     assert bool((warped.edge_index[0] < warped.edge_index[1]).all())
     assert bool((warped.edge_attr[:, 0] > 0).all())
+
+
+def test_equalize_rr_keeps_loaded_beats_apart(tiny) -> None:
+    _, source = tiny
+    eq = equalize_rr(source.exam(0))
+    for a, b in pairwise(eq.beats):
+        if a.lead == b.lead:
+            assert a.end < b.start
+
+
+@pytest.mark.parametrize("segment", ["pr", "qrs", "t"])
+def test_scale_segment_fixed_hr_keeps_loader_timing(tiny, segment) -> None:
+    from dataset.beats import BoundaryType
+
+    _, source = tiny
+    timeline = source.exam(0)
+    result = scale_segment_fixed_hr(timeline, segment, 1.4)
+    interior = sum(b.boundary == BoundaryType.MIDDLE for b in timeline.beats)
+    assert result.n_asked == interior and result.n_unchanged == 0
+    intact, edited = to_data(timeline), to_data(result.timeline)
+    assert torch.equal(edited.beat_rpeak_t, intact.beat_rpeak_t)
+    assert torch.equal(edited.beat_feat, intact.beat_feat)
+    assert measured_heart_rate_bpm(result.timeline) == measured_heart_rate_bpm(timeline)
+    assert bool((edited.edge_index[0] < edited.edge_index[1]).all())
+    assert bool((edited.edge_attr[:, 0] > 0).all())
+    assert not torch.equal(edited.node_rpeak_t, intact.node_rpeak_t)
 
 
 def test_lead_game_and_attention_summary_on_lynx_v3(tiny) -> None:

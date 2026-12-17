@@ -42,7 +42,20 @@ class RegionalReadout(nn.Module):
         self.gate = gate_mlp(hidden_channels)
         self.proj = nn.Linear((len(windows) + 2) * hidden_channels, hidden_channels)
 
-    def forward(self, h: Tensor, rpeak_t: Tensor, batch: Tensor, num_subgraphs: int) -> Tensor:
+    def forward(
+        self,
+        h: Tensor,
+        rpeak_t: Tensor,
+        batch: Tensor,
+        num_subgraphs: int,
+        *,
+        return_gate: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Return the beat embedding ``[S, H]``, plus the node gate ``[N]`` if ``return_gate``.
+
+        ``proj`` reads six ``[H]`` slices in order: the four ``windows`` means, the gated
+        sum, and the max (see ``explain.pathways.READOUT_BRANCHES``).
+        """
         pools = []
         for lo, hi in self.windows:
             inside = ((rpeak_t >= lo) & (rpeak_t < hi)).to(h.dtype).unsqueeze(-1)
@@ -52,7 +65,10 @@ class RegionalReadout(nn.Module):
         gate = group_softmax(self.gate(h), batch, num_nodes=num_subgraphs)
         pools.append(scatter(gate * h, batch, dim=0, dim_size=num_subgraphs, reduce="sum"))
         pools.append(scatter(h, batch, dim=0, dim_size=num_subgraphs, reduce="max"))
-        return self.proj(torch.cat(pools, dim=-1))
+        emb = self.proj(torch.cat(pools, dim=-1))
+        if return_gate:
+            return emb, gate.squeeze(-1)
+        return emb
 
 
 class PreNormLayer(nn.Module):
@@ -75,20 +91,33 @@ class PreNormLayer(nn.Module):
         )
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: Tensor, mask: Tensor) -> Tensor:
-        """``x`` ``[G, T, H]``; ``mask`` additive, broadcastable to ``[G, heads, T, T]``."""
+    def forward(
+        self, x: Tensor, mask: Tensor, *, return_attention: bool = False
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """``x`` ``[G, T, H]``; ``mask`` additive, broadcastable to ``[G, heads, T, T]``.
+
+        With ``return_attention`` the attention is computed explicitly (float32 softmax) and
+        its weights ``[G, heads, T, T]`` are returned next to the output.
+        """
         g, t, h = x.shape
         qkv = self.qkv(self.norm_attn(x)).view(g, t, 3, self.num_heads, h // self.num_heads)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        attn = nn_func.scaled_dot_product_attention(
-            self.norm_q(q),
-            self.norm_k(k),
-            v,
-            attn_mask=mask.to(q.dtype),
-            dropout_p=self.dropout_p if self.training else 0.0,
-        )
+        q, k = self.norm_q(q), self.norm_k(k)
+        dropout_p = self.dropout_p if self.training else 0.0
+        weights: Tensor | None = None
+        if return_attention:
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(q.size(-1)) + mask.to(q.dtype)
+            weights = torch.softmax(scores.float(), dim=-1)
+            attn = nn_func.dropout(weights, dropout_p, self.training).to(v.dtype) @ v
+        else:
+            attn = nn_func.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask.to(q.dtype), dropout_p=dropout_p
+            )
         x = x + self.dropout(self.out(attn.transpose(1, 2).reshape(g, t, h)))
-        return x + self.dropout(self.ff(self.norm_ff(x)))
+        x = x + self.dropout(self.ff(self.norm_ff(x)))
+        if weights is not None:
+            return x, weights
+        return x
 
 
 def compute_global_rhythm_features(
@@ -213,8 +242,14 @@ class BeatLeadTransformer(nn.Module):
         subgraph_exam: Tensor,
         batch_size: int,
         max_len: int | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Return ``(lead_emb [B, L, H], lead_present [B, L], beat_gate [S])``."""
+        *,
+        return_lead_attention: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, list[Tensor]]:
+        """Return ``(lead_emb [B, L, H], lead_present [B, L], beat_gate [S])``.
+
+        With ``return_lead_attention`` a fourth item lists each lead layer's self-attention
+        ``[B, heads, L, L]``.
+        """
         num_groups = batch_size * self.num_leads
         group = subgraph_exam * self.num_leads + subgraph_lead
         position = lead_sequence_layout(group)
@@ -259,9 +294,15 @@ class BeatLeadTransformer(nn.Module):
         lead_mask = torch.zeros(
             (batch_size, 1, 1, self.num_leads), dtype=lead_emb.dtype, device=lead_emb.device
         ).masked_fill(~lead_present[:, None, None, :], float("-inf"))
+        if not return_lead_attention:
+            for layer in self.lead_layers:
+                lead_emb = layer(lead_emb, lead_mask)
+            return self.lead_norm(lead_emb), lead_present, gate.squeeze(-1)
+        lead_attn: list[Tensor] = []
         for layer in self.lead_layers:
-            lead_emb = layer(lead_emb, lead_mask)
-        return self.lead_norm(lead_emb), lead_present, gate.squeeze(-1)
+            lead_emb, weights = layer(lead_emb, lead_mask, return_attention=True)
+            lead_attn.append(weights)
+        return self.lead_norm(lead_emb), lead_present, gate.squeeze(-1), lead_attn
 
 
 class ClassQueryPool(nn.Module):
