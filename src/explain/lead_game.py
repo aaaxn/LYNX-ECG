@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -111,36 +113,49 @@ def lead_tokens(model: LynxECGModel, inputs: dict[str, Any]) -> tuple[Tensor, Te
     return captured[0], present, logits
 
 
+@contextlib.contextmanager
+def _eval_mode(model: LynxECGModel) -> Iterator[None]:
+    was_training = model.training
+    model.eval()
+    try:
+        yield
+    finally:
+        model.train(was_training)
+
+
 @torch.no_grad()
 def empty_coalition_logits(model: LynxECGModel) -> Tensor:
-    pool = model.class_query_pool
-    pooled = pool.queries.new_zeros((1, pool.queries.shape[0], model.hidden_channels))
-    hidden = pool.mlp(pool.out(pooled))
-    return ((hidden * pool.class_weight).sum(dim=-1) + pool.class_bias)[0]
+    with _eval_mode(model):
+        pool = model.class_query_pool
+        pooled = pool.queries.new_zeros((1, pool.queries.shape[0], model.hidden_channels))
+        hidden = pool.mlp(pool.out(pooled))
+        return ((hidden * pool.class_weight).sum(dim=-1) + pool.class_bias)[0]
 
 
 @torch.no_grad()
 def coalition_states(model: LynxECGModel, tokens: Tensor, present: Tensor) -> Tensor:
-    axial = model.axial
-    if tokens.dim() == 2:
-        tokens = tokens.unsqueeze(0).expand(present.shape[0], -1, -1)
-    readable = present | ~present.any(dim=1, keepdim=True)
-    mask = torch.zeros(
-        (present.shape[0], 1, 1, present.shape[1]), dtype=tokens.dtype, device=tokens.device
-    ).masked_fill(~readable[:, None, None, :], float("-inf"))
-    x = tokens
-    for layer in axial.lead_layers:
-        x = layer(x, mask)
-    return axial.lead_norm(x)
+    with _eval_mode(model):
+        axial = model.axial
+        if tokens.dim() == 2:
+            tokens = tokens.unsqueeze(0).expand(present.shape[0], -1, -1)
+        readable = present | ~present.any(dim=1, keepdim=True)
+        mask = torch.zeros(
+            (present.shape[0], 1, 1, present.shape[1]), dtype=tokens.dtype, device=tokens.device
+        ).masked_fill(~readable[:, None, None, :], float("-inf"))
+        x = tokens
+        for layer in axial.lead_layers:
+            x = layer(x, mask)
+        return axial.lead_norm(x)
 
 
 @torch.no_grad()
 def coalition_logits(model: LynxECGModel, tokens: Tensor, present: Tensor) -> Tensor:
-    pool = model.class_query_pool
-    empty = ~present.any(dim=1)
-    logits, _ = pool(coalition_states(model, tokens, present), present | empty[:, None])
-    logits[empty] = empty_coalition_logits(model).to(logits.dtype)
-    return logits
+    with _eval_mode(model):
+        pool = model.class_query_pool
+        empty = ~present.any(dim=1)
+        logits, _ = pool(coalition_states(model, tokens, present), present | empty[:, None])
+        logits[empty] = empty_coalition_logits(model).to(logits.dtype)
+        return logits
 
 
 def subset_masks(players: list[int], num_leads: int, device: torch.device) -> Tensor:
@@ -382,13 +397,14 @@ def check_lead_factorization(
 
     Without ``masks`` the coalitions come from :func:`sample_coalition_masks`.
     """
-    tokens, present, _ = lead_tokens(model, inputs)
-    if masks is None:
-        masks = sample_coalition_masks(present[0], seed=seed)
-    cached = coalition_logits(model, tokens[0], masks)
-    worst = 0.0
-    for mask, row in zip(masks, cached, strict=True):
-        remove = ~mask[inputs["subgraph_lead"]]
-        direct = model(**delete_subgraphs(inputs, remove)).logits[0]
-        worst = max(worst, float((row - direct).abs().max()))
-    return worst
+    with _eval_mode(model):
+        tokens, present, _ = lead_tokens(model, inputs)
+        if masks is None:
+            masks = sample_coalition_masks(present[0], seed=seed)
+        cached = coalition_logits(model, tokens[0], masks)
+        worst = 0.0
+        for mask, row in zip(masks, cached, strict=True):
+            remove = ~mask[inputs["subgraph_lead"]]
+            direct = model(**delete_subgraphs(inputs, remove)).logits[0]
+            worst = max(worst, float((row - direct).abs().max()))
+        return worst

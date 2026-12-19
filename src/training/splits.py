@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,90 @@ class SplitFile:
     test_ids: np.ndarray
 
 
+_MISSING_PATIENT_SENTINELS = frozenset(
+    {
+        "",
+        "nan",
+        "none",
+        "null",
+        "na",
+        "n/a",
+        "inf",
+        "-inf",
+        "+inf",
+        "infinity",
+        "-infinity",
+        "+infinity",
+    }
+)
+_INT_DECIMAL_RE = re.compile(r"^([+-]?\d+)\.0+$")
+_ZERO_DIGITS_RE = re.compile(r"^[+-]?0+$")
+
+
+def _normalize_patient_text(text: str) -> str:
+    s = text.strip()
+    if s.lower() in _MISSING_PATIENT_SENTINELS:
+        raise ValueError(f"patient_ids contains missing or non-finite value {text!r}")
+    if "." in s:
+        match = _INT_DECIMAL_RE.match(s)
+        if match is not None:
+            s = match.group(1)
+    if s.startswith("+") and len(s) > 1 and s[1:].isdigit():
+        s = s[1:]
+    if s.startswith("-") and _ZERO_DIGITS_RE.match(s) is not None:
+        s = s[1:]
+    return s
+
+
+def canonical_patient_ids(raw: np.ndarray) -> np.ndarray:
+    """Validate and canonicalize patient IDs so missing/NaN or '123' vs '123.0' cannot hide leaks."""
+    kind = raw.dtype.kind
+    if kind == "f":
+        if not np.all(np.isfinite(raw)):
+            raise ValueError("patient_ids contains non-finite values")
+        return raw
+    if kind in ("i", "u", "b"):
+        return raw
+    flat = raw.ravel().tolist() if kind != "O" else raw.ravel()
+    out: list[str] = []
+    cache: dict[object, str] = {}
+    for value in flat:
+        if isinstance(value, (bytes, str)):
+            cached = cache.get(value)
+            if cached is None:
+                text = value.decode("utf-8") if isinstance(value, bytes) else value
+                cached = _normalize_patient_text(text)
+                cache[value] = cached
+            out.append(cached)
+            continue
+        if isinstance(value, bytearray):
+            out.append(_normalize_patient_text(bytes(value).decode("utf-8")))
+            continue
+        if value is None:
+            raise ValueError("patient_ids contains missing/NaN values")
+        if isinstance(value, (float, np.floating)):
+            fval = float(value)
+            if not math.isfinite(fval):
+                raise ValueError("patient_ids contains non-finite values")
+            out.append(_normalize_patient_text(str(fval)))
+            continue
+        try:
+            is_na = bool(pd.isna(value))
+        except (TypeError, ValueError):
+            is_na = False
+        if is_na:
+            raise ValueError("patient_ids contains missing/NaN values")
+        key = (type(value), value)
+        cached = cache.get(key)
+        if cached is None:
+            cached = _normalize_patient_text(str(value))
+            cache[key] = cached
+        out.append(cached)
+    result = np.empty(len(out), dtype=object)
+    result[:] = out
+    return result.reshape(raw.shape)
+
+
 def read_split_file(path: Path | str) -> SplitFile:
     """Read and validate a split CSV. A ``.gz`` file is read as gzip."""
     path = Path(path)
@@ -40,7 +126,7 @@ def read_split_file(path: Path | str) -> SplitFile:
             f"{path}: header must hold the columns {','.join(SPLIT_COLUMNS)}, "
             f"got {','.join(map(str, frame.columns))}"
         )
-    ids = frame["exam_id"]
+    ids = frame["exam_id"].str.strip()
     if (ids == "").any():
         raise ValueError(f"{path}: exam_id must not be empty")
     repeated = ids[ids.duplicated()].unique()
@@ -172,19 +258,27 @@ def resolve_splits(preset: TrainPreset, meta: HDF5Meta) -> ResolvedSplits:
                 raise ValueError(f"no {part} exam of {source} is in {preset.dataset_path}")
 
         if meta.patient_ids is not None:
+            pids = canonical_patient_ids(meta.patient_ids)
             for first, second in (("train", "val"), ("train", "test"), ("val", "test")):
                 small, large = sorted((parts[first], parts[second]), key=len)
                 if not small.size:
                     continue
-                if set(meta.patient_ids[small].flat).isdisjoint(meta.patient_ids[large].flat):
+                if set(pids[small].flat).isdisjoint(pids[large].flat):
                     continue
-                shared = np.intersect1d(
-                    meta.patient_ids[parts[first]], meta.patient_ids[parts[second]]
-                )
+                shared = np.intersect1d(pids[parts[first]], pids[parts[second]])
                 if shared.size:
+                    sample_ids = shared[:5].tolist()
+                    if meta.patient_ids.dtype.kind == "S" or (
+                        meta.patient_ids.dtype.kind == "O"
+                        and meta.patient_ids.size
+                        and all(isinstance(v, (bytes, bytearray)) for v in meta.patient_ids.flat)
+                    ):
+                        sample_ids = [
+                            v.encode("utf-8") if isinstance(v, str) else v for v in sample_ids
+                        ]
                     raise ValueError(
                         f"{shared.size} patients have exams in both {first} and {second} "
-                        f"of {source}, e.g. {shared[:5].tolist()}"
+                        f"of {source}, e.g. {sample_ids}"
                     )
 
     record = build_split_record(

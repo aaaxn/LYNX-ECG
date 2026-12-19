@@ -20,7 +20,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--workers",
         type=int,
-        default=len(os.sched_getaffinity(0)),
+        default=(
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else (os.cpu_count() or 1)
+        ),
         help="Processes for the per-graph checks (default: all available cores).",
     )
     args = parser.parse_args(argv)

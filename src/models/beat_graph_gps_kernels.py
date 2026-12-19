@@ -275,9 +275,9 @@ def _attention(
         tl.store(dqkv + ix + heads * 64, dv, live[:, None])
         dp = tl.dot(go, tl.trans(v)) * factor
         if dmaps is not None:
-            dp += tl.load(dmaps + entry, square, 0.0)
+            dp += tl.load(dmaps + entry, valid, 0.0)
         ds = p * (dp - tl.sum(p * dp, 1)[:, None])
-        tl.store(dbias + pair, ds, square)
+        tl.store(dbias + pair, tl.where(valid, ds, 0.0), square)
         scaled = (ds * scale).to(tl.bfloat16)
         dq = tl.dot(scaled, k)
         dk = tl.dot(tl.trans(scaled), q)

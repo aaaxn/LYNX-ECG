@@ -223,6 +223,8 @@ def _sample_value(raw: Any) -> tuple[int | None, str | None]:
     """Return ``(sample, None)`` or ``(None, "missing" | "invalid")``."""
     if raw is None:
         return None, "missing"
+    if isinstance(raw, (bool, np.bool_)):
+        return None, "invalid"
     try:
         numeric = float(raw)
     except (TypeError, ValueError):
@@ -455,11 +457,12 @@ def _check_alignment(delineation: ExamDelineation, timeline: ExamTimeline) -> No
             f"delineation has {len(delineation.beats)} beats, timeline has {len(timeline.beats)}"
         )
     for d, b in zip(delineation.beats, timeline.beats, strict=True):
-        if (d.lead, d.beat_index, d.r_peak_sample, d.start_sample) != (
+        if (d.lead, d.beat_index, d.r_peak_sample, d.start_sample, d.end_sample) != (
             b.lead,
             b.index,
             b.r_peak,
             b.start,
+            b.end,
         ):
             raise ValueError(
                 f"delineation beat (lead={d.lead}, beat={d.beat_index}) does not match "

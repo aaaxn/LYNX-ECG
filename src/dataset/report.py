@@ -51,9 +51,11 @@ class BuildReport:
         config: DatasetConfig,
         dataset_filename: str,
         hdf5_path: Path,
+        write_summary_on_close: bool = True,
     ) -> None:
         self.reports_dir = Path(reports_dir)
         self.reports_dir.mkdir(parents=True, exist_ok=True)
+        self.write_summary_on_close = write_summary_on_close
 
         self.dataset_filename = dataset_filename
         self.hdf5_path = Path(hdf5_path)
@@ -129,7 +131,13 @@ class BuildReport:
             },
         }
 
-    def close(self) -> None:
+    def write_summary(self) -> None:
+        if self.config.reporting.write_summary_json:
+            from ecg_artifact_io import write_json_atomic
+
+            write_json_atomic(self.report_path, self.summary_dict(), overwrite=True)
+
+    def close(self, *, write_summary: bool | None = None) -> None:
         fp = self._skipped_fp
         if fp is not None:
             self._skipped_fp = None
@@ -137,12 +145,12 @@ class BuildReport:
                 fp.flush()
             finally:
                 fp.close()
-        if self.config.reporting.write_summary_json:
-            with open(self.report_path, "w", encoding="utf-8") as f:
-                json.dump(self.summary_dict(), f, indent=2)
+        should_write = self.write_summary_on_close if write_summary is None else write_summary
+        if should_write:
+            self.write_summary()
 
     def __enter__(self) -> BuildReport:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
+        self.close(write_summary=(exc_type is None and self.write_summary_on_close))

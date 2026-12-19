@@ -88,9 +88,9 @@ def turning_points_indices(
         else:
             selected[n - 1] = True
 
-    if max_gap_samples >= 0:
-        selected[0] = True
-        selected[n - 1] = True
+    selected[0] = True
+    selected[n - 1] = True
+    if max_gap_samples > 0:
         base = np.flatnonzero(selected[:n])
         for k in range(base.size - 1):
             lo = base[k]
@@ -222,6 +222,10 @@ def _prepare_signal(
         return None
     if scale is not None:
         signal[lead_finite] = (signal[lead_finite] / scale).astype(np.float32, copy=False)
+        lead_finite = lead_finite & np.all(np.isfinite(signal), axis=1)
+        signal[~lead_finite] = 0.0
+        if not any(bool(lead_finite[i]) for i in finite_cfg):
+            return None
     return signal, lead_finite, fs
 
 
@@ -254,6 +258,15 @@ def build_ablation_dataset(
     output_path = Path(output_path)
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"Output already exists (pass --overwrite): {output_path}")
+    if method == "turning_points":
+        if not (np.isfinite(tp_lowpass_hz) and tp_lowpass_hz > 0.0):
+            raise ValueError(f"tp_lowpass_hz must be finite and positive, got {tp_lowpass_hz}")
+        if resample_to_hz is not None and not tp_lowpass_hz < resample_to_hz / 2.0:
+            nyquist = resample_to_hz / 2.0
+            raise ValueError(
+                f"tp_lowpass_hz={tp_lowpass_hz} must satisfy 0 < tp_lowpass_hz < {nyquist} "
+                f"for resample_to_hz={resample_to_hz}"
+            )
     comp = "lzf" if compression == "lzf" else None
     qc = QCConfig()
     min_amp = float(qc.beat_min_amplitude)
@@ -361,6 +374,11 @@ def build_ablation_dataset(
             lp_signal: np.ndarray | None = None
             if method == "turning_points":
                 if fs not in lp_sos_cache:
+                    if not tp_lowpass_hz < fs / 2.0:
+                        raise ValueError(
+                            f"tp_lowpass_hz={tp_lowpass_hz} must be below Nyquist ({fs / 2.0} Hz) "
+                            f"for exam sampling rate {fs} Hz"
+                        )
                     lp_sos_cache[fs] = np.asarray(
                         butter(4, tp_lowpass_hz, btype="lowpass", fs=fs, output="sos"),
                         dtype=np.float64,

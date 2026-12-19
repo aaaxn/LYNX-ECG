@@ -991,7 +991,10 @@ def _regional_faithfulness(se: SeedExam) -> dict[str, Any]:
                     )
                 except ValueError as exc:
                     res = {"error": str(exc)}
-                out.setdefault(variant, {}).setdefault(cname, {})[scorer] = res
+                out.setdefault(variant, {}).setdefault(cname, {})[scorer] = {
+                    **res,
+                    "role": entry["role"],
+                }
     return out
 
 
@@ -1101,9 +1104,51 @@ def _lead_faith(rec: dict[str, Any], metric: str, key: str = "lead") -> float | 
     return _mean_metric(rec["faithfulness"].get(key, {}), metric)
 
 
-def _regional_faith(rec: dict[str, Any], variant: str, scorer: str, metric: str) -> float | None:
+def _regional_faith_role(
+    rec: dict[str, Any],
+    variant: str,
+    cname: str,
+    scorer_entry: Any,
+    *,
+    include_negatives: bool,
+) -> str:
+    if isinstance(scorer_entry, dict) and scorer_entry.get("role") is not None:
+        return str(scorer_entry["role"])
+    region_entry = rec.get("region_shapley", {}).get(variant, {}).get(cname, {})
+    if isinstance(region_entry, dict) and region_entry.get("role") is not None:
+        return str(region_entry["role"])
+    # Legacy JSONL records from --analyses faithfulness without region_shapley:
+    # reconstruct the exact role produced by SeedExam.morph_roles.
+    if "positive_classes" not in rec:
+        raise ValueError(
+            f"record for exam_id={rec.get('exam_id')!r} cannot determine regional faithfulness "
+            f"role for {variant}/{cname}: missing 'role', 'region_shapley', and 'positive_classes'"
+        )
+    if cname in MORPHOLOGY_CLASSES:
+        if cname in rec["positive_classes"]:
+            return "positive"
+        return "negative" if include_negatives else "fallback"
+    return "fallback"
+
+
+def _regional_faith(
+    rec: dict[str, Any],
+    variant: str,
+    scorer: str,
+    metric: str,
+    role: str,
+    *,
+    include_negatives: bool,
+) -> float | None:
     per_class = rec["faithfulness"]["regional"].get(variant, {})
-    return _mean_metric({c: e.get(scorer, {}) for c, e in per_class.items()}, metric)
+    filtered = {
+        c: entry
+        for c, scorers in per_class.items()
+        if isinstance((entry := scorers.get(scorer)), dict)
+        and _regional_faith_role(rec, variant, c, entry, include_negatives=include_negatives)
+        == role
+    }
+    return _mean_metric(filtered, metric)
 
 
 def _pathway_delta(rec: dict[str, Any], group: str, name: str, cname: str) -> float | None:
@@ -1220,19 +1265,36 @@ class _Aggregator:
             axis=-1,
         )
         window = RATE_CROSSING_WINDOWS.get(cname)
+        bpms_arr = np.asarray(bpms, dtype=np.float64)
+        in_win = (
+            (bpms_arr >= window[0]) & (bpms_arr <= window[1])
+            if window is not None
+            else np.ones(len(bpms), dtype=bool)
+        )
+        # Match crossing_bpm's complete-case cohort (requires >= 2 BPMs inside window);
+        # out-of-window points in `curve` average over feasible cells of that same cohort.
+        complete = (
+            np.isfinite(calls[:, :, in_win]).all(axis=2)
+            if calls.shape[0] and int(in_win.sum()) >= 2
+            else np.zeros(calls.shape[:2], dtype=bool)
+        )
         entry: dict[str, Any] = {
             "direction": direction,
             "bpms": list(bpms),
             "window": None if window is None else list(window),
             "n_exams": int(calls.shape[0]),
+            "n_complete_exams": int(complete.any(axis=1).sum()),
             "n_feasible_by_bpm": [
                 int(np.isfinite(calls[:, :, i]).any(axis=1).sum()) for i in range(len(bpms))
             ],
             "curve": None,
+            "curve_marginal": None,
             "crossing": None,
         }
         if calls.shape[0] and np.isfinite(calls).any():
-            entry["curve"] = _rate_curve(calls)
+            entry["curve_marginal"] = _rate_curve(calls)
+            if complete.any():
+                entry["curve"] = _rate_curve(np.where(complete[:, :, None], calls, np.nan))
             if len(bpms) >= 2:
                 res = crossing_bpm(
                     bpms,
@@ -1285,19 +1347,33 @@ class _Aggregator:
             if any("lead_transformer" in rec["faithfulness"] for rec in self.records)
             else None
         )
-        pairs = sorted(
+        include_negatives = bool(self.args.include_negatives)
+        triples = sorted(
             {
-                (variant, scorer)
+                (variant, scorer, role)
                 for rec in self.records
                 for variant, per_class in rec["faithfulness"]["regional"].items()
-                for scorers in per_class.values()
-                for scorer in scorers
+                for cname, scorers in per_class.items()
+                for scorer, entry in scorers.items()
+                if (
+                    role := _regional_faith_role(
+                        rec, variant, cname, entry, include_negatives=include_negatives
+                    )
+                )
+                in ("positive", "negative")
             }
         )
         regional: dict[str, Any] = {}
-        for variant, scorer in pairs:
-            regional.setdefault(variant, {})[scorer] = {
-                m: self.ci(_regional_faith, variant=variant, scorer=scorer, metric=m)
+        for variant, scorer, role in triples:
+            regional.setdefault(variant, {}).setdefault(scorer, {})[role] = {
+                m: self.ci(
+                    _regional_faith,
+                    variant=variant,
+                    scorer=scorer,
+                    metric=m,
+                    role=role,
+                    include_negatives=include_negatives,
+                )
                 for m in REGIONAL_FAITHFULNESS_METRICS
             }
         out: dict[str, Any] = {"lead": lead, "regional": regional}
@@ -1347,13 +1423,16 @@ def _aggregate(
     return out
 
 
-def _gaps(records: Sequence[dict[str, Any]], analysis: str) -> list[float]:
-    return [
-        float(entry["completeness_gap"])
-        for rec in records
-        for entry in rec.get(analysis, {}).values()
-        if entry.get("completeness_gap") is not None
-    ]
+def _gaps(
+    records: Sequence[dict[str, Any]], analysis: str, *, nested: str | None = None
+) -> list[float]:
+    out: list[float] = []
+    for rec in records:
+        for entry in rec.get(analysis, {}).values():
+            target = entry.get(nested) if nested is not None else entry
+            if isinstance(target, dict) and target.get("completeness_gap") is not None:
+                out.append(float(target["completeness_gap"]))
+    return out
 
 
 def _compact_for_aggregate(rec: dict[str, Any]) -> dict[str, Any]:
@@ -1373,14 +1452,14 @@ def _summary(
     inline_exams: bool = True,
 ) -> dict[str, Any]:
     lead_gaps = [r["lead_shapley"]["factorization_gap"] for r in records if "lead_shapley" in r]
-    seed0_recs = [r for r in records if r["seed_index"] == 0]
-    delineation_failures = sum(1 for r in seed0_recs if "error" in r["delineation"])
+    first_per_exam = list({r["exam_id"]: r for r in reversed(records)}.values())
+    delineation_failures = sum(1 for r in first_per_exam if "error" in r["delineation"])
     delineator_error_beats = sum(
-        int(r["delineation"].get("delineator_error_beats", 0)) for r in seed0_recs
+        int(r["delineation"].get("delineator_error_beats", 0)) for r in first_per_exam
     )
     incomplete_delineation_exams = sum(
         1
-        for r in seed0_recs
+        for r in first_per_exam
         if "complete_fraction" in r["delineation"] and r["delineation"]["complete_fraction"] == 0.0
     )
     out: dict[str, Any] = {
@@ -1421,6 +1500,9 @@ def _summary(
             r["lead_shapley"]["n_factorization_coalitions"] for r in records if "lead_shapley" in r
         ),
         "mean_ig_completeness_gap": _mean_finite(_gaps(records, "ig")),
+        "mean_ig_feature_median_completeness_gap": _mean_finite(
+            _gaps(records, "ig", nested="feature_median")
+        ),
         "mean_node_time_completeness_gap": _mean_finite(_gaps(records, "node_time")),
         "records_jsonl": None if args.records_jsonl is None else str(args.records_jsonl),
         "aggregate": _aggregate(records, analyses, args),
@@ -1466,6 +1548,11 @@ def _print_summary(summary: dict[str, Any]) -> None:
         )
     if summary["mean_ig_completeness_gap"] is not None:
         table.add_row("Mean IG completeness gap", f"{summary['mean_ig_completeness_gap']:.2e}")
+    if summary.get("mean_ig_feature_median_completeness_gap") is not None:
+        table.add_row(
+            "Mean IG median-baseline gap",
+            f"{summary['mean_ig_feature_median_completeness_gap']:.2e}",
+        )
     if summary["mean_node_time_completeness_gap"] is not None:
         table.add_row(
             "Mean time/amp IG completeness", f"{summary['mean_node_time_completeness_gap']:.2e}"

@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from config.train_models import OptimConfig, SubgraphRepresentationConfig
-from ecg_artifact_io import staged_artifact
+from ecg_artifact_io import staged_artifact, write_json_atomic
 from training import ddp
 from training.checkpoint import load_checkpoint, save_checkpoint, unwrap_model
 from training.evaluate import evaluate_loader
@@ -647,6 +647,7 @@ def train(
                 }
             )
             history.append(log_payload)
+            write_history_json(history, ckpt_dir / "history.json")
             tqdm.write(f"[epoch-metrics] {json.dumps(log_payload)}")
         if average is not None:
             average.swap()
@@ -677,6 +678,4 @@ def train(
 
 
 def write_history_json(history: list[dict[str, float]], path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as f:
-        json.dump(history, f, indent=2)
+    write_json_atomic(path, history, overwrite=True)

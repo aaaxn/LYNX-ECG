@@ -9,17 +9,20 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from training.splits import write_split_file
+from training.splits import canonical_patient_ids, write_split_file
 
 
 def patient_hash_val_mask(patient_ids: np.ndarray, val_fraction: float, seed: int) -> np.ndarray:
+    arr = np.asarray(patient_ids)
     threshold = int(val_fraction * 10000)
     val_patients = {
         pid
-        for pid in np.unique(patient_ids)
+        for pid in set(arr.flat)
         if int(hashlib.sha256(f"{pid}:{seed}".encode()).hexdigest(), 16) % 10000 < threshold
     }
-    return np.isin(patient_ids, list(val_patients))
+    return np.fromiter(
+        (pid in val_patients for pid in arr.flat), dtype=bool, count=arr.size
+    ).reshape(arr.shape)
 
 
 def main() -> None:
@@ -38,7 +41,7 @@ def main() -> None:
 
     with h5py.File(args.dataset, "r") as h5:
         exam_ids = np.asarray(h5["exam_id"].asstr()[:], dtype=str)
-        patient_ids = np.asarray(h5["exam_patient_id"].asstr()[:], dtype=str)
+        patient_ids = canonical_patient_ids(np.asarray(h5["exam_patient_id"][:]))
     val = patient_hash_val_mask(patient_ids, args.val_fraction, args.seed)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_split_file(args.output, train_ids=exam_ids[~val], val_ids=exam_ids[val])

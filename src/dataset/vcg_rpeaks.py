@@ -296,6 +296,66 @@ def dominant_lead_polarity(
 
 
 @njit(cache=True)
+def lead_non_flat_and_polarity(
+    lead_signal: np.ndarray,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    peaks: np.ndarray,
+    sampling_rate: int,
+    min_valid_beats: int,
+    min_amp: float,
+) -> tuple[int, int]:
+    """Count beats with float32 peak-to-peak > min_amp, then return dominant polarity if enough."""
+    n_beats = starts.shape[0]
+    non_flat = 0
+    for b in range(n_beats):
+        s_i = int(starts[b])
+        e_i = int(ends[b])
+        lo_v = lead_signal[s_i]
+        hi_v = lo_v
+        has_nan = lo_v != lo_v
+        for k in range(s_i + 1, e_i + 1):
+            v = lead_signal[k]
+            if v != v:
+                has_nan = True
+                break
+            if v < lo_v:
+                lo_v = v
+            elif v > hi_v:
+                hi_v = v
+        if not has_nan and float(np.float32(hi_v - lo_v)) > min_amp:
+            non_flat += 1
+    if non_flat < min_valid_beats:
+        return non_flat, 0
+    n_peaks = peaks.shape[0]
+    if n_peaks == 0:
+        return non_flat, 1
+    half_win = max(1, int(np.rint(0.04 * sampling_rate)))
+    n_samples = lead_signal.shape[0]
+    signed_peaks = np.empty(n_peaks, dtype=np.float64)
+    for i in range(n_peaks):
+        rp = int(peaks[i])
+        lo = rp - half_win if rp > half_win else 0
+        hi = rp + half_win + 1
+        if hi > n_samples:
+            hi = n_samples
+        best_val = lead_signal[lo]
+        best_abs = abs(best_val)
+        if best_val != best_val:
+            return non_flat, -1
+        for k in range(lo + 1, hi):
+            v = lead_signal[k]
+            if v != v:
+                return non_flat, -1
+            av = abs(v)
+            if av > best_abs:
+                best_abs = av
+                best_val = v
+        signed_peaks[i] = float(best_val)
+    return non_flat, (1 if float(np.median(signed_peaks)) >= 0.0 else -1)
+
+
+@njit(cache=True)
 def global_beat_spans(
     peaks: np.ndarray,
     n_samples: int,

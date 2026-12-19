@@ -6,6 +6,7 @@ import itertools
 from collections.abc import Sequence
 
 import numpy as np
+from scipy.special import expit
 
 from dataset.labels import validate_label_matrix, validate_label_names
 
@@ -56,7 +57,7 @@ def _nan_without_positive_support(values: np.ndarray, positive_support: np.ndarr
 
 def positive_calls(logits: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
     """Call a class positive when its sigmoid probability reaches its threshold."""
-    probs = 1.0 / (1.0 + np.exp(-np.asarray(logits, dtype=np.float64)))
+    probs = expit(np.asarray(logits, dtype=np.float64))
     return probs >= thresholds
 
 
@@ -99,7 +100,7 @@ def compute_metrics(
     support = y_true.sum(axis=0, dtype=np.int64)
     positive_support = support > 0
 
-    probs = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    probs = expit(logits.astype(np.float64))
     try:
         if np.isscalar(threshold):
             thresholds = np.full(y_true.shape[1], float(threshold), dtype=np.float64)
@@ -215,7 +216,9 @@ def tune_thresholds_per_class(
     best = np.full(num_classes, 0.5, dtype=np.float64)
     if logits.shape[0] == 0:
         return best
-    probs = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    probs = expit(logits.astype(np.float64))
+    if np.isnan(probs).any():
+        raise ValueError("Input contains NaN.")
     for c in range(num_classes):
         y = labels[:, c].astype(np.int64)
         total_pos = int(y.sum())
@@ -227,18 +230,14 @@ def tune_thresholds_per_class(
         y_sorted = y[order]
         cum_pos_below = np.concatenate([[0], np.cumsum(y_sorted)])
         n = p.shape[0]
-        if shared_grid is None and not np.isnan(p_sorted[-1]):
+        if shared_grid is None:
             idx = np.r_[0, np.flatnonzero(p_sorted[1:] != p_sorted[:-1]) + 1]
             distinct = p_sorted[idx]
             grid = 0.5 * (distinct + np.r_[0.0, distinct[:-1]])
             rounded = np.flatnonzero(grid[1:] <= distinct[:-1]) + 1
             idx[rounded] = idx[rounded - 1]
         else:
-            if shared_grid is None:
-                distinct = np.unique(p_sorted)
-                grid = 0.5 * (distinct + np.r_[0.0, distinct[:-1]])
-            else:
-                grid = shared_grid
+            grid = shared_grid
             idx = np.searchsorted(p_sorted, grid, side="left")
         pred_pos = n - idx
         tp = (total_pos - cum_pos_below[idx]).astype(np.float64)

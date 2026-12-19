@@ -10,6 +10,7 @@ import h5py
 import numpy as np
 import pandas as pd
 
+from dataset.labels import validate_label_matrix
 from dataset.limb_leads import require_limb_lead_identities
 from ecg_artifact_io import staged_artifact
 
@@ -31,7 +32,12 @@ def pack(release_dir: Path, output: Path) -> None:
             f"row counts differ: tracings {len(tracings)}, labels {len(gold)}, "
             f"attributes {len(attributes)}"
         )
-    labels = gold[LABEL_NAMES].to_numpy(dtype=np.uint8)
+    labels = validate_label_matrix(
+        gold[LABEL_NAMES].to_numpy(),
+        num_exams=len(gold),
+        num_classes=len(LABEL_NAMES),
+        context=f"{release_dir}/annotations/gold_standard.csv",
+    )
     umask = os.umask(0)
     os.umask(umask)
     with staged_artifact(output) as staged, h5py.File(staged, "w") as h5:

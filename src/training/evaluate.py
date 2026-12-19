@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from ecg_artifact_io import write_json_atomic
 from training import ddp
 from training.checkpoint import (
     load_checkpoint,
@@ -52,14 +52,24 @@ class EvalReport:
     thresholds: np.ndarray
 
 
-def _resolve_thresholds(
-    policy: ThresholdPolicy, preds: GatheredPredictions, num_classes: int
-) -> np.ndarray:
+def _validate_resolved_thresholds(resolved: np.ndarray, num_classes: int) -> np.ndarray:
+    if resolved.shape != (num_classes,):
+        raise ValueError(
+            f"threshold policy must resolve to shape ({num_classes},), got {resolved.shape}"
+        )
+    if not np.all(np.isfinite(resolved)):
+        raise ValueError("threshold policy must contain only finite values")
+    if not np.all((resolved >= 0.0) & (resolved <= 1.0)):
+        raise ValueError("threshold policy values must be in [0, 1]")
+    return resolved
+
+
+def _resolve_static_thresholds(policy: ThresholdPolicy, num_classes: int) -> np.ndarray | None:
     if isinstance(policy, str):
         if policy != "tune_f1":
             raise ValueError(f"unknown threshold policy {policy!r}")
-        resolved = tune_thresholds_per_class(preds.logits, preds.labels)
-    elif np.isscalar(policy):
+        return None
+    if np.isscalar(policy):
         try:
             scalar = float(policy)
         except (TypeError, ValueError) as exc:
@@ -70,16 +80,18 @@ def _resolve_thresholds(
             resolved = np.asarray(policy, dtype=np.float64)
         except (TypeError, ValueError) as exc:
             raise ValueError("per-class thresholds must be numeric") from exc
+    return _validate_resolved_thresholds(resolved, num_classes)
 
-    if resolved.shape != (num_classes,):
-        raise ValueError(
-            f"threshold policy must resolve to shape ({num_classes},), got {resolved.shape}"
-        )
-    if not np.all(np.isfinite(resolved)):
-        raise ValueError("threshold policy must contain only finite values")
-    if not np.all((resolved >= 0.0) & (resolved <= 1.0)):
-        raise ValueError("threshold policy values must be in [0, 1]")
-    return resolved
+
+def _resolve_thresholds(
+    policy: ThresholdPolicy, preds: GatheredPredictions, num_classes: int
+) -> np.ndarray:
+    static = _resolve_static_thresholds(policy, num_classes)
+    if static is not None:
+        return static
+    return _validate_resolved_thresholds(
+        tune_thresholds_per_class(preds.logits, preds.labels), num_classes
+    )
 
 
 def evaluate_loader(
@@ -92,8 +104,10 @@ def evaluate_loader(
     desc: str = "eval",
 ) -> EvalReport:
     """Gather predictions (DDP-aware), resolve per-class thresholds, score."""
-    preds = gather_predictions(model, loader, device, num_classes=len(class_names), desc=desc)
-    resolved = _resolve_thresholds(thresholds, preds, len(class_names))
+    num_classes = len(class_names)
+    static = _resolve_static_thresholds(thresholds, num_classes)
+    preds = gather_predictions(model, loader, device, num_classes=num_classes, desc=desc)
+    resolved = static if static is not None else _resolve_thresholds(thresholds, preds, num_classes)
     if preds.logits.shape[0] == 0:
         return EvalReport(metrics={}, avg_loss=preds.avg_loss, thresholds=resolved)
     metrics = compute_metrics(
@@ -135,17 +149,15 @@ def evaluate_test(
     )
     require_final_metrics(report.metrics)
     if out_json is not None and ddp.is_main_process():
-        out_json.parent.mkdir(parents=True, exist_ok=True)
-        with out_json.open("w") as f:
-            json.dump(
-                {
-                    "ckpt_path": str(ckpt_path),
-                    "threshold": report.thresholds.tolist(),
-                    "threshold_source": "ckpt",
-                    "metrics": report.metrics,
-                    "epoch_at_save": epoch,
-                },
-                f,
-                indent=2,
-            )
+        write_json_atomic(
+            out_json,
+            {
+                "ckpt_path": str(ckpt_path),
+                "threshold": report.thresholds.tolist(),
+                "threshold_source": "ckpt",
+                "metrics": report.metrics,
+                "epoch_at_save": epoch,
+            },
+            overwrite=True,
+        )
     return report.metrics

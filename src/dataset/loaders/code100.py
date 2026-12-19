@@ -276,8 +276,10 @@ def write_pack(
 ) -> PackedRecords:
     """Pack the ``_N1`` records of ``exam_ids`` into the new directory ``directory``."""
     directory = Path(directory)
-    (directory / "parts").mkdir(parents=True)
     exam_ids = [int(e) for e in exam_ids]
+    if not exam_ids:
+        raise ValueError("write_pack requires at least one exam_id")
+    (directory / "parts").mkdir(parents=True)
     slices = [exam_ids[i : i + _SCAN_SLICE] for i in range(0, len(exam_ids), _SCAN_SLICE)]
     parts = list(
         map_fn(
