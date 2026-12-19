@@ -42,7 +42,7 @@ class Code15Loader:
 
         with h5py.File(self.hdf5_path, "r") as f:
             n = int(f["exam_id"].shape[0])
-        return min(n, self.limit_exams) if self.limit_exams else n
+        return min(n, self.limit_exams) if self.limit_exams is not None else n
 
     @staticmethod
     def _decode_id(value) -> str:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import operator
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -332,6 +334,7 @@ class ExamGraphDataset(Dataset):
         super().__init__()
         self.augment = augment
         self._rng: np.random.Generator | None = None
+        self._rng_pid: int | None = os.getpid()
         self._rank = ddp.rank()
         self.h5_path = str(h5_path)
         self.exam_indices = np.asarray(exam_indices, dtype=np.int64)
@@ -342,6 +345,7 @@ class ExamGraphDataset(Dataset):
             else SubgraphRepresentationConfig()
         )
         self._h5: h5py.File | None = None
+        self._h5_pid: int | None = None
         self._datasets: dict[str, h5py.Dataset] | None = None
         self._validated_items = (
             torch.zeros(self.exam_indices.size, dtype=torch.bool).share_memory_().numpy()
@@ -381,37 +385,62 @@ class ExamGraphDataset(Dataset):
 
     @property
     def h5(self) -> h5py.File:
+        pid = os.getpid()
+        if self._h5 is not None and self._h5_pid != pid:
+            # Release inherited references before reopening so HDF5 cannot reuse stale state
+            # and a failed open never leaves parent handles attached; also reset child RNG.
+            self._datasets = None
+            self._h5 = None
+            self._h5_pid = None
+            self._rng = None
+            self._rng_pid = None
         if self._h5 is None:
-            self._h5 = h5py.File(
+            h5_file = h5py.File(
                 self.h5_path,
                 "r",
                 rdcc_nbytes=64 * 1024 * 1024,
                 rdcc_nslots=100_003,
             )
-            self._datasets = {
-                "node_t_sample": self._h5["node_t_sample"],
-                "node_y_q": self._h5["node_y_q"],
-            }
+            try:
+                datasets = {
+                    "node_t_sample": h5_file["node_t_sample"],
+                    "node_y_q": h5_file["node_y_q"],
+                }
+            except Exception:
+                h5_file.close()
+                raise
+            self._h5 = h5_file
+            self._h5_pid = pid
+            self._datasets = datasets
         return self._h5
 
     @property
     def datasets(self) -> dict[str, h5py.Dataset]:
-        if self._datasets is None:
+        if self._datasets is None or self._h5_pid != os.getpid():
             _ = self.h5
         assert self._datasets is not None
         return self._datasets
 
     @property
     def rng(self) -> np.random.Generator:
-        if self._rng is None:
+        pid = os.getpid()
+        if self._rng is None or (self._rng_pid is not None and self._rng_pid != pid):
             self._rng = np.random.default_rng([torch.initial_seed(), self._rank])
+        self._rng_pid = pid
         return self._rng
 
     def close(self) -> None:
         if self._h5 is not None:
-            self._h5.close()
+            if self._h5_pid == os.getpid():
+                self._h5.close()
             self._h5 = None
+            self._h5_pid = None
             self._datasets = None
+
+    def __del__(self) -> None:
+        if getattr(self, "_h5", None) is not None and os is not None and contextlib is not None:
+            with contextlib.suppress(Exception):
+                self.close()
 
     def __len__(self) -> int:
         return int(self.exam_indices.size)
@@ -706,8 +735,10 @@ class ExamGraphDataset(Dataset):
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_h5"] = None
+        state["_h5_pid"] = None
         state["_datasets"] = None
         state["_rng"] = None
+        state["_rng_pid"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:

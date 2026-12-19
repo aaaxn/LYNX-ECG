@@ -143,7 +143,7 @@ class TimeAmplitudeAttribution:
 
 
 def _beat_medians(v: NodeVariables) -> np.ndarray:
-    t = v.node_t.detach().cpu().numpy()
+    t = v.node_t.detach().float().cpu().numpy()
     beat = v.beat_of_node.detach().cpu().numpy()
     medians = np.array([np.median(t[beat == s]) for s in range(int(beat.max()) + 1)])
     return medians[beat]
@@ -162,7 +162,7 @@ def contracted_beat_times(v: NodeVariables, *, scale: float = 0.1) -> Tensor:
     """
     if not 0.0 < scale <= 1.0:
         raise ValueError(f"scale must be in (0, 1], got {scale}")
-    t = v.node_t.detach().cpu().numpy().astype(np.float64)
+    t = v.node_t.detach().float().cpu().numpy().astype(np.float64)
     med = _beat_medians(v)
     out = med + scale * (t - med)
     return torch.from_numpy(out.astype(np.float32)).to(v.node_t.device)

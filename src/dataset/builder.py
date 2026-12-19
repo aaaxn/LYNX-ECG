@@ -30,8 +30,8 @@ from dataset.vcg_rpeaks import (
     GlobalRPeakFailure,
     GlobalRPeakResult,
     detect_global_vcg_peaks,
-    dominant_lead_polarity,
     global_beat_spans,
+    lead_non_flat_and_polarity,
 )
 from dataset.vw_pip import lead_vw_pip_select
 
@@ -137,6 +137,8 @@ def _prepare_compact_signal(
         else:
             exam_scale = float(scale)
             signal[lead_finite] = (signal[lead_finite] / scale).astype(np.float32, copy=False)
+            lead_finite = lead_finite & np.all(np.isfinite(signal), axis=1)
+            signal[~lead_finite] = 0.0
     else:
         exam_scale = 1.0
 
@@ -325,10 +327,14 @@ def _build_compact_exam(
             continue
 
         lead_sig = np.ascontiguousarray(signal[lead_i], dtype=np.float32)
-        non_flat_beats = sum(
-            1
-            for s_i, e_i in zip(kept_starts.tolist(), kept_ends.tolist(), strict=True)
-            if float(lead_sig[s_i : e_i + 1].max() - lead_sig[s_i : e_i + 1].min()) > min_amp
+        non_flat_beats, pol = lead_non_flat_and_polarity(
+            lead_sig,
+            kept_starts,
+            kept_ends,
+            kept_peaks,
+            fs,
+            int(qc.min_valid_beats_per_lead),
+            min_amp,
         )
         if non_flat_beats < int(qc.min_valid_beats_per_lead):
             lead_summaries.append(
@@ -344,7 +350,6 @@ def _build_compact_exam(
             )
             continue
 
-        pol = dominant_lead_polarity(lead_sig, kept_peaks, fs)
         counts_u16, t_u16, y_i16 = lead_vw_pip_select(
             lead_sig,
             kept_starts,

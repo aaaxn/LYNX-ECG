@@ -21,7 +21,9 @@ def gate_mlp(hidden_channels: int) -> nn.Sequential:
 
 
 def lead_sequence_layout(group: Tensor) -> Tensor:
-    """Return each beat's offset from the first beat of its group."""
+    """Return each beat's offset from the first beat of its group (``group`` must be contiguous)."""
+    if group.numel() == 0:
+        return group.new_empty(0, dtype=torch.long)
     index = torch.arange(group.size(0), device=group.device)
     is_start = torch.ones_like(group, dtype=torch.bool)
     is_start[1:] = group[1:] != group[:-1]
@@ -254,7 +256,7 @@ class BeatLeadTransformer(nn.Module):
         group = subgraph_exam * self.num_leads + subgraph_lead
         position = lead_sequence_layout(group)
         if max_len is None:
-            max_len = int(position.max() + 1)
+            max_len = int(position.max() + 1) if position.numel() else 1
 
         tokens = (
             beat_emb
@@ -291,9 +293,11 @@ class BeatLeadTransformer(nn.Module):
         lead_emb = lead_emb + rhythm_ctx.unsqueeze(1) * lead_present.unsqueeze(-1).to(
             lead_emb.dtype
         )
+        any_present = lead_present.any(dim=1)
+        readable = lead_present | ~any_present.unsqueeze(1)
         lead_mask = torch.zeros(
             (batch_size, 1, 1, self.num_leads), dtype=lead_emb.dtype, device=lead_emb.device
-        ).masked_fill(~lead_present[:, None, None, :], float("-inf"))
+        ).masked_fill(~readable[:, None, None, :], float("-inf"))
         if not return_lead_attention:
             for layer in self.lead_layers:
                 lead_emb = layer(lead_emb, lead_mask)
@@ -301,7 +305,7 @@ class BeatLeadTransformer(nn.Module):
         lead_attn: list[Tensor] = []
         for layer in self.lead_layers:
             lead_emb, weights = layer(lead_emb, lead_mask, return_attention=True)
-            lead_attn.append(weights)
+            lead_attn.append(weights * any_present[:, None, None, None].to(weights.dtype))
         return self.lead_norm(lead_emb), lead_present, gate.squeeze(-1), lead_attn
 
 
@@ -341,8 +345,10 @@ class ClassQueryPool(nn.Module):
         k, v = self.kv(lead_emb).view(b, num_leads, 2, self.num_heads, d).permute(2, 0, 3, 1, 4)
         k = self.norm_k(k)
         scores = torch.einsum("hcd,bhld->bhcl", q, k) / math.sqrt(d)
-        scores = scores.masked_fill(~lead_present[:, None, None, :], float("-inf"))
-        weights = torch.softmax(scores.float(), dim=-1)
+        any_present = lead_present.any(dim=1)
+        readable = lead_present | ~any_present.unsqueeze(1)
+        scores = scores.masked_fill(~readable[:, None, None, :], float("-inf"))
+        weights = torch.softmax(scores.float(), dim=-1) * any_present[:, None, None, None].float()
         pooled = torch.einsum("bhcl,bhld->bchd", weights.to(v.dtype), v).reshape(b, -1, h)
         hidden = self.mlp(self.out(pooled))
         logits = (hidden * self.class_weight).sum(dim=-1) + self.class_bias

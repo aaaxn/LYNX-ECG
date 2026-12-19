@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import stat
 import tempfile
@@ -30,6 +31,36 @@ def staged_artifact(output_path: Path, *, overwrite: bool = False) -> Iterator[P
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def _default_file_mode() -> int:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Umask:"):
+                return 0o666 & ~int(line.split(":", 1)[1].strip(), 8)
+    except OSError:
+        pass
+    return 0o600
+
+
+def write_json_atomic(output_path: Path, payload: object, *, overwrite: bool = True) -> None:
+    """Atomically write JSON while preserving existing mode (or umask default for new files).
+
+    Refuses symlink destinations (matching :func:`publish_artifact_package`). Falls back to
+    ``0o600`` on systems without ``/proc/self/status`` so a restrictive umask is never widened.
+    """
+    try:
+        st = output_path.lstat()
+    except FileNotFoundError:
+        mode = _default_file_mode()
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"refusing to write JSON to symlink: {output_path}")
+        mode = stat.S_IMODE(st.st_mode)
+    with staged_artifact(output_path, overwrite=overwrite) as staged:
+        with staged.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+        staged.chmod(mode)
 
 
 def is_regular_artifact_file(path: Path) -> bool:

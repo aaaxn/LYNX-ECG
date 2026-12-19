@@ -93,7 +93,11 @@ class Run(NamedTuple):
 
 def _compare_runs(ref_path: str, new_path: str, runs: list[Run]) -> str | None:
     with h5py.File(ref_path, "r") as ref, h5py.File(new_path, "r") as new:
-        names = sorted(n for n in ref if _kind(n) in ("beat", "graph", "node"))
+        names = sorted(
+            n
+            for n in ref
+            if isinstance(ref[n], h5py.Dataset) and _kind(n) in ("beat", "graph", "node")
+        )
         for a, b, rows in runs:
             for name in names:
                 r0, r1, n0, n1 = rows[_kind(name)]
@@ -118,27 +122,68 @@ def _main_by_exam(args: argparse.Namespace) -> int:
         if ro != no:
             sys.exit(f"FAIL objects differ: {sorted(set(ro.items()) ^ set(no.items()))}")
         build_only = _compare_attrs("", ref.attrs, new.attrs)
-        for name in ro:
+        n_datasets = 0
+        for name, kind in sorted(ro.items()):
             a, b = ref[name], new[name]
-            if a.dtype != b.dtype or a.shape != b.shape:
-                sys.exit(f"FAIL {name}: dtype/shape {a.dtype}{a.shape} != {b.dtype}{b.shape}")
             build_only += _compare_attrs(name, a.attrs, b.attrs)
+            if kind == "Group":
+                continue
+            if "/" in name or _kind(name) not in ("exam", "exam_ptr", "beat", "graph", "node"):
+                sys.exit(
+                    f"FAIL {name}: --by-exam-id only supports root exam/beat/graph/node datasets "
+                    f"(got kind={_kind(name)!r}); use positional mode"
+                )
+            n_datasets += 1
+            if (
+                a.dtype != b.dtype
+                or h5py.check_string_dtype(a.dtype) != h5py.check_string_dtype(b.dtype)
+                or a.shape != b.shape
+            ):
+                sys.exit(f"FAIL {name}: dtype/shape {a.dtype}{a.shape} != {b.dtype}{b.shape}")
         ref_ids, new_ids = ref["exam_id"][:], new["exam_id"][:]
-        pos = {eid: i for i, eid in enumerate(new_ids.tolist())}
-        missing = [x for x in ref_ids.tolist() if x not in pos]
-        if missing or len(pos) != len(new_ids):
-            sys.exit(f"FAIL exam_id sets differ ({len(missing)} reference exams missing)")
-        new_idx = np.array([pos[x] for x in ref_ids.tolist()], dtype=np.int64)
-        for name in sorted(n for n in ro if _kind(n) == "exam"):
+        ref_list = ref_ids.tolist()
+        new_list = new_ids.tolist()
+        pos = {eid: i for i, eid in enumerate(new_list)}
+        missing = [x for x in ref_list if x not in pos]
+        if missing or len(pos) != len(new_list) or len(ref_list) != len(new_list):
+            sys.exit(
+                f"FAIL exam_id sets differ ({len(missing)} reference exams missing, "
+                f"{len(new_list) - len(pos)} candidate dupes, "
+                f"counts ref={len(ref_list)} candidate={len(new_list)})"
+            )
+        new_idx = np.array([pos[x] for x in ref_list], dtype=np.int64)
+        seen = np.zeros(len(new_list), dtype=bool)
+        seen[new_idx] = True
+        if not bool(seen.all()):
+            sys.exit(f"FAIL exam_id sets differ ({int(len(new_list) - seen.sum())} ref dupes)")
+        n_exams = len(ref_list)
+        del ref_list, new_list, pos, missing, seen, ref_ids, new_ids
+        for name in sorted(n for n, kind in ro.items() if kind != "Group" and _kind(n) == "exam"):
+            if ref[name].ndim < 1 or ref[name].shape[0] != n_exams:
+                sys.exit(f"FAIL {name}: shape {ref[name].shape} does not match n_exams={n_exams}")
             if not np.array_equal(_bits(ref[name][:]), _bits(new[name][:][new_idx])):
                 sys.exit(f"FAIL {name}: differs after matching exams by exam_id")
         rr = {k: ref[f"exam_{k}_ptr"][:] for k in ("beat", "graph", "node")}
         nr = {k: new[f"exam_{k}_ptr"][:] for k in ("beat", "graph", "node")}
         for k in ("beat", "graph", "node"):
+            for side, ptr in (("reference", rr[k]), ("candidate", nr[k])):
+                if ptr.shape != (n_exams + 1,):
+                    sys.exit(f"FAIL {side} exam_{k}_ptr: shape {ptr.shape} != ({n_exams + 1},)")
+                if int(ptr[0]) != 0 or bool(np.any(np.diff(ptr) < 0)):
+                    sys.exit(f"FAIL {side} exam_{k}_ptr: must start at 0 and be non-decreasing")
+            for name in sorted(n for n, kind in ro.items() if kind != "Group" and _kind(n) == k):
+                if (
+                    ref[name].ndim < 1
+                    or int(rr[k][-1]) != ref[name].shape[0]
+                    or int(nr[k][-1]) != new[name].shape[0]
+                ):
+                    sys.exit(
+                        f"FAIL {name}: row count {ref[name].shape} does not match exam_{k}_ptr end "
+                        f"ref={int(rr[k][-1])} candidate={int(nr[k][-1])}"
+                    )
             if not np.array_equal(np.diff(rr[k]), np.diff(nr[k])[new_idx]):
                 sys.exit(f"FAIL exam_{k}_ptr: per-exam counts differ after matching by exam_id")
 
-    n_exams = len(ref_ids)
     starts = np.r_[0, np.flatnonzero(np.diff(new_idx) != 1) + 1]
     runs = [
         Run(
@@ -157,13 +202,19 @@ def _main_by_exam(args: argparse.Namespace) -> int:
         for start, stop in zip(starts.tolist(), [*starts[1:].tolist(), n_exams], strict=True)
         for a in range(start, stop, 8192)
     ]
-    _run_pool(
-        args.workers, _compare_runs, [(str(args.reference), str(args.candidate), [r]) for r in runs]
-    )
+    n_moved = int(np.sum(new_idx != np.arange(n_exams)))
+    del starts, new_idx, rr, nr
+    target_jobs = max(1, args.workers * 4)
+    batch_size = max(1, (len(runs) + target_jobs - 1) // target_jobs)
+    run_batches = [
+        (str(args.reference), str(args.candidate), runs[i : i + batch_size])
+        for i in range(0, len(runs), batch_size)
+    ]
+    _run_pool(args.workers, _compare_runs, run_batches)
     for line in build_only:
         print(f"build attribute differs: {line}")
     print(
-        f"OK: {len(ro)} datasets equal for all {n_exams} exams matched by exam_id ({int(np.sum(new_idx != np.arange(n_exams)))} moved)"
+        f"OK: {n_datasets} datasets equal for all {n_exams} exams matched by exam_id ({n_moved} moved)"
     )
     return 0
 

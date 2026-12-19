@@ -147,8 +147,10 @@ def crossing_bpm(
     if not 0.0 < target_fraction < 1.0:
         raise ValueError(f"target_fraction must be in (0, 1), got {target_fraction}")
     x = np.asarray(bpms, dtype=np.float64)
-    if x.ndim != 1 or x.size < 2 or not np.all(np.diff(x) > 0):
-        raise ValueError("bpms must be a strictly increasing sequence of at least two rates")
+    if x.ndim != 1 or x.size < 2 or not np.all(np.isfinite(x)) or not np.all(np.diff(x) > 0):
+        raise ValueError(
+            "bpms must be a finite, strictly increasing sequence of at least two rates"
+        )
     arr = _exam_matrix(call_matrix, trailing=1)
     if arr.shape[2] != x.size:
         raise ValueError(f"call_matrix has {arr.shape[2]} rates, bpms has {x.size}")
@@ -243,22 +245,31 @@ def regional_verdict_summary(
     sign = -1.0 if direction == "rule_out" else 1.0
     leader_counts = dict.fromkeys(REGION_ORDER, 0)
     per_exam: dict[str, list[bool]] = {}
+    seen_exam_seeds: set[tuple[str, Any]] = set()
     correct_contribs: dict[str, list[float]] = {r: [] for r in REGION_ORDER}
     n_correct = 0
     n_ties = 0
     n_undefined = 0
     for rec in records:
+        exam_key = str(rec["exam_id"])
+        if "seed" in rec:
+            pair = (exam_key, rec["seed"])
+            if pair in seen_exam_seeds:
+                raise ValueError(f"duplicate (exam_id, seed) record: {pair!r}")
+            seen_exam_seeds.add(pair)
         correct = bool(rec["correct"])
         contributions = rec.get("contributions")
         defined = isinstance(contributions, Mapping) and all(
-            r in contributions and math.isfinite(float(contributions[r])) for r in REGION_ORDER
+            r in contributions
+            and isinstance(contributions[r], (int, float, np.integer, np.floating))
+            and not isinstance(contributions[r], (bool, np.bool_))
+            and math.isfinite(float(contributions[r]))
+            for r in REGION_ORDER
         )
         if not defined:
             n_undefined += 1
         leader = _leader(contributions, sign=sign) if (correct and defined) else None
-        per_exam.setdefault(str(rec["exam_id"]), []).append(
-            correct and defined and leader == expected_region
-        )
+        per_exam.setdefault(exam_key, []).append(correct and defined and leader == expected_region)
         if not correct or not defined:
             continue
         n_correct += 1

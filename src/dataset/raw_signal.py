@@ -89,6 +89,10 @@ def _load_raw_twelve_lead(
             matches = np.flatnonzero(raw_exam_ids == int(exam_id))
             if matches.size == 0:
                 raise ValueError(f"exam_id {exam_id!r} not found in raw source {raw_path.name}")
+            if matches.size > 1:
+                raise ValueError(
+                    f"exam_id {exam_id!r} appears {matches.size} times in raw source {raw_path.name}"
+                )
             row_idx = int(matches[0])
             signal_key = "tracings" if "tracings" in raw_h5 else "signal"
             raw_chunk = np.asarray(raw_h5[signal_key][row_idx : row_idx + 1], dtype=np.float32)
@@ -116,7 +120,7 @@ def _load_raw_twelve_lead(
         df = _ptbxl_metadata(str(release_dir))
         filename_col = "filename_lr" if native_sampling_rate <= 100 else "filename_hr"
         rel = str(df.loc[int(exam_id), filename_col])
-        record = wfdb.rdrecord(str(release_dir / rel))
+        record = wfdb.rdrecord(str((release_dir / rel).with_suffix("")))
         _check_native_rate(round(float(record.fs)), native_sampling_rate, exam_id)
         return np.asarray(record.p_signal, dtype=np.float32).T
 

@@ -438,15 +438,15 @@ def _(grad_out, h, z, a, y, seed, out_ptr, out_dst, out_attr, edge_weight, edge_
       weight1, weight2, gamma, drop_p, norm_eps):  # fmt: skip
     return (
         torch.empty_like(h),
-        torch.empty_like(edge_weight),
-        torch.empty_like(edge_bias),
-        torch.empty_like(eps),
+        torch.empty_like(edge_weight, dtype=torch.float32),
+        torch.empty_like(edge_bias, dtype=torch.float32),
+        torch.empty_like(eps, dtype=torch.float32),
         torch.empty_like(weight1),
-        weight1.new_empty(weight1.shape[0]),
+        weight1.new_empty(weight1.shape[0], dtype=torch.float32),
         torch.empty_like(weight2),
-        weight2.new_empty(weight2.shape[0]),
-        torch.empty_like(gamma),
-        torch.empty_like(gamma),
+        weight2.new_empty(weight2.shape[0], dtype=torch.float32),
+        torch.empty_like(gamma, dtype=torch.float32),
+        torch.empty_like(gamma, dtype=torch.float32),
     )
 
 

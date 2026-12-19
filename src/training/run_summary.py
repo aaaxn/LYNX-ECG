@@ -186,7 +186,7 @@ def format_run_summary(summary: dict[str, Any]) -> str:
         summary["dataset"],
         summary["dataset"]["representation_provenance"],
         summary["subgraph_representation"],
-        summary["split"],
+        summary.get("split"),
         summary["splits"],
     )
     section(
@@ -204,16 +204,17 @@ def format_run_summary(summary: dict[str, Any]) -> str:
         ],
     )
     section("subgraph", [f"adjacency={rep['adjacency']}  edge_attributes={rep['edge_attributes']}"])
-    section(
-        "split",
-        [
-            f"{split['name']}"
-            + (f"  path={split['path']}" if "path" in split else "")
-            + f"  test_part={split['test_part']['exams']} exams",
-            "split exams absent from the dataset: "
-            + "  ".join(f"{p}={n}" for p, n in split["ids_absent_from_dataset"].items()),
-        ],
-    )
+    if split is not None:
+        section(
+            "split",
+            [
+                f"{split['name']}"
+                + (f"  path={split['path']}" if "path" in split else "")
+                + f"  test_part={split['test_part']['exams']} exams",
+                "split exams absent from the dataset: "
+                + "  ".join(f"{p}={n}" for p, n in split["ids_absent_from_dataset"].items()),
+            ],
+        )
     total_exams = sp["train"]["exams"] + sp["val"]["exams"] + sp["test"]["exams"]
     pct = lambda n: f"{(n / total_exams * 100.0) if total_exams else 0.0:4.1f}%"  # noqa: E731
     section(

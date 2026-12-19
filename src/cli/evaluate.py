@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,6 +11,7 @@ import numpy as np
 from rich.console import Console
 from rich.table import Table
 
+from ecg_artifact_io import write_json_atomic
 from training.checkpoint import require_checkpoint_thresholds, resolve_split_record
 from training.evaluate import (
     ThresholdPolicy,
@@ -222,8 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "epoch_at_save": checkpoint_epoch,
             "metrics": metrics,
         }
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
+        write_json_atomic(args.output, report, overwrite=True)
         console.print(f"[green]✓[/green] report written to {args.output}")
 
     return 0

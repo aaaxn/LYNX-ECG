@@ -147,23 +147,35 @@ class _BenchEnv:
 
 
 def bench_loader(env: _BenchEnv, batch_size: int, n_batches: int) -> dict[str, Any]:
+    if n_batches < 1:
+        raise ValueError(f"n_batches must be >= 1, got {n_batches}")
     cached_before = _meminfo_cached_gb()
     t0 = time.perf_counter()
     it = iter(env.train_loader(batch_size, epoch=0))
     first = next(it)
     t_first = time.perf_counter() - t0
-    exams, nodes = int(first.num_graphs), int(first.x.size(0))
-    for batch in itertools.islice(it, n_batches - 1):
+    first_exams, first_nodes = int(first.num_graphs), int(first.x.size(0))
+    batches, exams, nodes = 1, first_exams, first_nodes
+    for batch in itertools.islice(it, max(0, n_batches - 1)):
+        batches += 1
         exams, nodes = exams + int(batch.num_graphs), nodes + int(batch.x.size(0))
     elapsed = time.perf_counter() - t0
+    steady_elapsed = elapsed - t_first
+    if batches > 1 and steady_elapsed > 0:
+        rate_exams = (exams - first_exams) / steady_elapsed
+        rate_nodes = (nodes - first_nodes) / steady_elapsed
+    else:
+        rate_exams = exams / elapsed if elapsed > 0 else 0.0
+        rate_nodes = nodes / elapsed if elapsed > 0 else 0.0
     return {
         "batch_size": batch_size,
-        "batches": n_batches,
+        "batches": batches,
         "exams": exams,
         "time_to_first_batch_s": t_first,
         "elapsed_s": elapsed,
-        "exams_per_s": exams / elapsed,
-        "nodes_per_s": nodes / elapsed,
+        "steady_elapsed_s": steady_elapsed,
+        "exams_per_s": rate_exams,
+        "nodes_per_s": rate_nodes,
         "page_cached_gb_before": cached_before,
         "page_cached_gb_after": _meminfo_cached_gb(),
     }
@@ -215,6 +227,8 @@ def bench_train(
 
 
 def bench_eval(env: _BenchEnv, batch_size: int, n_batches: int) -> dict[str, Any]:
+    if n_batches < 1:
+        raise ValueError(f"n_batches must be >= 1, got {n_batches}")
     model = env.build_model().eval()
     exams = 0
     with torch.inference_mode():
@@ -223,18 +237,20 @@ def bench_eval(env: _BenchEnv, batch_size: int, n_batches: int) -> dict[str, Any
             with bf16_autocast(env.device):
                 forward_batch(model, batch, env.device)
         _reset_peak(env.device)
+        batches = 0
         t0 = time.perf_counter()
         for batch in itertools.islice(it, n_batches):
             with bf16_autocast(env.device):
                 forward_batch(model, batch, env.device)
+            batches += 1
             exams += int(batch.num_graphs)
         _sync(env.device)
         elapsed = time.perf_counter() - t0
     return {
         "batch_size": batch_size,
-        "batches": n_batches,
+        "batches": batches,
         "exams": exams,
-        "exams_per_s": exams / elapsed,
+        "exams_per_s": exams / elapsed if elapsed > 0 else 0.0,
         **_peak_mem_gb(env.device),
     }
 
@@ -275,6 +291,10 @@ def main(argv: list[str] | None = None) -> int:
     if "parity" in sections and not args.compile:
         raise SystemExit("the parity section requires --compile")
 
+    if "eval" in sections and args.eval_batches < 1:
+        raise SystemExit(f"--eval-batches must be >= 1, got {args.eval_batches}")
+    if "loader" in sections and args.loader_batches < 1:
+        raise SystemExit(f"--loader-batches must be >= 1, got {args.loader_batches}")
     preset = load_train_preset(args.config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     configure_matmul_precision()

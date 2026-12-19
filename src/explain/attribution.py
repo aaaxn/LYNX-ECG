@@ -114,7 +114,7 @@ def integrated_gradients(
             f"baseline shape {tuple(baseline.shape)} != x shape {tuple(attributed.shape)}"
         )
     else:
-        baseline = baseline.to(attributed.device)
+        baseline = baseline.to(device=attributed.device, dtype=attributed.dtype)
     if recompute_derived_edges:
         _check_derived_delta_y(inputs)
 

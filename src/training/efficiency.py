@@ -268,6 +268,7 @@ def measure_peak_memory(
     with torch.no_grad():
         for i in range(n):
             inputs = single_exam_inputs(dataset, i, device)
+            torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
             model(**inputs)
             peak = torch.cuda.max_memory_allocated(device)

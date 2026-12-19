@@ -307,11 +307,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         config = load_config(args.config)
+        config = _apply_overrides(config, args)
     except Exception as exc:
         console.print(f"[red]Config error:[/red] {exc}")
         return 2
-
-    config = _apply_overrides(config, args)
 
     repo_root = args.repo_root or Path.cwd()
     output_path = derive_output_path(config, repo_root=repo_root)
@@ -386,6 +385,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     config=config,
                     dataset_filename=filename,
                     hdf5_path=output_path,
+                    write_summary_on_close=False,
                 ) as rep,
                 _BlockWriter(
                     _dataset_writer(staged_path, config, label_taxonomy, label_names), rep
@@ -442,6 +442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             except ValueError as exc:
                 console.print(f"[red]Build aborted:[/red] QA failed on staged output: {exc}")
                 raise _BuildNotPublishError(1) from exc
+        rep.write_summary()
     except _BuildNotPublishError as exc:
         return exc.return_code
     except GraphQAError as exc:
