@@ -1,20 +1,18 @@
 from __future__ import annotations
 
-import tempfile
 import zlib
-from collections import Counter
 from collections.abc import Sequence
 from itertools import batched
 from pathlib import Path
 
 import numpy as np
 
-from cli.build import BLOCK_EXAMS, _BlockWriter, _dataset_writer
-from config.models import DatasetConfig
-from dataset.nvg_int import nvg_time_int_count_batch
-from dataset.pipeline import encode_block, save_compact_block
-from dataset.records import CompactExamBatch, ExamMetadata
-from dataset.report import BuildReport
+from lynx_ecg.config.dataset import DatasetConfig
+from lynx_ecg.data import __version__
+from lynx_ecg.data.hdf5_writer import DatasetWriter
+from lynx_ecg.data.pipeline import BLOCK_EXAMS, pack_exam_block
+from lynx_ecg.data.records import ExamMetadata, GraphExamBatch
+from lynx_ecg.data.visibility import visibility_edge_counts
 
 PTBXL_LABEL_NAMES = ("NORM", "MI", "STTC", "CD", "HYP")
 PTBXL_LABEL_TAXONOMY = "ptbxl_superclass_v1.0.3"
@@ -46,7 +44,7 @@ def make_compact_exam(
     n_nodes: int = 12,
     quant_scale: int = 256,
     lead_mask: int | None = None,
-) -> CompactExamBatch:
+) -> GraphExamBatch:
     mask = ((1 << n_leads) - 1) if lead_mask is None else int(lead_mask)
     active = [pos for pos in range(n_leads) if mask & (1 << pos)]
     beat_start = np.array([b * 701 for b in range(n_beats)], dtype=np.uint32)
@@ -64,20 +62,19 @@ def make_compact_exam(
             )
             t_parts.append(t)
             y_parts.append(y_q)
-            counts.append(int(t.size))
+            counts.append(t.size)
 
     t_all, y_all = (
         np.concatenate(t_parts).astype(np.uint16),
         np.concatenate(y_parts).astype(np.int16),
     )
     graph_n_nodes = np.asarray(counts, dtype=np.uint16)
-    node_ptr = np.concatenate([[0], np.cumsum(graph_n_nodes, dtype=np.int64)])
-    n_edges = int(nvg_time_int_count_batch(t_all, y_all, node_ptr).sum())
+    node_ptr = np.concatenate(([0], np.cumsum(graph_n_nodes, dtype=np.int64)))
+    n_edges = int(visibility_edge_counts(t_all, y_all, node_ptr).sum())
     polarity = np.zeros((1, n_leads), dtype=np.int8)
     for pos in active:
         polarity[0, pos] = 1
-    return CompactExamBatch(
-        n_exams=1,
+    return GraphExamBatch(
         exam_scale=np.array([1.0], dtype=np.float32),
         exam_lead_mask=np.array([mask], dtype=np.uint16),
         exam_lead_polarity=polarity,
@@ -95,31 +92,25 @@ def make_compact_exam(
 
 
 def write_exams(
-    path: Path, config: DatasetConfig, exams: Sequence[tuple[ExamMetadata, CompactExamBatch]]
+    path: Path, config: DatasetConfig, exams: Sequence[tuple[ExamMetadata, GraphExamBatch]]
 ) -> Path:
     first = exams[0][0]
-    with tempfile.TemporaryDirectory(prefix="ecg-fixture-") as scratch_dir:
-        scratch = Path(scratch_dir)
-        rep = BuildReport(
-            scratch / "reports", config=config, dataset_filename=path.name, hdf5_path=path
-        )
-        writer = _dataset_writer(path, config, first.label_taxonomy, first.label_names)
-        with rep, _BlockWriter(writer, rep) as bw:
-            for idx, block in enumerate(batched(exams, BLOCK_EXAMS)):
-                out = save_compact_block(
-                    scratch / f"block{idx:07d}",
-                    list(block),
-                    label_names=first.label_names,
-                    num_graph_leads=len(config.graph_leads),
-                    context=f"fixture block {idx}",
-                    skips=[],
-                    counts=Counter(),
-                    exams_skipped=0,
-                    limb_residuals=np.zeros(len(block)),
-                )
-                carries = bw.tables(out, idx, last_in_chunk=True)
-                bw.chunks(out, encode_block(out.directory, carries, config.build.compression))
-            bw.close()
+    with DatasetWriter(
+        path,
+        config=config,
+        label_taxonomy=first.label_taxonomy,
+        label_names=first.label_names,
+        created_by_version=__version__,
+        overwrite=True,
+    ) as writer:
+        for idx, block in enumerate(batched(exams, BLOCK_EXAMS)):
+            tables, ptr_counts = pack_exam_block(
+                block,
+                label_names=first.label_names,
+                num_graph_leads=len(config.graph_leads),
+                context=f"fixture block {idx}",
+            )
+            writer.append(tables, ptr_counts)
     return path
 
 

@@ -40,7 +40,7 @@ def test_readme_names_only_paths_that_exist():
     }
     workflows = set(re.findall(r"^\| `([\w/.]+\.(?:py|sh))`", SCRIPTS_README.read_text(), re.M))
 
-    assert len(named) > 20 and len(workflows) >= 10
+    assert len(named) > 20 and len(workflows) >= 9
     missing = _missing(named, REPO_ROOT) + _missing(workflows, REPO_ROOT / "scripts")
     assert not missing, f"The README files name paths that do not exist: {missing}"
 

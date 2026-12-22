@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pandas as pd
 
-from dataset.labels import validate_label_matrix
-from dataset.limb_leads import require_limb_lead_identities
-from ecg_artifact_io import staged_artifact
+from lynx_ecg.data.labels import validate_labels
+from lynx_ecg.data.limb_leads import check_limb_lead_order
+from lynx_ecg.files import staged_artifact
 
 RELEASE_LEAD_NAMES = ["DI", "DII", "DIII", "AVL", "AVF", "AVR", "V1", "V2", "V3", "V4", "V5", "V6"]
 LEAD_NAMES = ["DI", "DII", "DIII", "AVR", "AVL", "AVF", "V1", "V2", "V3", "V4", "V5", "V6"]
@@ -24,43 +23,39 @@ def pack(release_dir: Path, output: Path) -> None:
     with h5py.File(release_dir / "ecg_tracings.hdf5", "r") as source:
         tracings = source["tracings"][()].astype(np.float32)
     tracings = tracings[:, :, [RELEASE_LEAD_NAMES.index(name) for name in LEAD_NAMES]]
-    require_limb_lead_identities(tracings.transpose(0, 2, 1), context=str(release_dir))
+    check_limb_lead_order(tracings.transpose(0, 2, 1), context=str(release_dir))
     gold = pd.read_csv(release_dir / "annotations" / "gold_standard.csv")
-    attributes = pd.read_csv(release_dir / "attributes.csv")
-    if not len(tracings) == len(gold) == len(attributes):
-        raise ValueError(
-            f"row counts differ: tracings {len(tracings)}, labels {len(gold)}, "
-            f"attributes {len(attributes)}"
-        )
-    labels = validate_label_matrix(
+    attrs = pd.read_csv(release_dir / "attributes.csv")
+    if not len(tracings) == len(gold) == len(attrs):
+        raise ValueError(f"row counts differ: {len(tracings)}, {len(gold)}, {len(attrs)}")
+    labels = validate_labels(
         gold[LABEL_NAMES].to_numpy(),
-        num_exams=len(gold),
-        num_classes=len(LABEL_NAMES),
+        shape=(len(gold), len(LABEL_NAMES)),
         context=f"{release_dir}/annotations/gold_standard.csv",
     )
-    umask = os.umask(0)
-    os.umask(umask)
     with staged_artifact(output) as staged, h5py.File(staged, "w") as h5:
-        staged.chmod(0o666 & ~umask)
         h5.create_dataset("tracings", data=tracings)
         h5.create_dataset("exam_id", data=np.arange(len(tracings), dtype=np.int64))
         h5.create_dataset("labels", data=labels)
-        h5.create_dataset("age", data=attributes["age"].to_numpy(dtype=np.int32))
-        h5.create_dataset("is_male", data=(attributes["sex"] == "M").to_numpy(dtype=np.int8))
-        h5.attrs["label_names"] = np.array(LABEL_NAMES, dtype=object)
-        h5.attrs["lead_names"] = np.array(LEAD_NAMES, dtype=object)
-        h5.attrs["num_exams"] = np.int64(len(tracings))
-        h5.attrs["sampling_rate"] = np.int64(SAMPLING_RATE_HZ)
-        h5.attrs["source_dataset"] = "codetest"
-        h5.attrs["exam_id_semantics"] = "local_synthetic_row_index"
+        h5.create_dataset("age", data=attrs["age"].to_numpy(dtype=np.int32))
+        h5.create_dataset("is_male", data=(attrs["sex"] == "M").to_numpy(dtype=np.int8))
+        h5.attrs.update(
+            {
+                "label_names": np.array(LABEL_NAMES, dtype=object),
+                "lead_names": np.array(LEAD_NAMES, dtype=object),
+                "num_exams": np.int64(len(tracings)),
+                "sampling_rate": np.int64(SAMPLING_RATE_HZ),
+                "source_dataset": "codetest",
+                "exam_id_semantics": "local_synthetic_row_index",
+            }
+        )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--release-dir", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--release-dir", required=True, type=Path)
+    p.add_argument("--output", required=True, type=Path)
+    args = p.parse_args()
     pack(args.release_dir, args.output)
 
 

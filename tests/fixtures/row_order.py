@@ -15,7 +15,7 @@ def _concat_ranges(starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
 
 
 def write_permuted_hdf5(src: Path, dst: Path, order: np.ndarray) -> Path:
-    """Copy compact_nodes_v2 ``src`` to ``dst`` with exam ``order[i]`` as exam ``i``."""
+    """Copy the graph HDF5 ``src`` to ``dst`` with exam ``order[i]`` as exam ``i``."""
     with h5py.File(src, "r") as h5_in, h5py.File(dst, "w") as h5_out:
         h5_out.attrs.update(h5_in.attrs)
         beat_ptr = h5_in["exam_beat_ptr"][:]

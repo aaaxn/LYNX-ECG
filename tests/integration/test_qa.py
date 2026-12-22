@@ -6,29 +6,27 @@ import h5py
 import numpy as np
 import pytest
 
-from cli.qa import main as qa_main
-from dataset.qa import validate_dataset
-from tests.fixtures.synthetic_graph_hdf5 import build_tiny_hdf5
+from lynx_ecg.cli.qa import main as qa_main
+from lynx_ecg.data.hdf5_writer import BULK_DATASETS, DatasetWriter
+from lynx_ecg.data.qa import validate_dataset
+from tests.fixtures.synthetic_graph_hdf5 import (
+    PTBXL_LABEL_NAMES,
+    PTBXL_LABEL_TAXONOMY,
+    build_tiny_hdf5,
+    make_compact_exam,
+    make_exam_metadata,
+    tiny_dataset_config,
+    write_exams,
+)
 
 pytestmark = pytest.mark.integration
 
 
-def _set(name, index, value):
-    return lambda f: f[name].__setitem__(index, value)
-
-
-def _shift(name, index, delta):
-    def mutate(f):
-        f[name][index] = type(f[name][index])(int(f[name][index]) + delta)
-
-    return mutate
-
-
-def _replace(name, transform):
+def _replace(name, fn):
     def mutate(f):
         data = f[name][...]
         del f[name]
-        f.create_dataset(name, data=transform(data))
+        f.create_dataset(name, data=fn(data))
 
     return mutate
 
@@ -38,52 +36,87 @@ CORRUPTIONS = {
     "wrong dtype": (_replace("node_y_q", lambda d: d.astype(np.int32)), "node_y_q dtype"),
     "short node axis": (_replace("node_y_q", lambda d: d[:-1]), "node_y_q shape"),
     "short beat axis": (_replace("beat_start", lambda d: d[:-1]), "beat_end shape"),
-    "attr disagrees with config_json": (
-        lambda f: f.attrs.__setitem__("sampling_rate", 250),
-        "sampling_rate",
-    ),
-    "non-binary label": (_set("exam_labels", (0, 0), 2), "exam_labels"),
+    "attr drift": (lambda f: f.attrs.__setitem__("sampling_rate", 250), "sampling_rate"),
+    "target_nodes drift": (lambda f: f.attrs.__setitem__("target_nodes", 99), "target_nodes"),
+    "non-binary label": (lambda f: f["exam_labels"].__setitem__((0, 0), 2), "exam_labels"),
     "label width": (_replace("exam_labels", lambda d: d[:, :-1]), "exam_labels shape"),
-    "duplicate exam_id": (_set("exam_id", 1, "E001"), "exam_id 'E001' appears more than once"),
+    "duplicate exam_id": (lambda f: f["exam_id"].__setitem__(1, "E001"), "appears more than once"),
     "empty beat range": (
         lambda f: f["exam_beat_ptr"].__setitem__(1, f["exam_beat_ptr"][0]),
-        "exam_beat_ptr does not strictly increase",
+        "strictly increase",
     ),
-    "invalid lead mask bit": (_set("exam_lead_mask", 0, 1 << 5), "outside 2 leads"),
-    "non-positive scale": (_set("exam_scale", 0, 0.0), "not positive finite"),
-    "polarity mismatch": (_set("exam_lead_polarity", (0, 0), 0), "exam_lead_polarity mismatch"),
-    "beat gap": (_shift("beat_start", 1, 5), "not gapless"),
-    "rpeak out of beat": (_shift("beat_rpeak", 0, 1000), "beat_rpeak is outside"),
+    "invalid lead mask": (lambda f: f["exam_lead_mask"].__setitem__(0, 1 << 5), "outside 2 leads"),
+    "non-positive scale": (lambda f: f["exam_scale"].__setitem__(0, 0.0), "not positive finite"),
+    "polarity mismatch": (
+        lambda f: f["exam_lead_polarity"].__setitem__((0, 0), 0),
+        "exam_lead_polarity mismatch",
+    ),
+    "beat gap": (
+        lambda f: f["beat_start"].__setitem__(1, int(f["beat_start"][1]) + 5),
+        "not gapless",
+    ),
+    "rpeak out of beat": (
+        lambda f: f["beat_rpeak"].__setitem__(0, int(f["beat_rpeak"][0]) + 1000),
+        "beat_rpeak is outside",
+    ),
     "node_t non-monotonic": (
         lambda f: f["node_t_sample"].__setitem__(1, f["node_t_sample"][0]),
         "strictly increase",
     ),
-    "wrong edge count": (_shift("exam_n_edges", 0, 1), "exam_n_edges"),
+    "wrong edge count": (
+        lambda f: f["exam_n_edges"].__setitem__(0, int(f["exam_n_edges"][0]) + 1),
+        "exam_n_edges",
+    ),
 }
-
-
-def _corrupt(tmp_path: Path, name: str) -> Path:
-    path = Path(build_tiny_hdf5(tmp_path))
-    with h5py.File(path, "r+") as f:
-        CORRUPTIONS[name][0](f)
-    return path
-
-
-@pytest.mark.parametrize("workers", (1, 2))
-def test_clean_file_passes(tmp_path: Path, workers: int) -> None:
-    validate_dataset(Path(build_tiny_hdf5(tmp_path)), workers=workers)
 
 
 @pytest.mark.parametrize("name", CORRUPTIONS)
 def test_corruption_fails(tmp_path: Path, name: str) -> None:
+    path = Path(build_tiny_hdf5(tmp_path))
+    with h5py.File(path, "r+") as f:
+        CORRUPTIONS[name][0](f)
     with pytest.raises(ValueError, match=CORRUPTIONS[name][1]):
-        validate_dataset(_corrupt(tmp_path, name))
+        validate_dataset(path)
 
 
-def test_worker_pool_and_cli_exit_codes(tmp_path: Path) -> None:
+def test_clean_worker_pool_cli_exit_codes_and_writer_compression(tmp_path: Path) -> None:
     clean = Path(build_tiny_hdf5(tmp_path / "clean"))
-    corrupt = _corrupt(tmp_path / "corrupt", "node_t non-monotonic")
-    with pytest.raises(ValueError, match="strictly increase"):
-        validate_dataset(corrupt, workers=2)
+    validate_dataset(clean, workers=2)
     assert qa_main(["--h5", str(clean), "--workers", "1"]) == 0
-    assert qa_main(["--h5", str(corrupt), "--workers", "1"]) == 1
+    with h5py.File(clean, "r+") as f:
+        f["node_t_sample"][1] = f["node_t_sample"][0]
+    with pytest.raises(ValueError, match="strictly increase"):
+        validate_dataset(clean, workers=2)
+    assert qa_main(["--h5", str(clean), "--workers", "1"]) == 1
+
+    bad, cfg = tmp_path / "bad.h5", tiny_dataset_config()
+    with pytest.raises(ValueError, match=r"writer.*label"):
+        DatasetWriter(
+            bad,
+            config=cfg,
+            label_taxonomy="",
+            label_names=PTBXL_LABEL_NAMES,
+            created_by_version="t",
+        )
+    assert not bad.exists()
+    lbl = {"label_names": PTBXL_LABEL_NAMES, "label_taxonomy": PTBXL_LABEL_TAXONOMY}
+    exams = [
+        (make_exam_metadata(e, i, 1, **lbl), make_compact_exam(exam_id=e))
+        for i, e in enumerate(("1", "2"))
+    ]
+    raw_cfg = cfg.model_copy(update={"build": cfg.build.model_copy(update={"compression": "none"})})
+    raw_p, lzf_p = (
+        write_exams(tmp_path / "raw.h5", raw_cfg, exams),
+        write_exams(tmp_path / "lzf.h5", cfg, exams),
+    )
+    with h5py.File(raw_p, "r") as raw, h5py.File(lzf_p, "r") as lzf:
+        for name in raw:
+            np.testing.assert_array_equal(
+                np.asarray(raw[name]), np.asarray(lzf[name]), err_msg=name
+            )
+        for bulk in BULK_DATASETS:
+            assert (
+                lzf[bulk].compression == "lzf"
+                and lzf[bulk].shuffle
+                and raw[bulk].compression is None
+            )
