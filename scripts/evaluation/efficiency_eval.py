@@ -1,134 +1,69 @@
-"""Efficiency quantification for a LynxECGModel checkpoint."""
+"""Measure the parameters, graph reduction, latency, memory and FLOPs of a checkpoint."""
 
 from __future__ import annotations
 
 import argparse
-import json
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
-from training.efficiency import (
+from lynx_ecg.evaluation.efficiency import (
     count_parameters,
-    format_params_human,
     graph_reduction_stats,
     measure_flops,
     measure_latency,
     measure_peak_memory,
 )
-from training.inference import load_checkpoint_and_dataset, resolve_device
-
-
-def _format_source_sr(source_sr: int | Sequence[int]) -> str:
-    if isinstance(source_sr, Sequence) and not isinstance(source_sr, (str, bytes)):
-        return f"mixed-rate ({'/'.join(str(int(r)) for r in source_sr)} Hz)"
-    return f"{int(source_sr)} Hz"
-
-
-def _format_graph_reduction_section(s: dict[str, Any]) -> list[str]:
-    target_sr, src_sr = (
-        int(s["target_sampling_rate_hz"]),
-        _format_source_sr(s["source_sampling_rate_hz"]),
-    )
-    rows = [
-        (f"original nodes/beat ({target_sr} Hz)", s["original_nodes_per_beat"], ".1f"),
-        ("reduced nodes/beat (VW-PIP)", s["reduced_nodes_per_beat"], ".1f"),
-        (f"removed vs {target_sr} Hz", s["reduction_fraction_resampled"], ".4f"),
-        (f"retained vs {target_sr} Hz", s["retained_fraction_resampled"], ".4f"),
-        (f"removed vs native {src_sr}", s["reduction_fraction_native"], ".4f"),
-        (f"retained vs native {src_sr}", s["retained_fraction_native"], ".4f"),
-        ("edges/beat", s["edges_per_beat"], ".1f"),
-        ("nodes/exam (reduced)", s["nodes_per_exam"], ".1f"),
-        ("edges/exam", s["edges_per_exam"], ".1f"),
-    ]
-    return [
-        f"  graphs: {int(s['n_graphs']):,} | exams: {int(s['n_exams']):,} | rate: {target_sr} Hz (native {src_sr})",
-        *[
-            f"  {label:<36}  {d['mean']:>8{fmt}}  {d['median']:>8{fmt}}  {d['std']:>8{fmt}}"
-            for label, d, fmt in rows
-        ],
-    ]
-
-
-def _int_min(lo: int):
-    def _parse(v: str) -> int:
-        n = int(v)
-        if n < lo:
-            raise argparse.ArgumentTypeError(f"must be >= {lo}, got {n}")
-        return n
-
-    return _parse
+from lynx_ecg.evaluation.predict import open_checkpoint, resolve_device
+from lynx_ecg.files import write_json_atomic
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(
-        description="Efficiency quantification for a LynxECGModel checkpoint."
-    )
-    ap.add_argument("--ckpt", type=Path, required=True)
-    ap.add_argument("--dataset", type=Path, required=True)
-    ap.add_argument("--device", default="auto")
-    ap.add_argument("--n-exams", type=_int_min(1), default=200)
-    ap.add_argument("--warmup", type=_int_min(0), default=10)
-    ap.add_argument("--n-flops-exams", type=_int_min(1), default=50)
-    ap.add_argument("--n-memory-exams", type=_int_min(1), default=50)
-    ap.add_argument("--output", type=Path, default=None)
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ckpt", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--n-exams", type=int, default=200, help="exams of the latency")
+    parser.add_argument("--warmup", type=int, default=10, help="passes before the latency")
+    parser.add_argument("--n-flops-exams", type=int, default=50)
+    parser.add_argument("--n-memory-exams", type=int, default=50)
+    parser.add_argument("--output", type=Path, help="default: reports/efficiency/CKPT.json")
+    args = parser.parse_args()
+    if min(args.n_exams, args.n_flops_exams, args.n_memory_exams) < 1 or args.warmup < 0:
+        parser.error("the numbers of exams must be at least 1 and --warmup at least 0")
 
     device = resolve_device(args.device)
-    try:
-        bundle = load_checkpoint_and_dataset(args.ckpt, args.dataset, device)
-    except ValueError as exc:
-        raise SystemExit(f"incompatible checkpoint/dataset: {exc}") from exc
-    model, meta = bundle.model, bundle.meta
-    results: dict[str, Any] = {
-        "n_exams_total": meta.total_exams,
+    _, model, dataset = open_checkpoint(args.ckpt, args.dataset, device)
+    results = {
+        "n_exams_total": dataset.file.num_exams,
         "device": str(device),
-        "class_names": list(meta.class_names),
+        "class_names": dataset.file.class_names,
+        "parameters": count_parameters(model),
+        "graph_reduction": graph_reduction_stats(dataset),
+        "latency": measure_latency(model, dataset, device, args.n_exams, args.warmup),
+        "peak_memory": measure_peak_memory(model, dataset, device, args.n_memory_exams),
+        "flops": measure_flops(model, dataset, args.n_flops_exams),
     }
-
-    with bundle:
-        ds = bundle.dataset
-        params = count_parameters(model)
-        total = int(params["total"])
-        print(
-            f"EFFICIENCY: {args.ckpt.name} on {args.dataset.name} ({meta.total_exams} exams, {device})"
-        )
-        print(f"  params: {format_params_human(total)} ({total:,})")
-        for name, count in params["submodules"].items():
-            print(
-                f"    {name:<26} {format_params_human(count):>8} ({100.0 * count / max(total, 1):.1f}%)"
-            )
-        results["parameters"] = params
-
-        red = graph_reduction_stats(ds)
-        for line in _format_graph_reduction_section(red):
-            print(line)
-        results["graph_reduction"] = red
-
-        lat = measure_latency(model, ds, device, n_exams=args.n_exams, warmup=args.warmup)
-        print(
-            f"  latency: {lat['mean_ms']:.2f} ms mean ({lat['throughput_exams_per_s']:.1f} exams/s)"
-        )
-        results["latency"] = lat
-
-        mem = measure_peak_memory(model, ds, device, n_exams=args.n_memory_exams)
-        if mem["max_memory_allocated_mb"] is not None:
-            print(f"  peak mem: {mem['max_memory_allocated_mb']:.2f} MB")
-        results["peak_memory"] = mem
-
-        flops = measure_flops(model, ds, n_exams=args.n_flops_exams)
-        print(f"  FLOPs: {flops['mean_flops'] / 1e9:.3f} GFLOPs mean ({flops['coverage_note']})")
-        results["flops"] = flops
-
-    out_path = args.output or (Path("reports/efficiency") / f"{args.ckpt.stem}.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    params_out = {
-        k: str(v.resolve()) if isinstance(v, Path) else v
-        for k, v in vars(args).items()
-        if k != "output"
+    parameters = {
+        "checkpoint": str(args.ckpt.resolve()),
+        "dataset": str(args.dataset.resolve()),
+        "device": args.device,
+        "n_exams": args.n_exams,
+        "warmup": args.warmup,
+        "n_flops_exams": args.n_flops_exams,
+        "n_memory_exams": args.n_memory_exams,
     }
-    params_out["checkpoint"] = params_out.pop("ckpt")
-    out_path.write_text(json.dumps({"parameters": params_out, "results": results}, indent=2))
+    output = args.output or Path("reports/efficiency") / f"{args.ckpt.stem}.json"
+    write_json_atomic(output, {"parameters": parameters, "results": results})
+
+    graphs, latency = results["graph_reduction"], results["latency"]
+    print(f"parameters: {results['parameters']['total']:,}")
+    for name in ("original_nodes_per_beat", "reduced_nodes_per_beat", "edges_per_beat"):
+        print(f"{name}: {graphs[name]['mean']:.1f} mean, {graphs[name]['median']:.1f} median")
+    print(f"nodes removed: {graphs['reduction_fraction_resampled']['mean']:.1%}")
+    print(f"latency: {latency['mean_ms']:.2f} ms, {latency['throughput_exams_per_s']:.1f} exams/s")
+    if (memory := results["peak_memory"]["max_memory_allocated_mb"]) is not None:
+        print(f"peak memory: {memory:.1f} MB")
+    print(f"FLOPs: {results['flops']['mean_flops'] / 1e9:.3f} G")
+    print(f"report written to {output}")
 
 
 if __name__ == "__main__":

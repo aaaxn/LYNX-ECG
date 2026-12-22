@@ -1,14 +1,13 @@
 [project]
 name = "lynx-ecg"
 version = "0.0.1"
-description = "LYNX-ECG: Dual-NVG beat graphs and BeatGraphGPS hierarchical transformer for auditable 12-lead ECG classification."
+description = "LYNX-ECG: compact beat graphs and a hierarchical transformer for auditable 12-lead ECG classification."
 requires-python = ">=3.12,<3.13"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "h5py>=3.15",
     "joblib>=1.5",
-    "matplotlib>=3.10",
     "neurokit2>=0.2.12",
     "numpy>=2.2",
     "pandas>=2.3",
@@ -21,16 +20,7 @@ dependencies = [
     "torch==2.11.0+cu130; platform_system == 'Linux' and platform_machine == 'x86_64'",
     "torch==2.11.0; platform_system == 'Darwin'",
     "torch-geometric>=2.7.0",
-    "pyg-lib==0.6.0+pt211cu130; platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
-    "torch-scatter==2.1.2+pt211cu130; platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
-    "torch-sparse==0.6.18+pt211cu130; platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
     "numba>=0.68.1",
-]
-
-[project.optional-dependencies]
-optuna = [
-    "optuna==5.1.0",
-    "psycopg2-binary>=2.9",
 ]
 
 [build-system]
@@ -49,15 +39,6 @@ explicit = true
 torch = [
     { index = "pytorch-cu130", marker = "platform_system == 'Linux' and platform_machine == 'x86_64'" },
 ]
-pyg-lib = [
-    { url = "https://data.pyg.org/whl/torch-2.11.0%2Bcu130/pyg_lib-0.6.0%2Bpt211cu130-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", marker = "platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'" },
-]
-torch-scatter = [
-    { url = "https://data.pyg.org/whl/torch-2.11.0%2Bcu130/torch_scatter-2.1.2%2Bpt211cu130-cp312-cp312-linux_x86_64.whl", marker = "platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'" },
-]
-torch-sparse = [
-    { url = "https://data.pyg.org/whl/torch-2.11.0%2Bcu130/torch_sparse-0.6.18%2Bpt211cu130-cp312-cp312-linux_x86_64.whl", marker = "platform_system == 'Linux' and platform_machine == 'x86_64' and python_version >= '3.12'" },
-]
 
 [dependency-groups]
 dev = [
@@ -68,26 +49,16 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = [
-    "src/dataset",
-    "src/config",
-    "src/cli",
-    "src/models",
-    "src/training",
-    "src/explain",
-    "src/ecg_artifact_io",
-    "src/ecg_checkpoint_io",
-    "src/ecg_paired_predictions",
-]
+packages = ["src/lynx_ecg"]
 
 [project.scripts]
-dataset = "cli.build:main"
-dataset-qa = "cli.qa:main"
-evaluate = "cli.evaluate:main"
-train = "cli.train:main"
+dataset = "lynx_ecg.cli.build:main"
+dataset-qa = "lynx_ecg.cli.qa:main"
+evaluate = "lynx_ecg.cli.evaluate:main"
+train = "lynx_ecg.cli.train:main"
 
 [tool.pytest.ini_options]
-addopts = ["--import-mode=importlib", "-ra", "-m", "unit or integration"]
+addopts = ["--import-mode=importlib", "-ra", "-m", "(unit or integration) and not gpu"]
 pythonpath = [
     "src",
     "scripts/dataset",
@@ -142,7 +113,5 @@ replace-imports-with-any = [
     "triton.**",
     "numpy.**",
     "pandas.**",
-    "matplotlib.**",
     "joblib.**",
 ]
-allowed-unresolved-imports = ["optuna.**", "sqlalchemy.**"]

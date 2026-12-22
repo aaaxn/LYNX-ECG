@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from config.train_models import load_train_preset
+from lynx_ecg.config.training import load_train_preset
 
 pytestmark = pytest.mark.unit
 
@@ -24,8 +24,9 @@ def _trainable_parameters(preset_name: str) -> int:
 
 
 def test_canonical_presets_parameter_counts():
-    assert _trainable_parameters("code100_lynx_v3_natural") == 1_211_243
-    assert _trainable_parameters("code100_lynx_v3_cyclic_ipw") == 1_211_243
+    assert _trainable_parameters("code100_chain") == 1_250_091
+    assert _trainable_parameters("code100_visibility") == 1_211_243
+    assert _trainable_parameters("code100_visibility_cyclic_ipw") == 1_211_243
 
 
 def test_code_v2_readme_states_the_counts_and_the_hash_of_the_split_file():

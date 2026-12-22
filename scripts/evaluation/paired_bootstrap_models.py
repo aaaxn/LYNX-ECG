@@ -1,73 +1,51 @@
-"""Compare model families with shared-exam bootstrap resamples across seeds."""
+"""Compare models on the same exams with paired bootstrap intervals."""
 
 from __future__ import annotations
 
 import argparse
-import json
-from dataclasses import asdict
 from pathlib import Path
 
-from ecg_artifact_io import staged_artifact
-from ecg_paired_predictions import (
-    combine_paired_prediction_cohorts,
-    load_paired_prediction_cohort,
-)
-from training.metrics import PRIMARY_METRIC_KEYS
-from training.paired_model_bootstrap import paired_model_bootstrap, summarize_model_metrics
-
-
-def _positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError("must be >= 1")
-    return parsed
-
-
-def _alpha(value: str) -> float:
-    parsed = float(value)
-    if not 0.0 < parsed < 1.0:
-        raise argparse.ArgumentTypeError("must be in (0, 1)")
-    return parsed
-
-
-def _parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Bootstrap paired model differences across cohorts.")
-    p.add_argument("--cohort", action="append", required=True, type=Path)
-    p.add_argument("--reference", required=True)
-    p.add_argument("--n-bootstrap", type=_positive_int, default=2000)
-    p.add_argument("--alpha", type=_alpha, default=0.05)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--output", required=True, type=Path)
-    p.add_argument("--overwrite", action="store_true")
-    return p.parse_args()
+from lynx_ecg.evaluation.cohort import Cohort, combine_cohorts
+from lynx_ecg.evaluation.compare import paired_bootstrap, summarize_seeds
+from lynx_ecg.evaluation.metrics import PRIMARY_METRICS
+from lynx_ecg.files import write_json_atomic
 
 
 def main() -> None:
-    args = _parse_args()
-    loaded = [load_paired_prediction_cohort(path) for path in args.cohort]
-    cohort = combine_paired_prediction_cohorts(loaded)
-    scores = cohort.scores_by_model()
-    thresholds = cohort.thresholds_by_model()
-    point_summary = summarize_model_metrics(cohort.y_true, scores, thresholds, seeds=cohort.seeds)
-    intervals = paired_model_bootstrap(
-        cohort.y_true,
-        scores,
-        thresholds,
-        reference_model=args.reference,
-        n_boot=args.n_bootstrap,
-        alpha=args.alpha,
-        seed=args.seed,
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--cohort",
+        action="append",
+        required=True,
+        type=Path,
+        help="predictions of one model from export_graph_prediction_cohort.py; repeat per model",
     )
+    parser.add_argument("--reference", required=True, help="the model that the others compare to")
+    parser.add_argument("--n-bootstrap", type=int, default=2000)
+    parser.add_argument("--alpha", type=float, default=0.05)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+    if args.n_bootstrap < 1 or not 0 < args.alpha < 1:
+        parser.error("--n-bootstrap must be at least 1 and --alpha between 0 and 1")
 
+    cohort = combine_cohorts([Cohort.read(path) for path in args.cohort])
+    if args.reference not in cohort.models or len(cohort.models) < 2:
+        parser.error(f"--reference must be one of at least two models, got {cohort.models}")
+    metrics = summarize_seeds(cohort)
+    intervals = paired_bootstrap(
+        cohort, args.reference, n_boot=args.n_bootstrap, alpha=args.alpha, seed=args.seed
+    )
     report = {
         "dataset": cohort.dataset,
         "n_exams": len(cohort.ids),
-        "labels": list(cohort.labels),
-        "models": list(cohort.models),
-        "seeds": list(cohort.seeds),
+        "labels": cohort.labels,
+        "models": cohort.models,
+        "seeds": cohort.seeds,
         "reference_model": args.reference,
         "estimand": "mean_seed(reference metric) - mean_seed(comparator metric)",
-        "metric_keys": list(PRIMARY_METRIC_KEYS),
+        "metric_keys": PRIMARY_METRICS,
         "bootstrap": {
             "n_resamples": args.n_bootstrap,
             "alpha": args.alpha,
@@ -75,40 +53,15 @@ def main() -> None:
             "resampling_unit": "exam",
             "seed_resampling": False,
         },
-        "model_metrics": point_summary,
-        "paired_differences": {
-            comparator: {key: asdict(interval) for key, interval in comparator_intervals.items()}
-            for comparator, comparator_intervals in intervals.items()
-        },
+        "model_metrics": metrics,
+        "paired_differences": intervals,
     }
-    serialized = (
-        json.dumps(
-            report,
-            indent=2,
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
-        + "\n"
-    )
-    with staged_artifact(args.output, overwrite=args.overwrite) as staged_path:
-        staged_path.write_text(serialized)
-        json.loads(staged_path.read_text())
-
-    print(f"dataset={cohort.dataset} exams={len(cohort.ids)} seeds={list(cohort.seeds)}")
+    write_json_atomic(args.output, report, overwrite=args.overwrite)
     for model in cohort.models:
-        mean = point_summary[model]["mean"]
-        print(
-            f"{model}: F1={mean['f1/macro']:.6f} "
-            f"AUROC={mean['auroc/macro']:.6f} AUPRC={mean['pr_auc/macro']:.6f}"
-        )
-    for comparator, comparator_intervals in intervals.items():
-        values = " ".join(
-            f"{key}={interval.point:+.6f}[{interval.lo:+.6f},{interval.hi:+.6f}]"
-            for key, interval in comparator_intervals.items()
-        )
-        print(f"{args.reference} - {comparator}: {values}")
-    print(f"wrote {args.output}")
+        print(model, " ".join(f"{k}={v:.4f}" for k, v in metrics[model]["mean"].items()))
+    for model, row in intervals.items():
+        cells = (f"{k}={v['point']:+.4f} [{v['lo']:+.4f}, {v['hi']:+.4f}]" for k, v in row.items())
+        print(f"{args.reference} - {model}:", " ".join(cells))
 
 
 if __name__ == "__main__":

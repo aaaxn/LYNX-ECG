@@ -1,48 +1,88 @@
 # LYNX-ECG
 
-Code for *Accurate and Auditable ECG Classification via Visibility Graph Neural Networks* (Xavier et al., under review).
+LYNX-ECG classifies 12-lead ECGs into six arrhythmias: 1dAVb, RBBB, LBBB, SB, AF and ST. It turns each heartbeat into a small graph, reads the graphs beat by beat and lead by lead, and has tools that test which parts of the ECG each prediction depends on.
 
-![LYNX-ECG end-to-end overview: 12-lead ECG to Dual-NVG beat graphs, three-phase Beat-Lead-Exam hierarchy, six arrhythmia logits, and auditable clinical outputs.](assets/lynx_overview.svg)
+![LYNX-ECG overview: a 12-lead ECG becomes one graph per beat, with chain or visibility edges. Three stages read beats, leads and the exam, and give six arrhythmia logits. Below, three kinds of audit: beat regions, leads and timing.](assets/lynx_overview.svg)
 
-LYNX-ECG classifies 12-lead ECGs into six arrhythmias (1dAVb, RBBB, LBBB, SB, AF, ST). This `main` branch contains **LYNX v3** (`LynxECGModel`, 1,211,243 parameters, 15.6 GB node-only CODE100 HDF5). No ECG data or trained weights are included.
+This repository has the code to build the datasets, train, evaluate and explain. It has no ECG data and no trained weights.
 
-Earlier versions remain untouched on archive branches:
-- `archive/lynx-v1`: LYNX v1 (GINE beat encoder, GATv2 beat-sequence encoder, 327k parameters) and its turning-points, uniform, and all-points configs.
-- `archive/lynx-v2`: LYNX v2 (GINE beat encoder, Beat/Lead Transformer, ClassQueryPool, 778k parameters, and turning-points HDF5).
+## Versions
+
+The `main` branch has the current model. The older versions stay on their own branches:
+
+| Version | Branch | Beat graph | Model | Parameters |
+|---|---|---|---|---:|
+| Current | `main` | At most 20 key points per beat, chain or visibility edges | Graph and attention beat encoder, Beat and Lead Transformers, class queries | 1,250,091 |
+| LYNX v2 | [`archive/lynx-v2`](https://github.com/aaaxn/LYNX-ECG/tree/archive/lynx-v2) | Turning points, visibility edges | GINE beat encoder, Beat and Lead Transformers, class queries | 777,775 |
+| LYNX v1 | [`archive/lynx-v1`](https://github.com/aaaxn/LYNX-ECG/tree/archive/lynx-v1) | Turning points, visibility edges | GINE beat encoder, GATv2 beat-sequence encoder | 327,371 |
+
+The preprint [*Accurate and Auditable ECG Classification via Visibility Graph Neural Networks*](https://arxiv.org/abs/2610.41795) describes LYNX v1. Use `archive/lynx-v1` to reproduce it.
 
 ## Pipeline
 
 ### 1. From 12-lead ECG to beat graphs
 
-![LYNX-ECG dataset pipeline: filter and normalize 12 leads, align beats with global 3D VCG R-peaks, keep up to 20 anchored points per beat, store coordinates only (15.6 GB for CODE100 vs 102.0 GB annotated first-record WFDB, 121.7 GB uniform k=30, 164.6 GB turning points, and 1,175.6 GB all-points graphs), and rebuild upper and lower Dual-NVG edges on load.](assets/lynx_dataset_pipeline.svg)
+![Dataset pipeline: filter and normalize the 12 leads, align beats by R peak, keep at most 20 key points per beat, and store only their coordinates. CODE100 takes 15.6 GB, against 102.0 GB for the raw WFDB records, 121.7 GB for uniform points, 164.6 GB for turning points and 1,175.6 GB for all points. Chain or visibility edges are built on load.](assets/lynx_dataset_pipeline.svg)
 
-Each recording goes through a fourth-order zero-phase Butterworth bandpass filter (0.5-40 Hz), resampling to 300 Hz, and amplitude normalization by the median per-lead 95th percentile. Global 3D VCG R-peak detection (Kors projection over I, II, and V1-V6) aligns beats across all 12 leads regardless of lead polarity, using a 50/50 split around each R peak (`post_r_fraction = 0.5`).
+1. **Preprocess.** A fourth-order zero-phase Butterworth filter keeps 0.5 to 40 Hz. The signal is resampled to 300 Hz and divided by the median across leads of the 95th-percentile amplitude.
+2. **Align beats.** R peaks come from one 3D vectorcardiogram (Kors projection of I, II and V1 to V6), so all 12 leads share the same beats. Each beat ends halfway between two R peaks.
+3. **Select points.** Visvalingam-Whyatt (L2) and three PIP refinement steps keep at most 20 points per beat. The two ends, R, P, T, the minimum and the maximum always stay.
+4. **Store nodes.** The HDF5 file holds the time and amplitude of each point and the span of each beat, and no edges.
 
-Inside each beat, Visvalingam-Whyatt (L2) plus three PIP refinement steps reduce the trace to at most 20 points while anchoring endpoints, R, min, max, P, and T. Only quantized `(t, y)` coordinates and beat spans are saved to disk (`compact_nodes_v2`, 15.6 GB for CODE100 compared with 102.0 GB for annotated first-record WFDB waveforms and the v1/v2 stored-edge builds at 121.7 GB for uniform k=30, 164.6 GB for turning points, and 1,175.6 GB for all-points graphs). During training and inference, the data loader reconstructs both the upper and lower Natural Visibility Graphs (Dual-NVG) in exact integer arithmetic so valleys like Q and S connect underneath tall R spikes. For standalone storage comparisons under v3's 3D-VCG beat segmentation and a compact `int16` edge layout, `scripts/dataset/build_ablation_datasets.py` builds `turning_points`, `uniform`, and `all_points` HDF5s (the v1/v2 archive branches hold the original stored-edge schema and per-lead turning-points pipeline).
+The data loader builds the edges of each batch, so all presets read the same file:
+
+- **Chain** (default) links each node to the next one.
+- **Visibility** links two nodes when all nodes between them lie below the line that joins them (upper graph) or above it (lower graph). The tests use exact integer arithmetic.
+
+`scripts/dataset/build_ablation_datasets.py` builds the turning-point, uniform and all-point files of the storage comparison.
 
 ### 2. Model architecture
 
-![LYNX-ECG model architecture: Phase 1 BeatGraphGPS x3 and Regional readout, Phase 2 Beat Transformer x2 with attention pool and global rhythm injection, Phase 3 Lead Transformer x1 and ClassQueryPool producing six arrhythmia logits.](assets/lynx_model_architecture.svg)
+![Model architecture: phase 1 runs a three-layer BeatGraphEncoder and a regional readout, phase 2 a two-layer Beat Transformer, attention pooling and the global rhythm, and phase 3 a one-layer Lead Transformer and ClassQueryPool, which gives six logits. The beat timing input is only for handcrafted rhythm.](assets/lynx_model_architecture.svg)
 
-The model processes each exam in three stages:
-1. Beat stage: three `BeatGraphGPS` layers combine a local GINE branch over Dual-NVG edges with intra-beat self-attention using continuous-time RoPE and Dual-NVG pairwise biases. `RegionalReadout` pools four R-relative windows (Early PR, Normal PR, QRS, ST-T) plus attention and max pools into one beat vector.
-2. Lead stage: beat vectors receive lead IDs and 11 timing features (RR intervals, local HR, beat span, polarity, boundary flags), pass through a two-layer Beat Transformer with time-gap bias, and pool into 12 lead tokens. Lead IDs and 8 exam-level global rhythm statistics are added before the final stage.
-3. Exam stage: a one-layer Lead Transformer mixes the 12 leads, and `ClassQueryPool` uses six learned class queries over the present leads to feed a shared MLP and per-class linear heads.
+1. **Beat.** Each node has six inputs: amplitude, position in the beat, time from the R peak, the slopes to both neighbors, and the spacing. Each of the three `BeatGraphEncoder` layers adds GINE message passing over the edges and self-attention inside the beat. The attention uses continuous-time RoPE and a bias from the time gap, amplitude gap, slope and edge type of each node pair. `RegionalReadout` pools four windows around the R peak (Early PR, Normal PR, QRS, ST-T), an attention pool and a max pool into one vector per beat.
+2. **Lead.** A two-layer Beat Transformer reads the beats of each lead, and an attention pool gives one token per lead. A rhythm vector of the exam is then added to the lead tokens.
+3. **Exam.** A one-layer Lead Transformer mixes the 12 leads. `ClassQueryPool` has one learned query per class, followed by a shared MLP and one linear head per class.
+
+The training preset picks the edges and the rhythm input:
+
+| Preset | `adjacency` | `edge_attributes` | `rhythm` | Parameters |
+|---|---|---|---|---:|
+| `configs/train/code100_chain.json` (default) | `temporal_chain` | `zero` | `learned` | 1,250,091 |
+| `configs/train/code100_visibility.json` | `dual_visibility` | `derived` | `handcrafted` | 1,211,243 |
+| `configs/train/code100_visibility_cyclic_ipw.json` | `dual_visibility` | `derived` | `handcrafted` | 1,211,243 |
+
+With `learned` rhythm, `IntervalEncoder` makes the rhythm vector from the intervals between beats. With `handcrafted` rhythm, the vector comes from 8 statistics of the exam, and each beat also gets 11 timing features, such as RR intervals and local heart rate.
+
+`model.beat_encoder.type` selects the parts of the beat encoder: `graph_attention` (default), `graph`, `attention` or `pointwise`.
 
 ### 3. Training and results
 
-Two canonical presets run on `split_patient_free` ([splits/code_v2/README.md](splits/code_v2/README.md)):
-- Cyclic IPW (`configs/train/code100_lynx_v3_cyclic_ipw.json`): 14 epochs using every positive exam plus 266,102 negatives per epoch from a shuffled ring buffer, reweighted by inverse inclusion probability so gradients stay unbiased at natural prevalence.
-- Natural (`configs/train/code100_lynx_v3_natural.json`): 10 epochs visiting every training exam once per epoch.
+All presets train on `split_patient_free` ([splits/code_v2/README.md](splits/code_v2/README.md)). The chain and visibility presets run 10 epochs and visit every training exam once per epoch. The cyclic IPW preset runs 14 epochs. Each of its epochs uses every positive exam and the next 266,102 negative exams of a shuffled list, and weights the loss to keep the natural class balance.
 
-Per-class thresholds are tuned on the validation split after each epoch and stored in `best_f1_val.pt`.
+After each epoch, every class gets the threshold with the best F1 on the validation split. `best_f1_val.pt` stores the thresholds with the weights.
 
-| Model (5 seeds, `split_patient_free`, val thresholds, sample SD) | CODE-Test F1 | CODE-Test PR-AUC | CODE test split F1 | PTB-XL F1 |
+| Model | CODE-Test F1 | CODE-Test PR-AUC | CODE test split F1 | PTB-XL F1 |
 |---|---:|---:|---:|---:|
-| LYNX v3 + cyclic IPW (`configs/train/code100_lynx_v3_cyclic_ipw.json`) | .890 (.005) | .965 (.003) | .7487 (.0011) | .7880 (.0020) |
-| LYNX v3 + natural (`configs/train/code100_lynx_v3_natural.json`) | .886 (.011) | .966 (.003) | .7484 (.0011) | .7862 (.0043) |
-| LYNX v2 (`archive/lynx-v2`) | .873 (.012) | - | .7448 (.0010) | .7826 (.0026) |
-| LYNX v1 (`archive/lynx-v1`) | .857 (.006) | - | .7404 (.0018) | .7678 (.0033) |
+| Chain (`code100_chain.json`) | .895 (.009) | .965 (.001) | .7497 (.0010) | .7903 (.0008) |
+| Visibility, cyclic IPW (`code100_visibility_cyclic_ipw.json`) | .890 (.005) | .965 (.003) | .7487 (.0011) | .7880 (.0020) |
+| Visibility (`code100_visibility.json`) | .886 (.011) | .966 (.003) | .7484 (.0011) | .7862 (.0043) |
+| LYNX v2 | .873 (.012) | - | .7448 (.0010) | .7826 (.0026) |
+| LYNX v1 | .857 (.006) | - | .7404 (.0018) | .7678 (.0033) |
+
+Values are the mean and sample SD of macro scores over five seeds, with the validation thresholds. The preprint reports .889 for LYNX v1 on CODE-Test with other settings: another split, a fixed threshold of 0.5 and three seeds.
+
+The chain and visibility presets differ in edges and in rhythm input. When only the edges change, we found no clear difference in macro F1 over five seeds: .887 with chain edges and .886 with visibility edges on CODE-Test.
+
+## Installation
+
+Install [uv](https://docs.astral.sh/uv/) (Python 3.12 required; Linux x86_64 pins PyTorch 2.11 + CUDA 13.0):
+
+```bash
+uv sync --python 3.12
+```
+
+Run every command on this page from the root of the repository.
 
 ## Datasets
 
@@ -54,7 +94,7 @@ export ECG_DATASETS_ROOT=/path/to/ecg_datasets
 
 | Dataset | Split / role | Exams | Access | Source | Path under `$ECG_DATASETS_ROOT` |
 |---|---|---:|---|---|---|
-| CODE (CODE100) | Train / val / internal test | 2,322,465 annotated (2,316,219 in compact-v2) | Restricted | [SciLifeLab 10.17044/scilifelab.15169716](https://doi.org/10.17044/scilifelab.15169716) | `code100/` (`annotations.csv` + `S<XXX>0000/` WFDB) |
+| CODE (CODE100) | Train / val / internal test | 2,322,465 annotated (2,316,219 in the graph HDF5) | Restricted | [SciLifeLab 10.17044/scilifelab.15169716](https://doi.org/10.17044/scilifelab.15169716) | `code100/` (`annotations.csv` + `S<XXX>0000/` WFDB) |
 | CODE-Test | Held-out test | 827 | Open | [Zenodo 10.5281/zenodo.3625006](https://doi.org/10.5281/zenodo.3625006) | `code15/codetest_raw.hdf5` |
 | PTB-XL 1.0.3 | External test (`code6_strict`) | 21,799 | Open | [PhysioNet 10.13026/kfzx-aw45](https://doi.org/10.13026/kfzx-aw45) | `ptbxl/physionet.org/files/ptb-xl/1.0.3/` |
 
@@ -66,22 +106,46 @@ uv run python scripts/dataset/pack_codetest.py \
     --output "$ECG_DATASETS_ROOT/code15/codetest_raw.hdf5"
 ```
 
-## Installation and quick check
+## Quick check
 
-Install [uv](https://docs.astral.sh/uv/) (Python 3.12 required; Linux x86_64 pins PyTorch 2.11 + CUDA 13.0 and matching PyG wheels):
-
-```bash
-uv sync --python 3.12
-```
-
-Build a 200-exam PTB-XL smoke dataset and train LYNX v3 for two epochs on CPU:
+With PTB-XL downloaded, build a graph HDF5 of 200 exams and train the chain model on it for two epochs on the CPU. The checkpoint goes to `results/ptbxl_smoke_split_patient_free_s55/best_f1_val.pt`.
 
 ```bash
 H5=graph_datasets/ptbxl/ptbxl__vw_pip__k20-p3-l2__500hz__code6strict__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11__limit-200.h5
-uv run dataset --config configs/dataset/smoke/ptbxl_vw_pip_smoke_200.json
+uv run dataset --config configs/dataset/ptbxl_smoke.json
 uv run python scripts/dataset/write_patient_hash_split.py --dataset "$H5" \
     --val-fraction 0.2 --seed 9 --output splits/ptbxl_smoke.csv
-uv run train --config configs/train/smoke/ptbxl_lynx_v3_smoke.json --device cpu
+uv run train --config configs/train/ptbxl_smoke.json --device cpu
+```
+
+Build CODE-Test, then score the small model on it and explain three exams:
+
+```bash
+CODETEST=graph_datasets/codetest/codetest__vw_pip__k20-p3-l2__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5
+CKPT=results/ptbxl_smoke_split_patient_free_s55/best_f1_val.pt
+uv run dataset --config configs/dataset/codetest.json --jobs 4
+uv run evaluate --ckpt "$CKPT" --dataset "$CODETEST" --device cpu --output results/smoke_codetest.json
+uv run python scripts/explain/explain_model.py --ckpt "$CKPT" --dataset "$CODETEST" --device cpu \
+    --limit 3 --analyses attention,region_shapley,lead_shapley --output results/smoke_explain.json
+```
+
+`evaluate` refuses exams that the checkpoint was trained or validated on. The same functions work from Python:
+
+```python
+from pathlib import Path
+
+import torch
+
+from lynx_ecg.evaluation.predict import open_checkpoint, predict
+from lynx_ecg.training.dataset import exam_loader
+
+device = torch.device("cpu")
+checkpoint_path = Path("results/ptbxl_smoke_split_patient_free_s55/best_f1_val.pt")
+dataset_path = next(Path("graph_datasets/codetest").glob("*.h5"))
+checkpoint, model, exams = open_checkpoint(checkpoint_path, dataset_path, device)
+loader = exam_loader(exams, device, batch_size=128, num_workers=0)
+probabilities = predict(model, loader, device, "predict").probs  # one row per exam
+diagnoses = probabilities >= checkpoint.thresholds  # columns follow exams.file.class_names
 ```
 
 Run tests and checks:
@@ -98,22 +162,22 @@ CUDA kernel tests run with `GPU_INDEX=0 uv run pytest -m gpu`.
 
 ## Full training and evaluation
 
-Build the compact-v2 datasets:
+Build the three datasets. The configs use 32 or 64 processes, and `--jobs` changes that:
 
 ```bash
-uv run dataset --config configs/dataset/vw_pip/code100_vw_pip_k20_p3_l2_compact_v2_bp05_40_norm.json
-uv run dataset --config configs/dataset/vw_pip/codetest_vw_pip_k20_p3_l2_compact_v2_bp05_40_norm.json
-uv run dataset --config configs/dataset/vw_pip/ptbxl_vw_pip_k20_p3_l2_compact_v2_bp05_40_norm_code6strict.json
+uv run dataset --config configs/dataset/code100.json
+uv run dataset --config configs/dataset/codetest.json
+uv run dataset --config configs/dataset/ptbxl.json
 ```
 
-Train and evaluate:
+Train and evaluate. The last command writes to `reports/ptbxl_code6_eval/`:
 
 ```bash
 CODE100=graph_datasets/code100/code100__vw_pip__k20-p3-l2__wfdb__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5
 CODETEST=graph_datasets/codetest/codetest__vw_pip__k20-p3-l2__raw_400hz__bp0p5-40hz-o4__resample-300hz__norm-p95med__natural__compactv2-q256-pr0p5__leads-0-1-2-3-4-5-6-7-8-9-10-11.h5
-RUN=results/code100_lynx_v3_cyclic_ipw_split_patient_free_s0
+RUN=results/code100_chain_split_patient_free_s0
 
-uv run train --config configs/train/code100_lynx_v3_cyclic_ipw.json
+uv run train --config configs/train/code100_chain.json
 uv run evaluate --ckpt "$RUN/best_f1_val.pt" --dataset "$CODE100" --test-part --output "$RUN/test_part.json"
 uv run evaluate --ckpt "$RUN/best_f1_val.pt" --dataset "$CODETEST" --output "$RUN/codetest.json"
 bash scripts/evaluation/eval_ptbxl_code6.sh "$RUN/best_f1_val.pt"
@@ -123,19 +187,20 @@ bash scripts/evaluation/eval_ptbxl_code6.sh "$RUN/best_f1_val.pt"
 
 | Path | Contents |
 |---|---|
-| `src/dataset/` | Filtering, 3D VCG R-peaks, VW-PIP reduction, exact-integer Dual-NVG, compact-v2 writer, and QA |
-| `src/models/` | `LynxECGModel`, `BeatGraphGPS` (Triton kernels), `RegionalReadout`, `BeatLeadTransformer`, and `ClassQueryPool` |
-| `src/training/` | Compact-v2 loader, packed batches, splits, cyclic IPW sampling, training loop, evaluation, and metrics |
-| `src/config/`, `src/cli/` | Pydantic config schemas and console commands (`dataset`, `dataset-qa`, `train`, `evaluate`) |
-| `src/ecg_artifact_io/`, `src/ecg_checkpoint_io/`, `src/ecg_paired_predictions/` | Artifact, checkpoint, and paired-prediction I/O |
+| `src/lynx_ecg/data/` | Filtering, 3D VCG R-peaks, node reduction, visibility graphs, HDF5 build, and dataset checks |
+| `src/lynx_ecg/model/` | `LynxECGModel`, its beat, lead, and exam stages, and the Triton kernels |
+| `src/lynx_ecg/training/` | HDF5 loader, splits, sampling, checkpoints, and the training loop |
+| `src/lynx_ecg/evaluation/` | Prediction, metrics, model comparison, and efficiency |
+| `src/lynx_ecg/explain/` | Attributions, interventions, and clinical checks behind `explain_model.py` |
+| `src/lynx_ecg/config/`, `src/lynx_ecg/cli/` | Config schemas and the commands `dataset`, `dataset-qa`, `train`, and `evaluate` |
 | `configs/dataset/`, `configs/train/` | Dataset configs, training presets, and smoke configs |
-| `scripts/` | Dataset packing, comparison, evaluation, and benchmarks ([scripts/README.md](scripts/README.md)) |
+| `scripts/` | Dataset packing, evaluation, and explanation ([scripts/README.md](scripts/README.md)) |
 | `tests/` | Unit, integration, `smoke`, and `gpu` suites |
 | `assets/` | Architecture and pipeline diagrams |
 
 ## Citation
 
-Preprint: [https://arxiv.org/abs/2610.41795](https://arxiv.org/abs/2610.41795)
+If you use this code, please cite the preprint:
 
 ```bibtex
 @misc{xavier2026lynxecg,
