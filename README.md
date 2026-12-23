@@ -56,23 +56,9 @@ With `learned` rhythm, `IntervalEncoder` makes the rhythm vector from the interv
 
 `model.beat_encoder.type` selects the parts of the beat encoder: `graph_attention` (default), `graph`, `attention` or `pointwise`.
 
-### 3. Training and results
+### 3. Training
 
 All presets train on `split_patient_free` ([splits/code_v2/README.md](splits/code_v2/README.md)). The chain and visibility presets run 10 epochs and visit every training exam once per epoch. The cyclic IPW preset runs 14 epochs. Each of its epochs uses every positive exam and the next 266,102 negative exams of a shuffled list, and weights the loss to keep the natural class balance.
-
-After each epoch, every class gets the threshold with the best F1 on the validation split. `best_f1_val.pt` stores the thresholds with the weights.
-
-| Model | CODE-Test F1 | CODE-Test PR-AUC | CODE test split F1 | PTB-XL F1 |
-|---|---:|---:|---:|---:|
-| Chain (`code100_chain.json`) | .895 (.009) | .965 (.001) | .7497 (.0010) | .7903 (.0008) |
-| Visibility, cyclic IPW (`code100_visibility_cyclic_ipw.json`) | .890 (.005) | .965 (.003) | .7487 (.0011) | .7880 (.0020) |
-| Visibility (`code100_visibility.json`) | .886 (.011) | .966 (.003) | .7484 (.0011) | .7862 (.0043) |
-| LYNX v2 | .873 (.012) | - | .7448 (.0010) | .7826 (.0026) |
-| LYNX v1 | .857 (.006) | - | .7404 (.0018) | .7678 (.0033) |
-
-Values are the mean and sample SD of macro scores over five seeds, with the validation thresholds. The preprint reports .889 for LYNX v1 on CODE-Test with other settings: another split, a fixed threshold of 0.5 and three seeds.
-
-The chain and visibility presets differ in edges and in rhythm input. When only the edges change, we found no clear difference in macro F1 over five seeds: .887 with chain edges and .886 with visibility edges on CODE-Test.
 
 ## Installation
 
